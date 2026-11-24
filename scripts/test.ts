@@ -1,0 +1,311 @@
+/**
+ * 核心安全逻辑的单元测试（无需 LLM / 数据库即可运行）：
+ *   npm run test
+ *
+ * 覆盖：SQL 闸门、行级过滤注入、列级遮蔽、授权匹配、检索排序。
+ */
+import assert from "node:assert/strict";
+import { guardSql } from "../src/server/semantic/guard";
+import { applyRowRules, injectWhere, findAlias } from "../src/server/policy/scope";
+import { buildAccessPlan, tableAllowed } from "../src/server/policy/access";
+import { pickOutputColumns } from "../src/server/semantic/ask";
+import { tokenize, significant } from "../src/server/semantic/retrieve";
+import { matchTablePattern } from "../src/lib/utils";
+import {
+  parseCols,
+  serializeCols,
+  validatePairs,
+  sameEdge,
+  joinCondition,
+} from "../src/server/govern/relation-cols";
+import {
+  onCondition,
+  validateConditions,
+  parseConditions,
+  serializeConditions,
+  conditionSql,
+} from "../src/server/govern/relation-conditions";
+import type { RelationCondition } from "../src/server/govern/relation-conditions";
+
+let passed = 0;
+let failed = 0;
+function test(name: string, fn: () => void) {
+  try {
+    fn();
+    passed++;
+    console.log(`  ✓ ${name}`);
+  } catch (e) {
+    failed++;
+    console.error(`  ✗ ${name}\n    ${(e as Error).message}`);
+  }
+}
+
+const allowed = [
+  { schema: "main", name: "fact_orders" },
+  { schema: "main", name: "dim_customer" },
+];
+
+console.log("\n[SQL 闸门]");
+test("拒绝非 SELECT", () => {
+  assert.equal(guardSql("DELETE FROM fact_orders", "sqlite", { allowedTables: allowed }).ok, false);
+});
+test("拒绝多语句", () => {
+  const r = guardSql("SELECT 1 FROM fact_orders; DROP TABLE fact_orders", "sqlite", { allowedTables: allowed });
+  assert.equal(r.ok, false);
+});
+test("拒绝未授权表", () => {
+  const r = guardSql("SELECT * FROM salary_secret", "sqlite", { allowedTables: allowed });
+  assert.equal(r.ok, false);
+  if (!r.ok) assert.match(r.reason, /未授权/);
+});
+test("拒绝系统库", () => {
+  const r = guardSql("SELECT * FROM system.tables", "clickhouse", { allowedTables: allowed });
+  assert.equal(r.ok, false);
+});
+test("允许 WITH 子句并自动补 LIMIT", () => {
+  const r = guardSql(
+    "WITH t AS (SELECT customer_id, amount FROM fact_orders) SELECT customer_id, SUM(amount) FROM t GROUP BY customer_id",
+    "sqlite",
+    { allowedTables: allowed },
+    50,
+  );
+  assert.equal(r.ok, true);
+  if (r.ok) assert.match(r.sql, /LIMIT 50$/);
+});
+test("已有 LIMIT 时不重复追加", () => {
+  const r = guardSql("SELECT order_id FROM fact_orders LIMIT 5", "sqlite", { allowedTables: allowed });
+  assert.equal(r.ok, true);
+  if (r.ok) assert.equal((r.sql.match(/LIMIT/gi) ?? []).length, 1);
+});
+test("CTE 名称不被误判为未授权表", () => {
+  const r = guardSql("WITH orders AS (SELECT * FROM fact_orders) SELECT * FROM orders", "sqlite", { allowedTables: allowed });
+  assert.equal(r.ok, true);
+});
+
+console.log("\n[行级过滤 / 列级遮蔽]");
+const scopeWith = {
+  roles: [],
+  scopes: [
+    {
+      id: "s1",
+      name: "华东",
+      rowRules: [{ datasourceId: "d1", table: "fact_orders", column: "customer_id", operator: "in" as const, values: ["1", "2"] }],
+      columnRules: [],
+    },
+    {
+      id: "s2",
+      name: "脱敏",
+      rowRules: [],
+      columnRules: [{ datasourceId: "d1", table: "dim_customer", column: "email", action: "mask" as const }],
+    },
+  ],
+};
+
+test("无 WHERE 时插到 GROUP BY 之前", () => {
+  const sql = "SELECT SUM(amount) AS s FROM fact_orders GROUP BY status";
+  assert.equal(injectWhere(sql, "x = 1"), "SELECT SUM(amount) AS s FROM fact_orders\nWHERE x = 1\nGROUP BY status");
+});
+test("已有 WHERE 且带 GROUP BY 时只合并 WHERE 条件", () => {
+  const out = injectWhere(
+    "SELECT region, SUM(amt) FROM t WHERE status = '已完成' GROUP BY region ORDER BY 2 DESC",
+    "customer_id IN (1)",
+  );
+  assert.equal(
+    out,
+    "SELECT region, SUM(amt) FROM t WHERE (status = '已完成') AND customer_id IN (1)\nGROUP BY region ORDER BY 2 DESC",
+  );
+});
+test("已有 WHERE 且无 GROUP BY 时包裹整个条件", () => {
+  const out = injectWhere("SELECT 1 FROM t WHERE a = 1 OR b = 2 ORDER BY 1", "c IN (1)");
+  assert.equal(out, "SELECT 1 FROM t WHERE (a = 1 OR b = 2) AND c IN (1)\nORDER BY 1");
+});
+test("行级规则注入并使用表别名", () => {
+  const sql = "SELECT c.customer_name, SUM(o.amount) AS s FROM fact_orders o JOIN dim_customer c ON o.customer_id = c.customer_id GROUP BY c.customer_name";
+  const r = applyRowRules("sqlite", sql, scopeWith, "d1");
+  assert.match(r.sql, /WHERE o\.customer_id IN \('1', '2'\)/);
+  assert.equal(r.filters.length, 1);
+  assert.equal(r.filters[0].column, "o.customer_id");
+});
+test("列级遮蔽替换为占位符", () => {
+  const sql = "SELECT email, customer_name FROM dim_customer";
+  const r = applyRowRules("sqlite", sql, scopeWith, "d1");
+  assert.ok(r.sql.startsWith(`SELECT '******' AS "email",`), r.sql);
+  assert.equal(r.masks.length, 1);
+});
+test("列级 deny 阻止查询", () => {
+  const scope = {
+    roles: [],
+    scopes: [{ id: "x", name: "P", rowRules: [], columnRules: [{ datasourceId: "d1", table: "*", column: "phone", action: "deny" as const }] }],
+  };
+  const r = applyRowRules("sqlite", "SELECT phone FROM dim_customer", scope, "d1");
+  assert.equal(r.blocked.length, 1);
+});
+test("不同数据源的规则不串用", () => {
+  const r = applyRowRules("sqlite", "SELECT * FROM fact_orders", scopeWith, "OTHER");
+  assert.equal(r.filters.length, 0);
+  assert.doesNotMatch(r.sql, /WHERE/);
+});
+test("字符串字面量里的引号不影响 WHERE 检测", () => {
+  const out = injectWhere(`SELECT "a" FROM t WHERE name = 'x' GROUP BY 1`, "y = 1");
+  assert.equal(out, `SELECT "a" FROM t WHERE (name = 'x') AND y = 1\nGROUP BY 1`);
+});
+test("别名识别", () => {
+  assert.equal(findAlias("SELECT o.customer_id FROM fact_orders o", "customer_id"), "o");
+  assert.equal(findAlias("SELECT customer_id FROM fact_orders", "customer_id"), undefined);
+});
+
+console.log("\n[数据授权]");
+const scopes = [{ id: "s1", name: "华东", rowRules: "[]", columnRules: "[]" }];
+test("管理员全量可见", () => {
+  const plan = buildAccessPlan([], "ds", scopes, true);
+  assert.equal(tableAllowed(plan, "main.fact_orders", "fact_orders"), true);
+});
+test("无授权时不可见", () => {
+  const plan = buildAccessPlan([], "ds", scopes, false);
+  assert.equal(tableAllowed(plan, "main.fact_orders", "fact_orders"), false);
+});
+test("allow 通配可见，deny 优先", () => {
+  const plan = buildAccessPlan(
+    [
+      { subjectType: "role", subjectId: "r", datasourceId: "ds", tablePattern: "*", effect: "allow", scopeId: null },
+      { subjectType: "user", subjectId: "u", datasourceId: "ds", tablePattern: "salary*", effect: "deny", scopeId: null },
+    ],
+    "ds",
+    scopes,
+    false,
+  );
+  assert.equal(tableAllowed(plan, "main.fact_orders", "fact_orders"), true);
+  assert.equal(tableAllowed(plan, "main.salary_detail", "salary_detail"), false);
+});
+test("按 schema.table 精确授权", () => {
+  const plan = buildAccessPlan(
+    [{ subjectType: "role", subjectId: "r", datasourceId: "ds", tablePattern: "main.fact_orders", effect: "allow", scopeId: null }],
+    "ds",
+    scopes,
+    false,
+  );
+  assert.equal(tableAllowed(plan, "main.fact_orders", "fact_orders"), true);
+  assert.equal(tableAllowed(plan, "main.dim_customer", "dim_customer"), false);
+});
+test("表模式通配", () => {
+  assert.equal(matchTablePattern("dim_*", "main.dim_customer", "dim_customer"), true);
+  assert.equal(matchTablePattern("*", "main.x", "x"), true);
+  assert.equal(matchTablePattern("fact_*", "main.dim_customer", "dim_customer"), false);
+});
+
+console.log("\n[结果列解析 / 检索分词]");
+test("解析 SELECT 列别名", () => {
+  const cols = pickOutputColumns("SELECT toStartOfMonth(order_date) AS 月份, SUM(amount) AS 销售额, COUNT(*) AS 订单数 FROM fact_orders GROUP BY 1");
+  assert.deepEqual(cols, ["月份", "销售额", "订单数"]);
+});
+test("解析带反引号的别名", () => {
+  const cols = pickOutputColumns("select `channel`, sum(amount) as total from fact_orders");
+  assert.deepEqual(cols, ["channel", "total"]);
+});
+test("中文分词包含二元组", () => {
+  const t = tokenize("近半年销售额趋势");
+  assert.ok(t.includes("销售"));
+  assert.ok(t.includes("销售额"));
+});
+test("停用词被过滤", () => {
+  const sig = significant(tokenize("帮我看看有多少订单"));
+  assert.ok(!sig.includes("帮我"));
+  assert.ok(sig.includes("订单"));
+});
+
+console.log("\n[关联关系：列配对 / 复合键]");
+test("兼容历史单值列名", () => {
+  assert.deepEqual(parseCols("customer_id"), ["customer_id"]);
+  assert.deepEqual(parseCols('["tenant_id","customer_id"]'), ["tenant_id", "customer_id"]);
+  assert.deepEqual(parseCols(""), []);
+  assert.equal(serializeCols(["a", "b"]), '["a","b"]');
+});
+test("单列 JOIN 条件", () => {
+  assert.equal(joinCondition("o", ["customer_id"], "c", ["id"]), "o.customer_id = c.id");
+});
+test("复合键 JOIN 条件用 AND 连接", () => {
+  assert.equal(
+    joinCondition("o", ["tenant_id", "customer_id"], "c", ["tenant_id", "id"]),
+    "o.tenant_id = c.tenant_id AND o.customer_id = c.id",
+  );
+});
+test("列数不等被拒绝", () => {
+  assert.equal(validatePairs(["a", "b"], ["x"]), "两端的关联列数量必须相等");
+  assert.equal(validatePairs(["a"], ["x"]), null);
+});
+test("关联列去重校验", () => {
+  assert.equal(validatePairs(["a", "a"], ["x", "y"]), "左表关联列有重复");
+  assert.equal(validatePairs([], []), "请至少选择一列");
+});
+test("同一条边：正向与反向都算重复", () => {
+  const edge = { leftTableId: "o", leftCols: ["tenant_id", "customer_id"], rightTableId: "c", rightCols: ["tenant_id", "id"] };
+  assert.equal(sameEdge(edge, edge), true);
+  assert.equal(
+    sameEdge(edge, { leftTableId: "c", leftCols: ["tenant_id", "id"], rightTableId: "o", rightCols: ["tenant_id", "customer_id"] }),
+    true,
+  );
+});
+test("列顺序不同 / 少一列都不是同一条边", () => {
+  const edge = { leftTableId: "o", leftCols: ["tenant_id", "customer_id"], rightTableId: "c", rightCols: ["tenant_id", "id"] };
+  assert.equal(sameEdge(edge, { ...edge, leftCols: ["customer_id", "tenant_id"], rightCols: ["id", "tenant_id"] }), false);
+  assert.equal(sameEdge(edge, { ...edge, leftCols: ["tenant_id"], rightCols: ["tenant_id"] }), false);
+});
+
+console.log("\n[关联附加条件（写进 ON）]");
+const cond = (side: "LEFT" | "RIGHT", column: string, op: RelationCondition["op"], values: string[] = []): RelationCondition =>
+  ({ side, column, op, values });
+
+test("附加条件拼进 JOIN 的 ON", () => {
+  assert.equal(
+    onCondition("o", ["customer_id"], "c", ["id"], [cond("RIGHT", "status", "=", ["1"])]),
+    'o."customer_id" = c."id" AND c."status" = 1',
+  );
+});
+test("复合键 + 多个附加条件", () => {
+  assert.equal(
+    onCondition("o", ["tenant_id", "customer_id"], "c", ["tenant_id", "id"], [
+      cond("RIGHT", "status", "=", ["1"]),
+      cond("LEFT", "deleted", "IS NULL"),
+    ]),
+    'o."tenant_id" = c."tenant_id" AND o."customer_id" = c."id" AND c."status" = 1 AND o."deleted" IS NULL',
+  );
+});
+test("无附加条件时只输出列配对", () => {
+  assert.equal(onCondition("o", ["cid"], "c", ["id"], []), 'o."cid" = c."id"');
+});
+test("字符串字面量转义单引号（防注入）", () => {
+  assert.equal(conditionSql(cond("RIGHT", "name", "=", ["O'Brien"])), `"name" = 'O''Brien'`);
+});
+test("数字不加引号，布尔视作字面量", () => {
+  assert.equal(conditionSql(cond("RIGHT", "amt", ">", ["100"])), '"amt" > 100');
+  assert.equal(conditionSql(cond("RIGHT", "flag", "=", ["true"])), '"flag" = true');
+});
+test("IN / NOT IN 生成括号列表", () => {
+  assert.equal(conditionSql(cond("RIGHT", "status", "IN", ["1", "2"])), '"status" IN (1, 2)');
+});
+test("用反斜杠尝试逃逸会被当作普通字符", () => {
+  assert.equal(conditionSql(cond("RIGHT", "name", "=", ["a\\' OR 1=1 --"])), `"name" = 'a\\'' OR 1=1 --'`);
+});
+test("校验：引用不存在的列被拒", () => {
+  assert.equal(
+    validateConditions([cond("RIGHT", "nope", "=", ["1"])], { LEFT: new Set(), RIGHT: new Set(["status"]) }),
+    "条件 1：右表没有字段 nope",
+  );
+});
+test("校验：值形态不合法被拒", () => {
+  assert.equal(validateConditions([cond("RIGHT", "s", "=", [])], { LEFT: new Set(), RIGHT: new Set(["s"]) }), "条件 1：需要且只能填一个值");
+  assert.equal(validateConditions([cond("RIGHT", "s", "IN", [])], { LEFT: new Set(), RIGHT: new Set(["s"]) }), "条件 1：IN 至少需要一个值");
+  assert.equal(validateConditions([cond("RIGHT", "s", "IS NULL", ["1"])], { LEFT: new Set(), RIGHT: new Set(["s"]) }), "条件 1：IS NULL 不需要值");
+});
+test("校验：合法条件通过", () => {
+  assert.equal(validateConditions([cond("RIGHT", "s", "=", ["1"])], { LEFT: new Set(), RIGHT: new Set(["s"]) }), null);
+});
+test("条件序列化往返", () => {
+  const list = [cond("RIGHT", "status", "=", ["1"]), cond("LEFT", "a", "IN", ["x", "y"])];
+  assert.deepEqual(parseConditions(serializeConditions(list)), list);
+  assert.deepEqual(parseConditions("脏数据"), []);
+  assert.deepEqual(parseConditions('{"not":"array"}'), []);
+});
+
+console.log(`\n${failed === 0 ? "全部通过" : "存在失败"}：${passed} passed, ${failed} failed\n`);
+process.exit(failed === 0 ? 0 : 1);

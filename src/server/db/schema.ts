@@ -1,0 +1,427 @@
+/**
+ * ABI 平台元数据库（SQLite / libSQL）
+ *
+ * 系统自身的数据存放于此，业务数据仍保存在被纳管的各类数据源里。
+ * 表结构即平台的核心领域模型：
+ *   组织与权限  users / roles / user_roles / scopes / datasource_grants
+ *   数据接入    datasources / scan_runs
+ *   数据目录    objects / columns（扫描而来）
+ *   数据治理    glossary / metrics / metric_fields / quality_rules / quality_results
+ *   语义层      semantic_tables / semantic_relations / semantic_terms
+ *   智能问数    model_configs / conversations / messages / query_runs
+ */
+import { sqliteTable, text, integer, real, index, uniqueIndex } from "drizzle-orm/sqlite-core";
+import { sql } from "drizzle-orm";
+
+const now = sql`(unixepoch())`;
+const id = () => text("id").primaryKey();
+
+/* ------------------------------------------------------------------ 组织与权限 */
+
+export const users = sqliteTable("users", {
+  id: id(),
+  email: text("email").notNull().unique(),
+  name: text("name").notNull(),
+  passwordHash: text("password_hash").notNull(),
+  status: text("status").notNull().default("active"), // active | disabled
+  isAdmin: integer("is_admin").notNull().default(0),
+  createdAt: integer("created_at").notNull().default(now),
+});
+
+export const roles = sqliteTable("roles", {
+  id: id(),
+  key: text("key").notNull().unique(), // system 角色保留 key
+  name: text("name").notNull(),
+  description: text("description").notNull().default(""),
+  permissions: text("permissions").notNull().default("[]"), // JSON string[]
+  isSystem: integer("is_system").notNull().default(0),
+  createdAt: integer("created_at").notNull().default(now),
+});
+
+export const userRoles = sqliteTable(
+  "user_roles",
+  {
+    userId: text("user_id").notNull(),
+    roleId: text("role_id").notNull(),
+  },
+  (t) => [uniqueIndex("user_roles_uq").on(t.userId, t.roleId)],
+);
+
+/**
+ * 数据范围（Data Scope）：控制“看得见哪些行 / 哪些列”。
+ * 行级：按 datasource 上的字段注入 WHERE（例如 org = '华东'）
+ * 列级：对敏感类字段做遮蔽（mask）或直接禁止（deny）
+ */
+export const scopes = sqliteTable("scopes", {
+  id: id(),
+  name: text("name").notNull(),
+  description: text("description").notNull().default(""),
+  rowRules: text("row_rules").notNull().default("[]"), // JSON RowRule[]
+  columnRules: text("column_rules").notNull().default("[]"), // JSON ColumnRule[]
+  createdAt: integer("created_at").notNull().default(now),
+});
+
+/** 数据集授权：用户/角色 能问哪些 datasource 的哪些 table（table 为 * 表示整库） */
+export const datasourceGrants = sqliteTable(
+  "datasource_grants",
+  {
+    id: id(),
+    subjectType: text("subject_type").notNull(), // user | role
+    subjectId: text("subject_id").notNull(),
+    datasourceId: text("datasource_id").notNull(),
+    tablePattern: text("table_pattern").notNull().default("*"), // 表名或 schema.table 或 *
+    effect: text("effect").notNull().default("allow"), // allow | deny
+    scopeId: text("scope_id"),
+  },
+  (t) => [index("grant_subject_idx").on(t.subjectType, t.subjectId)],
+);
+
+/* ------------------------------------------------------------------ 数据接入 */
+
+export const datasources = sqliteTable("datasources", {
+  id: id(),
+  name: text("name").notNull(),
+  type: text("type").notNull(), // clickhouse | mysql | postgresql | sqlite
+  description: text("description").notNull().default(""),
+  /** JSON 连接配置，密码字段加密后写入 */
+  config: text("config").notNull().default("{}"),
+  status: text("status").notNull().default("unknown"), // ok | error | unknown
+  statusMessage: text("status_message").notNull().default(""),
+  lastTestedAt: integer("last_tested_at"),
+  lastScanAt: integer("last_scan_at"),
+  defaultScopeId: text("default_scope_id"),
+  createdBy: text("created_by"),
+  createdAt: integer("created_at").notNull().default(now),
+});
+
+export const scanRuns = sqliteTable(
+  "scan_runs",
+  {
+    id: id(),
+    datasourceId: text("datasource_id").notNull(),
+    status: text("status").notNull().default("running"), // running | success | failed
+    mode: text("mode").notNull().default("metadata"), // metadata | profile
+    tablesFound: integer("tables_found").notNull().default(0),
+    tablesAdded: integer("tables_added").notNull().default(0),
+    tablesRemoved: integer("tables_removed").notNull().default(0),
+    columnsFound: integer("columns_found").notNull().default(0),
+    profiledTables: integer("profiled_tables").notNull().default(0),
+    message: text("message").notNull().default(""),
+    log: text("log").notNull().default("[]"),
+    startedAt: integer("started_at").notNull().default(now),
+    finishedAt: integer("finished_at"),
+  },
+  (t) => [index("scan_ds_idx").on(t.datasourceId)],
+);
+
+/* ------------------------------------------------------------------ 数据目录 */
+
+export const objects = sqliteTable(
+  "objects",
+  {
+    id: id(),
+    datasourceId: text("datasource_id").notNull(),
+    schemaName: text("schema_name").notNull(),
+    name: text("name").notNull(),
+    kind: text("kind").notNull().default("table"), // table | view | materialized_view
+    comment: text("comment").notNull().default(""),
+    displayName: text("display_name").notNull().default(""),
+    description: text("description").notNull().default(""),
+    rowCount: real("row_count"),
+    sizeBytes: real("size_bytes"),
+    sensitivity: text("sensitivity").notNull().default("internal"), // public | internal | confidential | restricted
+    /** 业务域，用于问数检索时缩小候选集 */
+    domain: text("domain").notNull().default(""),
+    owner: text("owner").notNull().default(""),
+    certified: integer("certified").notNull().default(0),
+    popularity: integer("popularity").notNull().default(0),
+    lastSyncedAt: integer("last_synced_at").notNull().default(now),
+    /** 上一次从引擎同步到的注释，用来区分「引擎更新」与「人工修改」 */
+    syncedComment: text("synced_comment").notNull().default(""),
+    /** 时间维度字段：问数时用于「本月/近7天」等时间问题的默认截断字段 */
+    timeDimension: text("time_dimension").notNull().default(""),
+    missing: integer("missing").notNull().default(0), // 源端已删除
+  },
+  (t) => [uniqueIndex("objects_uq").on(t.datasourceId, t.schemaName, t.name)],
+);
+
+export const columns = sqliteTable(
+  "columns",
+  {
+    id: id(),
+    objectId: text("object_id").notNull(),
+    name: text("name").notNull(),
+    position: integer("position").notNull().default(0),
+    dataType: text("data_type").notNull().default(""),
+    semanticType: text("semantic_type").notNull().default("unknown"), // measure | time | id | text | boolean | unknown
+    /** 业务角色：metric（指标）| dimension（维度）| none —— 与 semanticType 相互独立 */
+    role: text("role").notNull().default("none"),
+    /** 是否参与后续流程：0 时该列不进入问数、预览、指标、质量、授权等任何下游 */
+    enabled: integer("enabled").notNull().default(1),
+    comment: text("comment").notNull().default(""),
+    displayName: text("display_name").notNull().default(""),
+    classification: text("classification").notNull().default("none"), // none | pii | sensitive | financial
+    isPk: integer("is_pk").notNull().default(0),
+    isNullable: integer("is_nullable").notNull().default(1),
+    stats: text("stats").notNull().default("{}"), // JSON：null_ratio, distinct, min, max, samples[]
+  },
+  (t) => [uniqueIndex("columns_uq").on(t.objectId, t.name)],
+);
+
+/* ------------------------------------------------------------------ 数据治理 */
+
+export const glossary = sqliteTable("glossary", {
+  id: id(),
+  term: text("term").notNull().unique(),
+  synonyms: text("synonyms").notNull().default("[]"), // JSON string[]
+  definition: text("definition").notNull().default(""),
+  domain: text("domain").notNull().default(""),
+  owner: text("owner").notNull().default(""),
+  status: text("status").notNull().default("draft"), // draft | approved | deprecated
+  /** 术语映射到的实际字段：JSON [{datasourceId, object, column}] */
+  bindings: text("bindings").notNull().default("[]"),
+  createdAt: integer("created_at").notNull().default(now),
+});
+
+export const metrics = sqliteTable("metrics", {
+  id: id(),
+  code: text("code").notNull().unique(),
+  name: text("name").notNull(),
+  synonyms: text("synonyms").notNull().default("[]"),
+  description: text("description").notNull().default(""),
+  folder: text("folder").notNull().default(""),
+  /** 聚合口径：sum | count | count_distinct | avg | max | min | ratio | raw */
+  agg: text("agg").notNull().default("sum"),
+  /** 比例指标的表达式，例如 sum(amount)/count(distinct user_id) */
+  expression: text("expression").notNull().default(""),
+  format: text("format").notNull().default("number"), // number | currency | percent | integer
+  unit: text("unit").notNull().default(""),
+  /** 绑定到的语义表（datasource_id 由此确定） */
+  semanticTableId: text("semantic_table_id"),
+  metricColumn: text("metric_column").notNull().default(""),
+  extraFilter: text("extra_filter").notNull().default(""),
+  owner: text("owner").notNull().default(""),
+  status: text("status").notNull().default("draft"), // draft | certified | deprecated
+  createdAt: integer("created_at").notNull().default(now),
+});
+
+export const qualityRules = sqliteTable("quality_rules", {
+  id: id(),
+  name: text("name").notNull(),
+  datasourceId: text("datasource_id").notNull(),
+  schemaName: text("schema_name").notNull().default(""),
+  tableName: text("table_name").notNull().default(""),
+  columnName: text("column_name").notNull().default(""),
+  dimension: text("dimension").notNull().default("completeness"), // completeness | uniqueness | validity | timeliness | accuracy
+  type: text("type").notNull(), // not_null | unique | range | enum | regex | freshness | custom
+  /** 阈值：null_ratio / count / percent 等，由 type 决定含义 */
+  threshold: real("threshold").notNull().default(0),
+  expression: text("expression").notNull().default(""), // custom / regex 规则
+  severity: text("severity").notNull().default("medium"),
+  enabled: integer("enabled").notNull().default(1),
+  schedule: text("schedule").notNull().default("daily"),
+  owner: text("owner").notNull().default(""),
+  createdAt: integer("created_at").notNull().default(now),
+});
+
+export const qualityResults = sqliteTable(
+  "quality_results",
+  {
+    id: id(),
+    ruleId: text("rule_id").notNull(),
+    status: text("status").notNull(), // pass | fail | error
+    metricValue: real("metric_value"),
+    message: text("message").notNull().default(""),
+    sqlText: text("sql_text").notNull().default(""),
+    durationMs: integer("duration_ms").notNull().default(0),
+    runAt: integer("run_at").notNull().default(now),
+  },
+  (t) => [index("qr_rule_idx").on(t.ruleId, t.runAt)],
+);
+
+/* ------------------------------------------------------------------ 语义层 */
+
+export const semanticTables = sqliteTable("semantic_tables", {
+  id: id(),
+  datasourceId: text("datasource_id").notNull(),
+  objectId: text("object_id").notNull(),
+  name: text("name").notNull(), // 语义模型里的表别名
+  /** JSON：{ timeDimension, defaultFilters[], columnOverrides{} } */
+  config: text("config").notNull().default("{}"),
+  enabled: integer("enabled").notNull().default(1),
+  note: text("note").notNull().default(""),
+  createdAt: integer("created_at").notNull().default(now),
+});
+
+/**
+ * 表间关联关系（JOIN 路径）
+ *
+ * 约定：左表是「多」端、右表是「一」端，即 fact_orders.customer_id → dim_customer.id。
+ * 一条关系在两端的表详情里都会出现，但只有左表（多端）负责维护，避免反向再配一条。
+ *
+ * leftColumn / rightColumn 存 **JSON 字符串数组**，按下标一一配对（支持复合键）：
+ *   ["order_id","tenant_id"] ↔ ["order_id","tenant_id"]
+ * 读写请统一走 server/govern/relation-cols.ts，不要直接 JSON.parse。
+ *
+ * source = foreign_key 时表示由扫描从源库物理外键同步而来，人工可以禁用；
+ * source = manual 时由人工在表详情里创建。
+ */
+export const semanticRelations = sqliteTable(
+  "semantic_relations",
+  {
+    id: id(),
+    datasourceId: text("datasource_id").notNull(),
+    leftTableId: text("left_table_id").notNull(),
+    /** JSON string[]，与 rightColumn 按下标配对 */
+    leftColumn: text("left_column").notNull(),
+    rightTableId: text("right_table_id").notNull(),
+    /** JSON string[] */
+    rightColumn: text("right_column").notNull(),
+    joinType: text("join_type").notNull().default("left"), // left | inner
+    cardinality: text("cardinality").notNull().default("many_to_one"), // many_to_one | one_to_one | one_to_many | many_to_many
+    enabled: integer("enabled").notNull().default(1),
+    /** manual | foreign_key */
+    source: text("source").notNull().default("manual"),
+    /** 物理外键同步来的关系记下约束名，便于扫描时幂等更新 */
+    constraintName: text("constraint_name").notNull().default(""),
+    /**
+     * 关联附加条件（JSON RelationCondition[]），写进 JOIN 的 ON，例如：
+     *   ON o.customer_id = c.id AND c.status = 1
+     * 只允许「列 op 字面量」的结构化条件，不接受自由 SQL，见 govern/relation-conditions.ts
+     */
+    conditions: text("conditions").notNull().default("[]"),
+    description: text("description").notNull().default(""),
+    createdBy: text("created_by").notNull().default(""),
+    createdAt: integer("created_at").notNull().default(now),
+    updatedAt: integer("updated_at").notNull().default(now),
+  },
+  (t) => [
+    index("rel_left_idx").on(t.leftTableId),
+    index("rel_right_idx").on(t.rightTableId),
+  ],
+);
+
+/** 同义词：把业务叫法映射到 表/字段/指标/术语 */
+export const semanticTerms = sqliteTable(
+  "semantic_terms",
+  {
+    id: id(),
+    datasourceId: text("datasource_id"),
+    term: text("term").notNull(),
+    targetType: text("target_type").notNull(), // table | column | metric
+    targetRef: text("target_ref").notNull(), // objectId | objectId.column | metricId
+    weight: real("weight").notNull().default(1),
+  },
+  (t) => [index("st_term_idx").on(t.term)],
+);
+
+/* ------------------------------------------------------------------ 智能问数 */
+
+export const modelConfigs = sqliteTable("model_configs", {
+  id: id(),
+  name: text("name").notNull(),
+  provider: text("provider").notNull().default("openai-compatible"),
+  baseUrl: text("base_url").notNull().default("https://api.deepseek.com/v1"),
+  model: text("model").notNull().default("deepseek-chat"),
+  apiKey: text("api_key").notNull().default(""), // 加密存储
+  temperature: real("temperature").notNull().default(0),
+  maxTokens: integer("max_tokens").notNull().default(2048),
+  isDefault: integer("is_default").notNull().default(0),
+  status: text("status").notNull().default("unknown"), // ok | error | unknown
+  statusMessage: text("status_message").notNull().default(""),
+  lastTestedAt: integer("last_tested_at"),
+  createdAt: integer("created_at").notNull().default(now),
+});
+
+export const conversations = sqliteTable(
+  "conversations",
+  {
+    id: id(),
+    userId: text("user_id").notNull(),
+    title: text("title").notNull().default("新的问数"),
+    datasourceId: text("datasource_id"),
+    /** 会话内已命中的上下文（表/指标），用于多轮追问 */
+    context: text("context").notNull().default("{}"),
+    pinned: integer("pinned").notNull().default(0),
+    createdAt: integer("created_at").notNull().default(now),
+    updatedAt: integer("updated_at").notNull().default(now),
+  },
+  (t) => [index("conv_user_idx").on(t.userId, t.updatedAt)],
+);
+
+export const messages = sqliteTable(
+  "messages",
+  {
+    id: id(),
+    conversationId: text("conversation_id").notNull(),
+    role: text("role").notNull(), // user | assistant
+    content: text("content").notNull(),
+    /** assistant 消息附带的问数结果（JSON AskResult） */
+    payload: text("payload").notNull().default("{}"),
+    createdAt: integer("created_at").notNull().default(now),
+  },
+  (t) => [index("msg_conv_idx").on(t.conversationId, t.createdAt)],
+);
+
+/** 每一次问数的运行记录，用于审计、回放和“热门问题” */
+export const queryRuns = sqliteTable(
+  "query_runs",
+  {
+    id: id(),
+    conversationId: text("conversation_id"),
+    userId: text("user_id").notNull(),
+    datasourceId: text("datasource_id"),
+    question: text("question").notNull(),
+    status: text("status").notNull().default("success"), // success | blocked | error
+    sqlText: text("sql_text").notNull().default(""),
+    guardedSql: text("guarded_sql").notNull().default(""),
+    rowCount: integer("row_count").notNull().default(0),
+    durationMs: integer("duration_ms").notNull().default(0),
+    tokens: integer("tokens").notNull().default(0),
+    contextUsed: text("context_used").notNull().default("{}"), // JSON
+    errorMessage: text("error_message").notNull().default(""),
+    createdAt: integer("created_at").notNull().default(now),
+  },
+  (t) => [index("run_user_idx").on(t.userId, t.createdAt)],
+);
+
+export const auditLogs = sqliteTable(
+  "audit_logs",
+  {
+    id: id(),
+    userId: text("user_id"),
+    actorName: text("actor_name").notNull().default(""),
+    action: text("action").notNull(),
+    targetType: text("target_type").notNull().default(""),
+    targetId: text("target_id").notNull().default(""),
+    detail: text("detail").notNull().default(""),
+    ip: text("ip").notNull().default(""),
+    createdAt: integer("created_at").notNull().default(now),
+  },
+  (t) => [index("audit_time_idx").on(t.createdAt)],
+);
+
+export type RowRule = {
+  /** 只支持在指定 datasource 的某表/某列上生效 */
+  datasourceId: string;
+  table: string; // table 或 * （* 表示该库所有含该列的表）
+  column: string;
+  operator: "in" | "not_in" | "eq" | "like";
+  values: string[];
+};
+
+export type ColumnRule = {
+  datasourceId: string;
+  table: string;
+  column: string;
+  action: "mask" | "deny";
+};
+
+export type User = typeof users.$inferSelect;
+export type Datasource = typeof datasources.$inferSelect;
+export type DbObject = typeof objects.$inferSelect;
+export type DbColumn = typeof columns.$inferSelect;
+export type Metric = typeof metrics.$inferSelect;
+export type GlossaryTerm = typeof glossary.$inferSelect;
+export type SemanticTable = typeof semanticTables.$inferSelect;
+export type ModelConfig = typeof modelConfigs.$inferSelect;

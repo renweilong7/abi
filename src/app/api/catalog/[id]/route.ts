@@ -1,0 +1,246 @@
+import { NextRequest } from "next/server";
+import { db } from "@/server/db";
+import { objects, columns, datasources, metrics, glossary, semanticTables, qualityRules, qualityResults } from "@/server/db/schema";
+import { and, desc, eq, inArray } from "drizzle-orm";
+import { requireUser, requirePermission, can } from "@/server/auth";
+import { handle, json, fail } from "@/server/http";
+import { parseJson } from "@/lib/utils";
+import { getDriver } from "@/server/connectors/pool";
+import { accessPlanFor, tableAllowed } from "@/server/policy/access";
+import { applyRowRules } from "@/server/policy/scope";
+import { guardSql } from "@/server/semantic/guard";
+import { classifyColumn, guessColumnRole, guessSemanticType } from "@/server/govern/profile";
+
+/** 表详情 + 字段 + 关联治理资产 + 样例数据 */
+export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
+  return handle(async () => {
+    const user = await requireUser();
+    if (!can(user, "catalog:read") && !can(user, "ask:use")) return fail(403, "没有权限");
+    const { id } = await ctx.params;
+    const [obj] = await db.select().from(objects).where(eq(objects.id, id)).limit(1);
+    if (!obj) return fail(404, "表不存在");
+    const [ds] = await db.select().from(datasources).where(eq(datasources.id, obj.datasourceId)).limit(1);
+    if (!ds) return fail(404, "数据源不存在");
+
+    const plan = await accessPlanFor(user, ds.id, { datasourceDefaultScopeId: ds.defaultScopeId });
+    const allowed = user.isAdmin || can(user, "catalog:write") || tableAllowed(plan, `${obj.schemaName}.${obj.name}`, obj.name);
+    if (!allowed) return fail(403, "该表不在你的数据授权范围内");
+
+    const cols = await db.select().from(columns).where(eq(columns.objectId, id)).orderBy(columns.position);
+    const metricRows = await db.select().from(metrics);
+    const semTables = await db.select().from(semanticTables).where(eq(semanticTables.objectId, id));
+    const semIds = new Set(semTables.map((s) => s.id));
+    const glos = await db.select().from(glossary);
+
+    const maskRules = plan.scope.scopes.flatMap((s) => s.columnRules.filter((r) => r.datasourceId === ds.id));
+
+    // 样例数据（受限：默认 20 行，走行级过滤 + 列级遮蔽）
+    let sample: { columns: { name: string; type: string }[]; rows: Record<string, unknown>[]; error?: string } = { columns: [], rows: [] };
+    const sp = new URL(req.url).searchParams;
+    if (sp.get("sample") === "1") {
+      try {
+        const src = await getDriver(ds.id);
+        const q = src.dialect;
+        const table = q === "sqlite" ? `"${obj.name}"` : `${q === "mysql" ? "`" + obj.schemaName + "`" : '"' + obj.schemaName + '"'}.${q === "mysql" ? "`" + obj.name + "`" : '"' + obj.name + '"'}`;
+        // 预览同样走「行级过滤 + 列级遮蔽」，且只查询可见字段
+        const denied = new Set(
+          plan.scope.scopes
+            .flatMap((sc) => sc.columnRules)
+            .filter((r) => r.datasourceId === ds.id && r.action === "deny" && (r.table === "*" || r.table === obj.name))
+            .map((r) => r.column.toLowerCase()),
+        );
+        const selectable = cols.filter((c) => c.enabled === 1 && !denied.has(c.name.toLowerCase())).slice(0, 40);
+        if (selectable.length === 0) {
+          sample.error = "该表的字段均受数据范围保护，无法预览";
+        } else {
+          const selectList = selectable
+            .map((c) => (src.dialect === "mysql" ? `\`${c.name}\`` : `"${c.name}"`))
+            .join(", ");
+          const base = `SELECT ${selectList} FROM ${table} LIMIT 20`;
+          const rw = applyRowRules(src.dialect, base, plan.scope, ds.id);
+          if (rw.blocked.length > 0) {
+            sample.error = `字段 ${rw.blocked.join("、")} 受保护，无法预览`;
+          } else {
+            const r = await src.driver.execute(rw.sql, { timeoutMs: 20_000, maxRows: 20 });
+            sample = { columns: r.columns, rows: r.rows.slice(0, 20) };
+          }
+        }
+      } catch (e) {
+        sample.error = (e as Error).message;
+      }
+    }
+
+    return Response.json({
+      object: {
+        id: obj.id,
+        datasourceId: obj.datasourceId,
+        datasourceName: ds.name,
+        sourceType: ds.type,
+        schema: obj.schemaName,
+        name: obj.name,
+        kind: obj.kind,
+        displayName: obj.displayName,
+        comment: obj.comment,
+        description: obj.description,
+        domain: obj.domain,
+        owner: obj.owner,
+        sensitivity: obj.sensitivity,
+        certified: obj.certified === 1,
+        rowCount: obj.rowCount,
+        sizeBytes: obj.sizeBytes,
+        lastSyncedAt: obj.lastSyncedAt,
+        popularity: obj.popularity,
+      },
+      columns: cols.map((c) => {
+        const rule = maskRules.find((r) => r.column.toLowerCase() === c.name.toLowerCase());
+        return {
+          id: c.id,
+          name: c.name,
+          dataType: c.dataType,
+          semanticType: c.semanticType,
+          role: c.role,
+          enabled: c.enabled === 1,
+          comment: c.comment,
+          displayName: c.displayName,
+          classification: c.classification,
+          isPk: c.isPk === 1,
+          isNullable: c.isNullable === 1,
+          stats: parseJson<Record<string, unknown>>(c.stats, {}),
+          policy: rule ? rule.action : null,
+        };
+      }),
+      // 表级治理配置（时间维度与语义模型开关存放在语义层表上）
+      semanticConfig: semTables.length
+        ? { id: semTables[0].id, enabled: semTables[0].enabled === 1, timeDimension: obj.timeDimension }
+        : null,
+      tableConfig: { timeDimension: obj.timeDimension, inSemanticLayer: semTables.length > 0 },
+      // 绑定到本表的业务术语（含字段绑定）
+      glossaryAll: glos
+        .filter((g) => parseJson<{ object: string }[]>(g.bindings, []).some((b) => b.object === obj.name || b.object === `${obj.schemaName}.${obj.name}`))
+        .map((g) => ({
+          id: g.id,
+          term: g.term,
+          definition: g.definition,
+          status: g.status,
+          synonyms: parseJson<string[]>(g.synonyms, []),
+          columns: parseJson<{ object: string; column: string }[]>(g.bindings, [])
+            .filter((b) => b.object === obj.name || b.object === `${obj.schemaName}.${obj.name}`)
+            .map((b) => b.column)
+            .filter(Boolean),
+        })),
+      // 本表的质量规则 + 最近一次结果
+      quality: await db
+        .select()
+        .from(qualityRules)
+        .where(eq(qualityRules.datasourceId, ds.id))
+        .then(async (all) => {
+            const mine = all.filter((r) => r.tableName === obj.name && (!r.schemaName || r.schemaName === obj.schemaName || r.schemaName === "main"));
+            const results = mine.length
+              ? await db.select().from(qualityResults).where(inArray(qualityResults.ruleId, mine.map((m) => m.id))).orderBy(desc(qualityResults.runAt))
+              : [];
+            const latest = new Map<string, (typeof results)[number]>();
+            for (const r of results) if (!latest.has(r.ruleId)) latest.set(r.ruleId, r);
+            return mine.map((r) => ({
+              id: r.id,
+              name: r.name,
+              columnName: r.columnName,
+              dimension: r.dimension,
+              type: r.type,
+              threshold: r.threshold,
+              expression: r.expression,
+              severity: r.severity,
+              enabled: r.enabled === 1,
+              schedule: r.schedule,
+              lastResult: latest.get(r.id)
+                ? {
+                    status: latest.get(r.id)!.status,
+                    metricValue: latest.get(r.id)!.metricValue,
+                    message: latest.get(r.id)!.message,
+                    runAt: latest.get(r.id)!.runAt,
+                  }
+                : null,
+            }));
+          }),
+      metrics: metricRows
+        .filter((m) => m.semanticTableId && semIds.has(m.semanticTableId))
+        .map((m) => ({ id: m.id, code: m.code, name: m.name, agg: m.agg, metricColumn: m.metricColumn, status: m.status, unit: m.unit })),
+      glossary: glos
+        .filter((g) => {
+          const b = parseJson<{ object: string }[]>(g.bindings, []);
+          return b.some((x) => x.object === obj.name || x.object === `${obj.schemaName}.${obj.name}`);
+        })
+        .map((g) => ({ id: g.id, term: g.term, definition: g.definition, status: g.status })),
+      inSemanticLayer: semTables.length > 0,
+      sample,
+      policy: {
+        unrestricted: user.isAdmin || can(user, "catalog:write"),
+        scopes: plan.scope.scopes.map((s) => ({ name: s.name, rows: s.rowRules.length, cols: s.columnRules.length })),
+      },
+    });
+  });
+}
+
+/** 维护字段的业务信息 */
+export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
+  return handle(async () => {
+    await requirePermission("catalog:write");
+    const { id } = await ctx.params;
+    const body = await json<{
+      timeDimension?: string;
+      columnId?: string;
+      displayName?: string;
+      comment?: string;
+      semanticType?: string;
+      role?: string;
+      enabled?: boolean;
+      classification?: string;
+    }>(req);
+    // 表级：时间维度字段直接配置在表上，不依赖是否纳入语义模型
+    if (body.timeDimension !== undefined) {
+      if (body.timeDimension) {
+        const cols = await db.select().from(columns).where(eq(columns.objectId, id));
+        if (!cols.some((c) => c.name === body.timeDimension)) return fail(400, "时间维度必须是本表字段");
+      }
+      await db.update(objects).set({ timeDimension: body.timeDimension || "" }).where(eq(objects.id, id));
+      return Response.json({ ok: true });
+    }
+
+    if (!body.columnId) return fail(400, "缺少 columnId");
+    const [col] = await db.select().from(columns).where(eq(columns.id, body.columnId)).limit(1);
+    if (!col || col.objectId !== id) return fail(404, "字段不存在");
+    await db
+      .update(columns)
+      .set({
+        ...(body.displayName !== undefined ? { displayName: body.displayName } : {}),
+        ...(body.comment !== undefined ? { comment: body.comment } : {}),
+        ...(body.semanticType !== undefined ? { semanticType: body.semanticType } : {}),
+        ...(body.role !== undefined ? { role: body.role } : {}),
+        ...(body.enabled !== undefined ? { enabled: body.enabled ? 1 : 0 } : {}),
+        ...(body.classification !== undefined ? { classification: body.classification } : {}),
+      })
+      .where(eq(columns.id, body.columnId));
+    return Response.json({ ok: true });
+  });
+}
+
+/** 对全部字段重新推断语义类型与敏感级别（批量，用于扫描后一键补全） */
+export async function PUT(req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
+  return handle(async () => {
+    await requirePermission("catalog:write");
+    const { id } = await ctx.params;
+    const cols = await db.select().from(columns).where(eq(columns.objectId, id));
+    for (const c of cols) {
+      const cls = classifyColumn(c.name, c.comment);
+      const st = guessSemanticType(c.name, c.dataType, c.isPk === 1);
+      await db
+        .update(columns)
+        .set({
+          semanticType: st,
+          role: c.role === "none" ? guessColumnRole(st) : c.role,
+          classification: c.classification === "none" ? cls.classification : c.classification,
+        })
+        .where(eq(columns.id, c.id));
+    }
+    return Response.json({ updated: cols.length });
+  });
+}

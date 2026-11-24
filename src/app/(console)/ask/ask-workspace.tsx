@@ -1,0 +1,1032 @@
+"use client";
+
+import { useState, useRef, useEffect } from "react";
+import {
+  Sparkles,
+  Send,
+  Loader2,
+  ChevronDown,
+  ChevronRight,
+  Code2,
+  ShieldCheck,
+  Database,
+  Ruler,
+  BookMarked,
+  Table2,
+  BarChart3,
+  AlertTriangle,
+  Info,
+  Clock,
+  Copy,
+  Check,
+  MessageSquarePlus,
+  Lock,
+  Filter,
+  EyeOff,
+  Settings2,
+  Lightbulb,
+  RefreshCw,
+  Download,
+} from "lucide-react";
+import Link from "next/link";
+import {
+  ResponsiveContainer,
+  LineChart as RLineChart,
+  Line,
+  BarChart,
+  Bar,
+  PieChart as RPieChart,
+  Pie,
+  Cell,
+  XAxis,
+  YAxis,
+  CartesianGrid,
+  Tooltip,
+  Legend,
+} from "recharts";
+import { api, useToast } from "@/components/ui/toast";
+import { Select } from "@/components/ui/select";
+import { cn } from "@/components/ui/cn";
+import { formatNumber } from "@/lib/utils";
+import type { AskResult, SourceItem as Source, PolicyPanel, Conversation } from "./types";
+
+type ChatItem =
+  | { kind: "user"; id: string; text: string }
+  | { kind: "assistant"; id: string; result: AskResult };
+
+/* ------------------------------------------------------------------ 主组件 */
+
+export function AskWorkspace({
+  user,
+  sources,
+  hasModel,
+  canManageModel,
+  samples,
+  initialQuestion,
+  initialDatasourceId,
+}: {
+  user: { id: string; name: string; isAdmin: boolean };
+  sources: Source[];
+  hasModel: boolean;
+  canManageModel: boolean;
+  samples: { q: string; tag: string }[];
+  initialQuestion: string;
+  initialDatasourceId: string;
+}) {
+  const toast = useToast();
+  const [dsId, setDsId] = useState(initialDatasourceId);
+  const [input, setInput] = useState(initialQuestion);
+  const [items, setItems] = useState<ChatItem[]>([]);
+  const [conversationId, setConversationId] = useState<string | null>(null);
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [step, setStep] = useState(0);
+  const [policy, setPolicy] = useState<PolicyPanel | null>(null);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const autoRan = useRef(false);
+
+  const loadConversations = () =>
+    api<Conversation[]>("/api/ask?what=conversations")
+      .then(setConversations)
+      .catch(() => {});
+
+  useEffect(() => {
+    void loadConversations();
+  }, []);
+
+  useEffect(() => {
+    if (!dsId) return;
+    api<PolicyPanel>(`/api/ask?what=policy&datasourceId=${dsId}`)
+      .then(setPolicy)
+      .catch(() => setPolicy(null));
+  }, [dsId]);
+
+  useEffect(() => {
+    scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
+  }, [items.length, loading]);
+
+  // 供“示例问题”与外部链接直接带参数触发
+  useEffect(() => {
+    if (initialQuestion && !autoRan.current) {
+      autoRan.current = true;
+      void submit(initialQuestion);
+    }
+    // 仅在首次挂载时自动执行 URL 中带入的问题
+  }, []);
+
+  const stepTimer = useRef<ReturnType<typeof setInterval> | null>(null);
+  useEffect(() => {
+    if (!loading) {
+      if (stepTimer.current) clearInterval(stepTimer.current);
+      setStep(0);
+      return;
+    }
+    stepTimer.current = setInterval(() => setStep((s) => (s < 3 ? s + 1 : s)), 2600);
+    return () => {
+      if (stepTimer.current) clearInterval(stepTimer.current);
+    };
+  }, [loading]);
+
+  async function submit(question: string) {
+    const text = question.trim();
+    if (!text || loading) return;
+    if (!dsId) {
+      toast.push({ kind: "warning", title: "请先选择数据源" });
+      return;
+    }
+    setInput("");
+    const userId = `u_${Date.now()}`;
+    setItems((prev) => [...prev, { kind: "user", id: userId, text }]);
+    setLoading(true);
+    try {
+      const res = await api<AskResult>("/api/ask", {
+        method: "POST",
+        body: JSON.stringify({ question: text, conversationId, datasourceId: dsId }),
+      });
+      setConversationId(res.conversationId);
+      setItems((prev) => [...prev, { kind: "assistant", id: `a_${Date.now()}`, result: res }]);
+      void loadConversations();
+      if (res.status === "error") {
+        toast.push({ kind: "error", title: "问数失败", description: res.error });
+      } else if (res.status === "blocked") {
+        toast.push({ kind: "warning", title: "请求被权限或安全检查拦截", description: res.error });
+      }
+    } catch (e) {
+      const msg = (e as Error).message;
+      setItems((prev) => [
+        ...prev,
+        {
+          kind: "assistant",
+          id: `a_${Date.now()}`,
+          result: { status: "error", conversationId: conversationId ?? "", question: text, error: msg },
+        },
+      ]);
+      toast.push({ kind: "error", title: "请求失败", description: msg });
+    } finally {
+      setLoading(false);
+      inputRef.current?.focus();
+    }
+  }
+
+  async function openConversation(id: string) {
+    try {
+      const msgs = await api<{ id: string; role: string; content: string; payload: AskResult; createdAt: number }[]>(
+        `/api/ask?what=messages&conversationId=${id}`,
+      );
+      const conv = conversations.find((c) => c.id === id);
+      setItems(
+        msgs
+          .filter((m) => m.role === "user" || (m.role === "assistant" && m.payload && "status" in m.payload))
+          .map((m) =>
+            m.role === "user"
+              ? ({ kind: "user", id: m.id, text: m.content } as ChatItem)
+              : ({ kind: "assistant", id: m.id, result: m.payload } as ChatItem),
+          ),
+      );
+      setConversationId(id);
+      if (conv?.datasourceId) setDsId(conv.datasourceId);
+    } catch (e) {
+      toast.push({ kind: "error", title: "加载会话失败", description: (e as Error).message });
+    }
+  }
+
+  function newConversation() {
+    setConversationId(null);
+    setItems([]);
+    inputRef.current?.focus();
+  }
+
+  const askDisabled = loading || !hasModel || !sources.some((s) => s.accessible);
+  const activeSource = sources.find((s) => s.id === dsId);
+
+  return (
+    <div className="flex h-[calc(100vh-2.5rem)] flex-col lg:h-[calc(100vh-2.5rem)]">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-brand-700 to-brand-500 text-white shadow-sm">
+            <Sparkles className="h-4.5 w-4.5" />
+          </div>
+          <div className="min-w-0">
+            <h1 className="text-[18px] font-semibold leading-tight">智能问数</h1>
+            <p className="truncate text-[12px] text-slate-500">指标口径 · 业务术语 · 语义关联 · 数据权限，全部自动代入</p>
+          </div>
+        </div>
+        <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
+            <Database className="h-4 w-4 text-slate-400" />
+            <Select
+              width="w-[220px]"
+              value={dsId}
+              onChange={(v) => {
+                setDsId(v);
+                if (items.length > 0) newConversation();
+              }}
+              options={sources.map((s) => ({
+                value: s.id,
+                label: `${s.name}${s.accessible ? "" : "（无授权）"}`,
+                hint: `${s.type.toUpperCase()} · 可问 ${s.tables} 张表`,
+              }))}
+              ariaLabel="选择数据源"
+            />
+          </div>
+          <button type="button" className="btn-secondary" onClick={newConversation}>
+            <MessageSquarePlus className="h-4 w-4" />
+            新对话
+          </button>
+          <button
+            type="button"
+            className="btn-ghost px-2"
+            onClick={() => setSidebarOpen((v) => !v)}
+            aria-label={sidebarOpen ? "收起历史会话" : "展开历史会话"}
+            title={sidebarOpen ? "收起历史" : "展开历史"}
+          >
+            <Clock className="h-4 w-4" />
+          </button>
+        </div>
+      </div>
+
+      {!hasModel && (
+        <div className="mb-3 flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+          <div className="text-[12.5px] leading-relaxed text-amber-900">
+            <p className="font-medium">尚未配置可用的大模型，问数功能暂不可用。</p>
+            <p className="mt-0.5 text-amber-800">
+              平台支持任意 OpenAI 兼容接口（DeepSeek / Qwen / Moonshot / vLLM / Ollama 等）。
+              {canManageModel ? (
+                <Link href="/admin/models" className="ml-1 font-medium underline">
+                  前往「模型管理」配置 →
+                </Link>
+              ) : (
+                " 请联系管理员在「模型管理」中添加。"
+              )}
+            </p>
+          </div>
+        </div>
+      )}
+
+      <div className="flex min-h-0 flex-1 gap-4">
+        {/* 主体 */}
+        <div className="flex min-w-0 flex-1 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white">
+          <div ref={scrollRef} className="flex-1 overflow-y-auto px-4 py-4 sm:px-6">
+            {items.length === 0 ? (
+              <Welcome
+                sources={sources}
+                dsId={dsId}
+                samples={samples}
+                onPick={(q) => submit(q)}
+                policy={policy}
+                disabled={askDisabled}
+                hasModel={hasModel}
+              />
+            ) : (
+              <div className="mx-auto max-w-4xl space-y-6">
+                {items.map((it) =>
+                  it.kind === "user" ? (
+                    <div key={it.id} className="flex justify-end">
+                      <div className="max-w-[85%] rounded-2xl rounded-tr-md bg-brand-800 px-3.5 py-2 text-[13.5px] leading-relaxed text-white">
+                        {it.text}
+                      </div>
+                    </div>
+                  ) : (
+                    <AssistantCard key={it.id} result={it.result} sources={sources} onRetry={(q) => submit(q)} />
+                  ),
+                )}
+                {loading && <ThinkingSteps step={step} />}
+              </div>
+            )}
+          </div>
+
+          {/* 输入区 */}
+          <div className="border-t border-slate-200 bg-white px-3 py-3 sm:px-4">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void submit(input);
+              }}
+              className="mx-auto max-w-4xl"
+            >
+              <div className="flex items-end gap-2 rounded-xl border border-slate-300 bg-white p-1.5 transition-shadow focus-within:border-brand-700 focus-within:ring-[3px] focus-within:ring-brand-800/15">
+                <textarea
+                  ref={inputRef}
+                  value={input}
+                  onChange={(e) => setInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      void submit(input);
+                    }
+                  }}
+                  rows={1}
+                  placeholder={
+                    activeSource?.accessible
+                      ? "用自然语言提问，例如：近 6 个月各大区的销售额趋势"
+                      : "当前账号在此数据源上没有可访问的表"
+                  }
+                  className="max-h-40 min-h-[36px] flex-1 resize-none bg-transparent px-2 py-1.5 text-[13.5px] leading-relaxed outline-none placeholder:text-slate-400"
+                  disabled={loading}
+                  aria-label="输入问题"
+                />
+                <button type="submit" disabled={askDisabled || !input.trim()} className="btn-primary h-9 shrink-0 px-3">
+                  {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
+                  <span className="hidden sm:inline">{loading ? "分析中" : "提问"}</span>
+                </button>
+              </div>
+              <div className="mt-1.5 flex items-center justify-between px-1 text-[11px] text-slate-400">
+                <span>
+                  <span className="kbd">Enter</span> 发送 · <span className="kbd">Shift</span>+<span className="kbd">Enter</span> 换行
+                </span>
+                <span className="hidden sm:inline">结果会附带 SQL、口径与权限说明，便于复核</span>
+              </div>
+            </form>
+          </div>
+        </div>
+
+        {/* 右侧：历史 + 权限 */}
+        {sidebarOpen && (
+          <aside className="hidden w-[260px] shrink-0 flex-col gap-3 overflow-y-auto xl:flex">
+            <section className="card">
+              <div className="card-header py-2.5">
+                <h2 className="text-[13px] font-semibold text-slate-800">历史会话</h2>
+                <button type="button" className="text-slate-400 hover:text-slate-600" onClick={newConversation} aria-label="新对话">
+                  <MessageSquarePlus className="h-4 w-4" />
+                </button>
+              </div>
+              <ul className="max-h-[38vh] overflow-y-auto py-1">
+                {conversations.length === 0 && <li className="px-3 py-4 text-center text-[12px] text-slate-400">暂无历史</li>}
+                {conversations.map((c) => (
+                  <li key={c.id}>
+                    <button
+                      type="button"
+                      onClick={() => openConversation(c.id)}
+                      className={cn(
+                        "w-full px-3 py-2 text-left transition-colors hover:bg-slate-50",
+                        c.id === conversationId && "bg-brand-50/60",
+                      )}
+                    >
+                      <p className="truncate text-[12.5px] text-slate-800">{c.title}</p>
+                      <p className="text-[11px] text-slate-400">最近 {new Date(c.updatedAt * 1000).toLocaleDateString("zh-CN")}</p>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </section>
+
+            <PolicyCard policy={policy} user={user} canManage={false} />
+          </aside>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ 欢迎 / 示例 */
+
+function Welcome({
+  sources,
+  dsId,
+  samples,
+  onPick,
+  policy,
+  disabled,
+  hasModel,
+}: {
+  sources: Source[];
+  dsId: string;
+  samples: { q: string; tag: string }[];
+  onPick: (q: string) => void;
+  policy: PolicyPanel | null;
+  disabled: boolean;
+  hasModel: boolean;
+}) {
+  const src = sources.find((s) => s.id === dsId);
+  const noAccess = src && !src.accessible;
+  return (
+    <div className="mx-auto max-w-2xl py-10">
+      <div className="text-center">
+        <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-br from-brand-700 to-brand-500 text-white shadow-sm">
+          <Sparkles className="h-6 w-6" />
+        </div>
+        <h2 className="mt-3 text-[19px] font-semibold text-slate-900">问一个业务问题</h2>
+        <p className="mx-auto mt-1 max-w-md text-[13px] leading-relaxed text-slate-500">
+          系统会先在你的数据授权范围内检索指标口径、业务术语和表结构，再生成并校验 SQL —— 你可以看到全过程。
+        </p>
+      </div>
+
+      {noAccess && (
+        <div className="mx-auto mt-4 flex max-w-md items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-[12.5px] text-amber-900">
+          <Lock className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+          <span>当前账号在「{src.name}」上没有数据授权，请联系管理员在「用户与角色 → 数据授权」中授予。</span>
+        </div>
+      )}
+
+      <div className="mt-6">
+        <p className="mb-2 flex items-center gap-1.5 text-[12px] font-medium text-slate-500">
+          <Lightbulb className="h-3.5 w-3.5" />
+          试试这些问题（基于当前已认证的指标）
+        </p>
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          {samples.map((s) => (
+            <button
+              key={s.q}
+              type="button"
+              disabled={disabled}
+              onClick={() => onPick(s.q)}
+              className="group flex items-start justify-between gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-left transition-all hover:border-brand-300 hover:bg-brand-50/30 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <span className="text-[13px] leading-snug text-slate-700 group-hover:text-slate-900">{s.q}</span>
+              <span className="badge-slate shrink-0">{s.tag}</span>
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {policy && (
+        <div className="mt-6 rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-3">
+          <div className="flex items-center justify-between text-[12px]">
+            <span className="flex items-center gap-1.5 font-medium text-slate-600">
+              <ShieldCheck className="h-3.5 w-3.5" />
+              你的数据权限
+            </span>
+            <span className="num text-slate-500">
+              可见 {policy.visibleTables} / {policy.totalTables} 张表
+            </span>
+          </div>
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {policy.unrestricted && <span className="badge-green">全量可见</span>}
+            {policy.scope.scopes.map((s) => (
+              <span key={s.id} className="badge-blue">
+                {s.name}
+              </span>
+            ))}
+            {policy.scope.scopes.length === 0 && !policy.unrestricted && <span className="badge-slate">无数据范围</span>}
+          </div>
+        </div>
+      )}
+      {!hasModel && <p className="mt-4 text-center text-[12px] text-amber-700">配置模型后才可提问</p>}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ 思考步骤 */
+
+const STEPS = [
+  { label: "检索治理上下文", desc: "授权过滤 → 指标 / 术语 / 表召回" },
+  { label: "生成 SQL", desc: "按方言与口径生成单条查询" },
+  { label: "安全与权限校验", desc: "SQL 闸门 + 行级过滤 + 列级遮蔽" },
+  { label: "执行并出图", desc: "只读执行，自动选择图表" },
+];
+
+function ThinkingSteps({ step }: { step: number }) {
+  return (
+    <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-3.5">
+      <div className="mb-2.5 flex items-center gap-2 text-[12.5px] font-medium text-slate-600">
+        <Loader2 className="h-3.5 w-3.5 animate-spin text-brand-700" />
+        正在分析…
+      </div>
+      <ol className="space-y-1.5">
+        {STEPS.map((s, i) => {
+          const state = i < step ? "done" : i === step ? "active" : "todo";
+          return (
+            <li key={s.label} className="flex items-center gap-2">
+              <span
+                className={cn(
+                  "flex h-4 w-4 shrink-0 items-center justify-center rounded-full",
+                  state === "done" && "bg-emerald-500 text-white",
+                  state === "active" && "border-2 border-brand-600 bg-white",
+                  state === "todo" && "border border-slate-300 bg-white",
+                )}
+              >
+                {state === "done" && <Check className="h-2.5 w-2.5" />}
+              </span>
+              <span className={cn("text-[12px]", state === "todo" ? "text-slate-400" : "text-slate-700")}>
+                {s.label}
+                <span className="ml-1.5 text-[11.5px] text-slate-400">{s.desc}</span>
+              </span>
+            </li>
+          );
+        })}
+      </ol>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ 回答卡片 */
+
+function AssistantCard({ result, sources, onRetry }: { result: AskResult; sources: Source[]; onRetry: (q: string) => void }) {
+  const [tab, setTab] = useState<"chart" | "table" | "sql">("chart");
+  const [showContext, setShowContext] = useState(false);
+  const src = sources.find((s) => s.id === result.context?.datasourceId);
+
+  if (result.status === "clarify") {
+    return (
+      <div className="flex gap-2.5">
+        <Avatar />
+        <div className="min-w-0 flex-1">
+          <div className="rounded-xl border border-amber-200 bg-amber-50/60 px-3.5 py-3">
+            <p className="flex items-center gap-1.5 text-[13px] font-medium text-amber-900">
+              <Info className="h-3.5 w-3.5" />
+              {result.title || "需要更多信息"}
+            </p>
+            <p className="mt-1 text-[13px] leading-relaxed text-amber-900/90">{result.explanation}</p>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (result.status === "blocked" || result.status === "error") {
+    return (
+      <div className="flex gap-2.5">
+        <Avatar />
+        <div className="min-w-0 flex-1">
+          <div
+            className={cn(
+              "rounded-xl border px-3.5 py-3",
+              result.status === "blocked" ? "border-amber-200 bg-amber-50/60" : "border-red-200 bg-red-50/50",
+            )}
+          >
+            <p className={cn("flex items-center gap-1.5 text-[13px] font-medium", result.status === "blocked" ? "text-amber-900" : "text-red-800")}>
+              {result.status === "blocked" ? <ShieldCheck className="h-3.5 w-3.5" /> : <AlertTriangle className="h-3.5 w-3.5" />}
+              {result.status === "blocked" ? "已拦截：不满足权限或安全策略" : "问数失败"}
+            </p>
+            <p className="mt-1 text-[12.5px] leading-relaxed text-slate-700">{result.error}</p>
+            {result.sql && <SqlBlock sql={result.sql} />}
+          </div>
+          <div className="mt-2 flex gap-2">
+            <button type="button" className="btn-secondary btn-sm" onClick={() => onRetry(result.question)}>
+              <RefreshCw className="h-3.5 w-3.5" />
+              重试
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const rows = result.rows ?? [];
+  const chart = result.chart ?? "table";
+  const context = result.context;
+  const policy = result.policy;
+
+  return (
+    <div className="flex gap-2.5">
+      <Avatar />
+      <div className="min-w-0 flex-1 space-y-2.5">
+        {/* 结论 */}
+        <div>
+          <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+            <h3 className="text-[15px] font-semibold text-slate-900">{result.title || "查询结果"}</h3>
+            <span className="num text-[11.5px] text-slate-400">
+              {formatNumber(result.rowCount ?? 0)} 行 · {result.durationMs ?? 0} ms
+              {result.tokens ? ` · ${result.tokens} tokens` : ""}
+            </span>
+          </div>
+          {result.explanation && <p className="mt-1 text-[13px] leading-relaxed text-slate-600">{result.explanation}</p>}
+        </div>
+
+        {/* 治理上下文徽标 */}
+        {context && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {context.metrics.map((m) => (
+              <span key={m.code} className="badge-amber" title={m.expression}>
+                <Ruler className="h-3 w-3" />
+                {m.name}
+              </span>
+            ))}
+            {context.terms.map((t) => (
+              <span key={t.term} className="badge-violet" title={t.definition}>
+                <BookMarked className="h-3 w-3" />
+                {t.term}
+              </span>
+            ))}
+            {context.tables.slice(0, 4).map((t) => (
+              <span key={t.id} className={t.certified ? "badge-blue" : "badge-slate"} title={t.name}>
+                <Table2 className="h-3 w-3" />
+                {t.displayName || t.name}
+              </span>
+            ))}
+            {src && <span className="badge-slate">{src.name}</span>}
+            <button
+              type="button"
+              onClick={() => setShowContext((v) => !v)}
+              className="inline-flex h-5 items-center gap-0.5 rounded-md px-1.5 text-[11px] font-medium text-brand-700 hover:bg-brand-50"
+            >
+              {showContext ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+              治理上下文
+            </button>
+          </div>
+        )}
+
+        {showContext && context && (
+          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-[12px] leading-relaxed text-slate-600 animate-fade-in">
+            {context.metrics.length > 0 && (
+              <p>
+                <span className="font-medium text-slate-700">指标口径：</span>
+                {context.metrics.map((m) => `${m.name}（${m.expression || "—"}）`).join("；")}
+              </p>
+            )}
+            {context.terms.length > 0 && (
+              <p className="mt-1">
+                <span className="font-medium text-slate-700">业务术语：</span>
+                {context.terms.map((t) => `${t.term} = ${t.definition}`).join("；")}
+              </p>
+            )}
+            <p className="mt-1">
+              <span className="font-medium text-slate-700">召回表：</span>
+              {context.tables.map((t) => `${t.name}${t.displayName && t.displayName !== t.name ? `(${t.displayName})` : ""}`).join("、")}
+            </p>
+            {context.notes.length > 0 && (
+              <p className="mt-1 text-amber-700">
+                <span className="font-medium">提示：</span>
+                {context.notes.join("；")}
+              </p>
+            )}
+            {result.thought && (
+              <p className="mt-1 text-slate-500">
+                <span className="font-medium text-slate-700">模型思路：</span>
+                {result.thought}
+              </p>
+            )}
+          </div>
+        )}
+
+        {/* 权限说明 */}
+        {policy && (policy.filters.length > 0 || policy.masks.length > 0) && (
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg bg-blue-50/70 px-2.5 py-1.5 text-[11.5px] text-blue-900 ring-1 ring-inset ring-blue-600/10">
+            <span className="flex items-center gap-1 font-medium">
+              <ShieldCheck className="h-3.5 w-3.5" />
+              数据权限已生效
+            </span>
+            {policy.filters.map((f, i) => (
+              <span key={i} className="inline-flex items-center gap-1">
+                <Filter className="h-3 w-3" />
+                {f.column} {f.operator === "in" ? "∈" : f.operator === "not_in" ? "∉" : f.operator} [
+                {f.values.join(",") || "按授权解析"}] · {f.scopeName}
+              </span>
+            ))}
+            {policy.masks.map((m, i) => (
+              <span key={`m${i}`} className="inline-flex items-center gap-1">
+                <EyeOff className="h-3 w-3" />
+                {m.column} {m.action === "mask" ? "已遮蔽" : "禁止访问"} · {m.scopeName}
+              </span>
+            ))}
+          </div>
+        )}
+
+        {/* 结果切换 */}
+        <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
+          <div className="flex items-center justify-between border-b border-slate-200 px-1.5">
+            <div role="tablist" className="flex items-center">
+              {[
+                { key: "chart", label: "图表", icon: BarChart3, enabled: chart !== "table" && rows.length > 0 },
+                { key: "table", label: "数据表", icon: Table2, enabled: rows.length > 0 },
+                { key: "sql", label: "SQL", icon: Code2, enabled: true },
+              ].map((t) => {
+                const Icon = t.icon;
+                const active = tab === t.key || (t.key === "chart" && tab === "chart" && !t.enabled);
+                if (!t.enabled) return null;
+                return (
+                  <button
+                    key={t.key}
+                    role="tab"
+                    aria-selected={active}
+                    type="button"
+                    onClick={() => setTab(t.key as typeof tab)}
+                    className={cn(
+                      "inline-flex h-9 items-center gap-1.5 border-b-2 px-2.5 text-[12.5px] font-medium transition-colors",
+                      active ? "border-brand-800 text-brand-800" : "border-transparent text-slate-500 hover:text-slate-800",
+                    )}
+                  >
+                    <Icon className="h-3.5 w-3.5" />
+                    {t.label}
+                  </button>
+                );
+              })}
+            </div>
+            {tab !== "sql" && rows.length > 0 && <DownloadCsvButton rows={rows} title={result.title ?? "result"} />}
+          </div>
+
+          <div className="p-3">
+            {tab === "chart" &&
+              (chart === "table" || rows.length === 0 ? (
+                <ResultTable result={result} />
+              ) : (
+                <ChartView result={result} chart={chart} />
+              ))}
+            {tab === "table" && <ResultTable result={result} />}
+            {tab === "sql" && (
+              <div className="space-y-2">
+                <SqlBlock sql={result.sql ?? ""} label="模型生成 SQL" />
+                {result.guardedSql && result.guardedSql.trim() !== (result.sql ?? "").trim() && (
+                  <SqlBlock sql={result.guardedSql} label="实际执行 SQL（已应用权限改写与 LIMIT）" tone="emerald" />
+                )}
+                {result.warnings && result.warnings.length > 0 && (
+                  <ul className="space-y-0.5 text-[11.5px] text-amber-700">
+                    {result.warnings.map((w) => (
+                      <li key={w}>· {w}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function Avatar() {
+  return (
+    <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-amber-500 to-amber-600 text-white shadow-sm">
+      <Sparkles className="h-3.5 w-3.5" />
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ 图表 */
+
+const PALETTE = ["#1E40AF", "#D97706", "#059669", "#7C3AED", "#DC2626", "#0891B2", "#65A30D", "#DB2777"];
+
+function toNumber(v: unknown): number {
+  if (typeof v === "number") return v;
+  const n = Number(String(v ?? "").replace(/,/g, ""));
+  return Number.isFinite(n) ? n : 0;
+}
+
+function ChartView({ result, chart }: { result: AskResult; chart: "line" | "bar" | "pie" | "kpi" }) {
+  const rows = result.rows ?? [];
+  const x = result.xField;
+  const ys = (result.yFields ?? []).filter(Boolean);
+
+  if (chart === "kpi" || ys.length === 0) {
+    const key = ys[0] ?? Object.keys(rows[0] ?? {})[0];
+    const val = rows[0]?.[key];
+    return (
+      <div className="flex flex-col items-center justify-center py-10">
+        <span className="text-[12.5px] text-slate-500">{key}</span>
+        <span className="num mt-1 text-[34px] font-semibold tracking-tight text-slate-900">{formatValue(val)}</span>
+      </div>
+    );
+  }
+
+  const data = rows.slice(0, 60).map((r) => {
+    const o: Record<string, unknown> = { __x: String(r[x ?? ""] ?? "") };
+    for (const y of ys) o[y] = toNumber(r[y]);
+    return o;
+  });
+
+  if (chart === "pie") {
+    const y = ys[0];
+    const pieData = data.slice(0, 8).map((d) => ({ name: String(d.__x), value: Number(d[y]) }));
+    return (
+      <div className="flex flex-col items-center gap-3 sm:flex-row sm:justify-center">
+        <div className="h-[260px] w-full sm:w-[320px]">
+          <ResponsiveContainer width="100%" height="100%">
+            <RPieChart>
+              <Pie data={pieData} dataKey="value" nameKey="name" cx="50%" cy="50%" outerRadius={92} innerRadius={46} paddingAngle={1} isAnimationActive={false}>
+                {pieData.map((_, i) => (
+                  <Cell key={i} fill={PALETTE[i % PALETTE.length]} stroke="#fff" strokeWidth={1.5} />
+                ))}
+              </Pie>
+              <Tooltip formatter={(v) => formatValue(v as number)} contentStyle={TOOLTIP_STYLE} />
+            </RPieChart>
+          </ResponsiveContainer>
+        </div>
+        <ul className="w-full max-w-[240px] space-y-1.5">
+          {pieData.map((d, i) => {
+            const total = pieData.reduce((s, x) => s + x.value, 0) || 1;
+            return (
+              <li key={d.name} className="flex items-center gap-2 text-[12px]">
+                <span className="h-2.5 w-2.5 shrink-0 rounded-sm" style={{ background: PALETTE[i % PALETTE.length] }} />
+                <span className="min-w-0 flex-1 truncate text-slate-700">{d.name}</span>
+                <span className="num text-slate-500">{((d.value / total) * 100).toFixed(1)}%</span>
+              </li>
+            );
+          })}
+        </ul>
+      </div>
+    );
+  }
+
+  const height = 280;
+  return (
+    <div style={{ width: "100%", height, minWidth: 0 }}>
+      <ResponsiveContainer width="100%" height="100%">
+        {chart === "line" ? (
+          <RLineChart data={data} margin={{ top: 8, right: 16, bottom: 4, left: 4 }}>
+            <CartesianGrid stroke="#eef2f7" vertical={false} />
+            <XAxis dataKey="__x" tick={{ fontSize: 11, fill: "#64748b" }} tickLine={false} axisLine={{ stroke: "#e2e8f0" }} minTickGap={16} />
+            <YAxis tick={{ fontSize: 11, fill: "#64748b" }} tickLine={false} axisLine={false} width={64} tickFormatter={(v) => shortNum(v)} />
+            <Tooltip contentStyle={TOOLTIP_STYLE} formatter={(v) => formatValue(v as number)} />
+            {ys.length > 1 && <Legend wrapperStyle={{ fontSize: 12 }} />}
+            {ys.map((y, i) => (
+              <Line
+                key={y}
+                type="monotone"
+                dataKey={y}
+                stroke={PALETTE[i % PALETTE.length]}
+                strokeWidth={2}
+                dot={data.length <= 20 ? { r: 2.5 } : false}
+                activeDot={{ r: 4 }}
+                name={y}
+                isAnimationActive={false}
+              />
+            ))}
+          </RLineChart>
+        ) : (
+          <BarChart data={data} margin={{ top: 8, right: 16, bottom: 4, left: 4 }}>
+            <CartesianGrid stroke="#eef2f7" vertical={false} />
+            <XAxis dataKey="__x" tick={{ fontSize: 11, fill: "#64748b" }} tickLine={false} axisLine={{ stroke: "#e2e8f0" }} interval={0} angle={data.length > 10 ? -25 : 0} textAnchor={data.length > 10 ? "end" : "middle"} height={data.length > 10 ? 56 : 30} />
+            <YAxis tick={{ fontSize: 11, fill: "#64748b" }} tickLine={false} axisLine={false} width={64} tickFormatter={(v) => shortNum(v)} />
+            <Tooltip contentStyle={TOOLTIP_STYLE} formatter={(v) => formatValue(v as number)} cursor={{ fill: "rgba(30,64,175,0.05)" }} />
+            {ys.length > 1 && <Legend wrapperStyle={{ fontSize: 12 }} />}
+            {ys.map((y, i) => (
+              <Bar key={y} dataKey={y} fill={PALETTE[i % PALETTE.length]} radius={[3, 3, 0, 0]} maxBarSize={44} name={y} isAnimationActive={false} />
+            ))}
+          </BarChart>
+        )}
+      </ResponsiveContainer>
+    </div>
+  );
+}
+
+const TOOLTIP_STYLE: React.CSSProperties = {
+  borderRadius: 8,
+  border: "1px solid #e2e8f0",
+  fontSize: 12,
+  boxShadow: "0 8px 24px -6px rgb(15 23 42 / 0.12)",
+};
+
+function shortNum(v: number): string {
+  const abs = Math.abs(v);
+  if (abs >= 1e8) return `${(v / 1e8).toFixed(1)}亿`;
+  if (abs >= 1e4) return `${(v / 1e4).toFixed(abs >= 1e6 ? 0 : 1)}万`;
+  return String(Math.round(v * 100) / 100);
+}
+
+function formatValue(v: unknown): string {
+  if (v === null || v === undefined || v === "") return "—";
+  if (typeof v === "number" || (typeof v === "string" && v !== "" && !Number.isNaN(Number(v)) && /^-?\d+(\.\d+)?$/.test(v))) {
+    return shortNum(Number(v));
+  }
+  return String(v);
+}
+
+/* ------------------------------------------------------------------ 表格 */
+
+function ResultTable({ result }: { result: AskResult }) {
+  const rows = result.rows ?? [];
+  const cols = result.columns?.length ? result.columns : rows.length ? Object.keys(rows[0]).map((name) => ({ name, type: "" })) : [];
+  if (rows.length === 0) return <p className="py-8 text-center text-[12.5px] text-slate-400">查询没有返回数据</p>;
+  return (
+    <div className="max-h-[420px] overflow-auto rounded-lg border border-slate-100">
+      <table className="data-table">
+        <thead>
+          <tr>
+            <th className="w-10 text-right">#</th>
+            {cols.map((c) => (
+              <th key={c.name}>{c.name}</th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((r, i) => (
+            <tr key={i}>
+              <td className="num text-right text-slate-400">{i + 1}</td>
+              {cols.map((c) => {
+                const v = r[c.name];
+                const isNum = typeof v === "number" || (typeof v === "string" && /^-?\d+(\.\d+)?$/.test(v));
+                return (
+                  <td key={c.name} className={cn(isNum && "num text-right")}>
+                    {v === null || v === undefined ? <span className="text-slate-300">NULL</span> : String(v)}
+                  </td>
+                );
+              })}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function DownloadCsvButton({ rows, title }: { rows: Record<string, unknown>[]; title: string }) {
+  const [copied, setCopied] = useState(false);
+  function download() {
+    const cols = Object.keys(rows[0] ?? {});
+    const esc = (v: unknown) => {
+      const s = v === null || v === undefined ? "" : String(v);
+      return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const csv = [cols.join(","), ...rows.map((r) => cols.map((c) => esc(r[c])).join(","))].join("\n");
+    const blob = new Blob(["\uFEFF" + csv], { type: "text/csv;charset=utf-8" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `${title}.csv`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1500);
+  }
+  return (
+    <button type="button" onClick={download} className="inline-flex h-7 items-center gap-1 rounded px-2 text-[11.5px] text-slate-500 hover:bg-slate-100 hover:text-slate-700">
+      {copied ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Download className="h-3.5 w-3.5" />}
+      CSV
+    </button>
+  );
+}
+
+/* ------------------------------------------------------------------ SQL 块 */
+
+function SqlBlock({ sql, label, tone }: { sql: string; label?: string; tone?: "emerald" }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div className="overflow-hidden rounded-lg border border-slate-200">
+      <div className="flex items-center justify-between bg-slate-50 px-2.5 py-1">
+        <span className={cn("text-[11px] font-medium", tone === "emerald" ? "text-emerald-700" : "text-slate-500")}>{label ?? "SQL"}</span>
+        <button
+          type="button"
+          onClick={() => {
+            void navigator.clipboard?.writeText(sql);
+            setCopied(true);
+            setTimeout(() => setCopied(false), 1500);
+          }}
+          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-slate-500 hover:bg-white hover:text-slate-700"
+        >
+          {copied ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
+          {copied ? "已复制" : "复制"}
+        </button>
+      </div>
+      <pre className="max-h-64 overflow-auto bg-white px-3 py-2 font-mono text-[11.5px] leading-relaxed text-slate-800">{sql || "—"}</pre>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ 右侧权限卡 */
+
+function PolicyCard({ policy, user, canManage }: { policy: PolicyPanel | null; user: { name: string; isAdmin: boolean }; canManage: boolean }) {
+  return (
+    <section className="card">
+      <div className="card-header py-2.5">
+        <h2 className="flex items-center gap-1.5 text-[13px] font-semibold text-slate-800">
+          <ShieldCheck className="h-4 w-4 text-slate-400" />
+          我的数据权限
+        </h2>
+        {canManage && (
+          <Link href="/admin/users" className="inline-flex items-center gap-1 text-[11.5px] text-brand-700 hover:underline">
+            <Settings2 className="h-3 w-3" />
+            管理
+          </Link>
+        )}
+      </div>
+      <div className="px-3 py-2.5 text-[12px]">
+        {!policy ? (
+          <p className="text-slate-400">加载中…</p>
+        ) : (
+          <>
+            <div className="flex items-center justify-between">
+              <span className="text-slate-500">可见表</span>
+              <span className="num font-medium text-slate-800">
+                {policy.visibleTables} / {policy.totalTables}
+              </span>
+            </div>
+            <div className="mt-2 space-y-1.5">
+              {policy.unrestricted && (
+                <div className="flex items-center gap-1.5 rounded-md bg-emerald-50 px-2 py-1 text-emerald-800">
+                  <Check className="h-3.5 w-3.5" />
+                  管理员全量可见
+                </div>
+              )}
+              {policy.scope.scopes.map((s) => (
+                <div key={s.id} className="rounded-md bg-slate-50 px-2 py-1.5">
+                  <p className="font-medium text-slate-700">{s.name}</p>
+                  {s.rowRules.length > 0 && (
+                    <p className="mt-0.5 text-[11px] text-slate-500">
+                      <Filter className="mr-0.5 inline h-3 w-3" />
+                      行级：{s.rowRules.map((r) => `${r.column} ${r.operator}`).join("，")}
+                    </p>
+                  )}
+                  {s.columnRules.length > 0 && (
+                    <p className="mt-0.5 text-[11px] text-slate-500">
+                      <EyeOff className="mr-0.5 inline h-3 w-3" />
+                      列级：{s.columnRules.map((r) => `${r.column}${r.action === "mask" ? "遮蔽" : "禁用"}`).join("，")}
+                    </p>
+                  )}
+                </div>
+              ))}
+              {policy.scope.scopes.length === 0 && !policy.unrestricted && (
+                <p className="rounded-md bg-amber-50 px-2 py-1.5 text-amber-800">
+                  {user.name} 尚未被授予任何数据范围，请让管理员在「用户与角色」中配置。
+                </p>
+              )}
+            </div>
+          </>
+        )}
+      </div>
+    </section>
+  );
+}
+

@@ -1,0 +1,142 @@
+import { client } from "./index";
+import { CN_WORDS } from "../govern/profile";
+
+/**
+ * 幂等迁移：老库补列、清理历史遗留的自动生成名。
+ * 在 seed 与启动时调用，可安全重复执行。
+ */
+const COLUMNS: { table: string; column: string; ddl: string }[] = [
+  { table: "objects", column: "synced_comment", ddl: "ALTER TABLE objects ADD COLUMN synced_comment TEXT NOT NULL DEFAULT ''" },
+  { table: "objects", column: "time_dimension", ddl: "ALTER TABLE objects ADD COLUMN time_dimension TEXT NOT NULL DEFAULT ''" },
+  { table: "columns", column: "role", ddl: "ALTER TABLE columns ADD COLUMN role TEXT NOT NULL DEFAULT 'none'" },
+  { table: "columns", column: "enabled", ddl: "ALTER TABLE columns ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1" },
+  { table: "semantic_relations", column: "source", ddl: "ALTER TABLE semantic_relations ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'" },
+  { table: "semantic_relations", column: "constraint_name", ddl: "ALTER TABLE semantic_relations ADD COLUMN constraint_name TEXT NOT NULL DEFAULT ''" },
+  { table: "semantic_relations", column: "conditions", ddl: "ALTER TABLE semantic_relations ADD COLUMN conditions TEXT NOT NULL DEFAULT '[]'" },
+  { table: "semantic_relations", column: "description", ddl: "ALTER TABLE semantic_relations ADD COLUMN description TEXT NOT NULL DEFAULT ''" },
+  { table: "semantic_relations", column: "created_by", ddl: "ALTER TABLE semantic_relations ADD COLUMN created_by TEXT NOT NULL DEFAULT ''" },
+  { table: "semantic_relations", column: "created_at", ddl: "ALTER TABLE semantic_relations ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0" },
+  { table: "semantic_relations", column: "updated_at", ddl: "ALTER TABLE semantic_relations ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0" },
+];
+
+/**
+ * 字段角色枚举收敛：旧值 time/id/text/boolean → dimension。
+ * 幂等：只更新仍然存在的旧值。
+ */
+async function migrateSemanticTypes(): Promise<number> {
+  // 语义类型枚举去掉了「维度」：旧的 dimension 归一为「文本」
+  const r = await client.execute("UPDATE columns SET semantic_type = 'text' WHERE semantic_type = 'dimension'");
+  // 业务角色初值：数值型 → 指标，其余有意义的类型 → 维度，未知 → 未归类
+  const r2 = await client.execute(
+    "UPDATE columns SET role = 'metric' WHERE role = 'none' AND semantic_type = 'measure'",
+  );
+  const r3 = await client.execute(
+    "UPDATE columns SET role = 'dimension' WHERE role = 'none' AND semantic_type IN ('time', 'id', 'text', 'boolean')",
+  );
+  return Number(r.rowsAffected ?? 0) + Number(r2.rowsAffected ?? 0) + Number(r3.rowsAffected ?? 0);
+}
+
+export async function migrate(): Promise<string[]> {
+  const applied: string[] = [];
+  for (const c of COLUMNS) {
+    const info = await client.execute(`PRAGMA table_info(${c.table})`);
+    const has = info.rows.some((r) => String(r.name) === c.column);
+    if (!has) {
+      await client.execute(c.ddl);
+      applied.push(`${c.table}.${c.column}`);
+    }
+  }
+  const normalized = await migrateSemanticTypes();
+  if (normalized > 0) applied.push(`columns.semantic_type(${normalized} 行归一)`);
+
+  const colsWrapped = await migrateRelationColumnsToJson();
+  if (colsWrapped > 0) applied.push(`semantic_relations.column(JSON 数组，${colsWrapped} 行)`);
+
+  // 补建可能缺失的索引（新表在 ensureSchema 里建，这里兜住老库）
+  for (const stmt of [
+    "CREATE INDEX IF NOT EXISTS rel_left_idx ON semantic_relations(left_table_id)",
+    "CREATE INDEX IF NOT EXISTS rel_right_idx ON semantic_relations(right_table_id)",
+  ]) {
+    try {
+      await client.execute(stmt);
+    } catch {
+      // 索引已存在
+    }
+  }
+  return applied;
+}
+
+/**
+ * 关联关系的关联列：从裸列名迁移成 JSON 数组。
+ *
+ * 旧格式：left_column = 'customer_id'
+ * 新格式：left_column = '["customer_id"]'（复合键则是多元素）
+ * 幂等：只处理不以 '[' 开头的值。
+ */
+async function migrateRelationColumnsToJson(): Promise<number> {
+  let touched = 0;
+  const info = await client.execute("PRAGMA table_info(semantic_relations)");
+  if (info.rows.length === 0) return 0;
+
+  // 旧的唯一索引按单列建，复合键改造后不再适用（且会让多列写入冲突），先删掉
+  await client.execute("DROP INDEX IF EXISTS rel_edge_uq").catch(() => undefined);
+
+  const rows = await client.execute("SELECT id, left_column, right_column FROM semantic_relations");
+  for (const r of rows.rows) {
+    const left = String(r.left_column ?? "");
+    const right = String(r.right_column ?? "");
+    if (left.startsWith("[") && right.startsWith("[")) continue;
+    const wrap = (v: string) => JSON.stringify(v ? v.split(",").map((x) => x.trim()).filter(Boolean) : []);
+    await client.execute({
+      sql: "UPDATE semantic_relations SET left_column = ?, right_column = ? WHERE id = ?",
+      args: [wrap(left), wrap(right), String(r.id)],
+    });
+    touched++;
+  }
+  return touched;
+}
+
+/**
+ * 清理早期版本用词典「机翻」写进 display_name 的名称。
+ *
+ * 判定方式：把「表名原始片段」与「词典中文」拼成词表，如果显示名能被完整切成这些片段
+ * （且至少含一个中文），说明它是 humanize() 的产物 —— 人工填写的名字（如「订单事实表」）
+ * 无法由表名片段组成，因此不会被误删。
+ */
+export async function cleanMachineTranslatedNames(dryRun = false): Promise<{ id: string; name: string; displayName: string }[]> {
+  const rows = await client.execute("SELECT id, name, display_name FROM objects WHERE display_name <> ''");
+  const cleaned: { id: string; name: string; displayName: string }[] = [];
+  for (const r of rows.rows) {
+    const tableName = String(r.name);
+    const display = String(r.display_name);
+    if (!/[\u4e00-\u9fa5]/.test(display)) continue;
+
+    // 候选片段：表名拆词 + 词典中文 + 纯数字
+    const words = tableName.toLowerCase().split(/[_.\-\s]+/).filter(Boolean);
+    const tokens = new Set<string>([...words, ...Object.values(CN_WORDS), ...words.filter((w) => /^\d+$/.test(w))]);
+    // 先按表名里的长词优先切分，避免短词误切
+    // 先尝试独立单词组合，再尝试词典替换（表名单词 + 中文）两种可能
+    const ordered = Array.from(tokens).sort((a, b) => b.length - a.length);
+    const wordTokens = new Set([...words, ...Object.values(CN_WORDS)]);
+
+    // a) 纯单词拼接（如 word1 + word2）
+    const cutBy = (pool: string[]) => {
+      let text = display.toLowerCase();
+      let zh = false;
+      while (text.length > 0) {
+        const hit = pool.find((t) => text.startsWith(t));
+        if (!hit) return false;
+        if (/[\u4e00-\u9fa5]/.test(hit)) zh = true;
+        text = text.slice(hit.length);
+      }
+      return zh;
+    };
+    const okWords = cutBy(Array.from(wordTokens).sort((a, b) => b.length - a.length));
+    const okMixed = cutBy(ordered);
+    if (okWords || okMixed) {
+      cleaned.push({ id: String(r.id), name: tableName, displayName: display });
+      if (!dryRun) await client.execute({ sql: "UPDATE objects SET display_name = '' WHERE id = ?", args: [String(r.id)] });
+    }
+  }
+  return cleaned;
+}
