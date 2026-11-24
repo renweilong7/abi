@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useMemo } from "react";
 import {
   Sparkles,
   Send,
@@ -27,6 +27,8 @@ import {
   Lightbulb,
   RefreshCw,
   Download,
+  ListTree,
+  MessageSquare,
 } from "lucide-react";
 import Link from "next/link";
 import {
@@ -48,6 +50,8 @@ import { api, useToast } from "@/components/ui/toast";
 import { Select } from "@/components/ui/select";
 import { cn } from "@/components/ui/cn";
 import { formatNumber } from "@/lib/utils";
+import { TracePanel } from "./trace-panel";
+import { SessionTrace, type Turn } from "./session-trace";
 import type { AskResult, SourceItem as Source, PolicyPanel, Conversation } from "./types";
 
 type ChatItem =
@@ -80,9 +84,10 @@ export function AskWorkspace({
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [loading, setLoading] = useState(false);
-  const [step, setStep] = useState(0);
   const [policy, setPolicy] = useState<PolicyPanel | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  /** 会话级视图：对话 / 轨迹 */
+  const [view, setView] = useState<"chat" | "trace">("chat");
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const autoRan = useRef(false);
@@ -116,18 +121,6 @@ export function AskWorkspace({
     // 仅在首次挂载时自动执行 URL 中带入的问题
   }, []);
 
-  const stepTimer = useRef<ReturnType<typeof setInterval> | null>(null);
-  useEffect(() => {
-    if (!loading) {
-      if (stepTimer.current) clearInterval(stepTimer.current);
-      setStep(0);
-      return;
-    }
-    stepTimer.current = setInterval(() => setStep((s) => (s < 3 ? s + 1 : s)), 2600);
-    return () => {
-      if (stepTimer.current) clearInterval(stepTimer.current);
-    };
-  }, [loading]);
 
   async function submit(question: string) {
     const text = question.trim();
@@ -198,6 +191,25 @@ export function AskWorkspace({
     inputRef.current?.focus();
   }
 
+  // 会话级轨迹：把「用户提问 + 紧随其后的助手结果」合成一个 turn
+  const turns = useMemo<Turn[]>(() => {
+    const out: Turn[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (it.kind !== "user") continue;
+      const next = items[i + 1];
+      const res = next?.kind === "assistant" ? next.result : undefined;
+      out.push({
+        id: it.id,
+        question: it.text,
+        status: res?.status,
+        trace: res?.trace,
+        createdAt: Math.floor(Date.now() / 1000),
+      });
+    }
+    return out;
+  }, [items]);
+
   const askDisabled = loading || !hasModel || !sources.some((s) => s.accessible);
   const activeSource = sources.find((s) => s.id === dsId);
 
@@ -266,6 +278,41 @@ export function AskWorkspace({
         </div>
       )}
 
+      {/* 会话级视图切换：对话 / 轨迹 */}
+      <div className="mb-2 flex items-center gap-1 border-b border-slate-200">
+        {([
+          { key: "chat", label: "对话", icon: MessageSquare },
+          { key: "trace", label: "轨迹", icon: ListTree, count: items.filter((i) => i.kind === "user").length },
+        ] as const).map((t) => {
+          const Icon = t.icon;
+          const active = view === t.key;
+          return (
+            <button
+              key={t.key}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => setView(t.key)}
+              className={cn(
+                "-mb-px inline-flex h-10 items-center gap-1.5 border-b-2 px-3 text-[13px] font-medium transition-colors",
+                active ? "border-brand-800 text-brand-800" : "border-transparent text-slate-500 hover:text-slate-800",
+              )}
+            >
+              <Icon className="h-3.5 w-3.5" />
+              {t.label}
+              {"count" in t && t.count > 0 && (
+                <span className="num rounded bg-slate-100 px-1 text-[11px] text-slate-500">{t.count}</span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+
+      {view === "trace" ? (
+        <div className="min-h-0 flex-1 overflow-y-auto">
+          <SessionTrace turns={turns} />
+        </div>
+      ) : (
       <div className="flex min-h-0 flex-1 gap-4">
         {/* 主体 */}
         <div className="flex min-w-0 flex-1 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white">
@@ -293,7 +340,7 @@ export function AskWorkspace({
                     <AssistantCard key={it.id} result={it.result} sources={sources} onRetry={(q) => submit(q)} />
                   ),
                 )}
-                {loading && <ThinkingSteps step={step} />}
+                {loading && <ThinkingSteps />}
               </div>
             )}
           </div>
@@ -377,6 +424,7 @@ export function AskWorkspace({
           </aside>
         )}
       </div>
+      )}
     </div>
   );
 }
@@ -471,43 +519,69 @@ function Welcome({
 
 /* ------------------------------------------------------------------ 思考步骤 */
 
+/** 服务端真实执行的环节（顺序与 ask.ts 一致），前端只做说明，不假装进度 */
 const STEPS = [
   { label: "检索治理上下文", desc: "授权过滤 → 指标 / 术语 / 表召回" },
+  { label: "组装宽表", desc: "按关联关系确定性拉宽（多表问题时）" },
   { label: "生成 SQL", desc: "按方言与口径生成单条查询" },
   { label: "安全与权限校验", desc: "SQL 闸门 + 行级过滤 + 列级遮蔽" },
   { label: "执行并出图", desc: "只读执行，自动选择图表" },
 ];
 
-function ThinkingSteps({ step }: { step: number }) {
+/**
+ * 等待态。
+ *
+ * 注意：这里**不显示确定的进度**——之前的实现用定时器每 2.6 秒推进一格，
+ * 那是在猜进度，与实际执行无关，很容易在慢查询时停住或提前走完。
+ * 现在只说明会经过哪些环节，真实耗时看结果卡片里的「轨迹」。
+ */
+function ThinkingSteps() {
   return (
     <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-3.5">
       <div className="mb-2.5 flex items-center gap-2 text-[12.5px] font-medium text-slate-600">
         <Loader2 className="h-3.5 w-3.5 animate-spin text-brand-700" />
         正在分析…
+        <span className="text-[11.5px] font-normal text-slate-400">完成后可在「轨迹」查看每一步实测耗时</span>
       </div>
       <ol className="space-y-1.5">
-        {STEPS.map((s, i) => {
-          const state = i < step ? "done" : i === step ? "active" : "todo";
-          return (
-            <li key={s.label} className="flex items-center gap-2">
-              <span
-                className={cn(
-                  "flex h-4 w-4 shrink-0 items-center justify-center rounded-full",
-                  state === "done" && "bg-emerald-500 text-white",
-                  state === "active" && "border-2 border-brand-600 bg-white",
-                  state === "todo" && "border border-slate-300 bg-white",
-                )}
-              >
-                {state === "done" && <Check className="h-2.5 w-2.5" />}
-              </span>
-              <span className={cn("text-[12px]", state === "todo" ? "text-slate-400" : "text-slate-700")}>
-                {s.label}
-                <span className="ml-1.5 text-[11.5px] text-slate-400">{s.desc}</span>
-              </span>
-            </li>
-          );
-        })}
+        {STEPS.map((s) => (
+          <li key={s.label} className="flex items-center gap-2">
+            <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full border border-slate-300 bg-white" />
+            <span className="text-[12px] text-slate-500">
+              {s.label}
+              <span className="ml-1.5 text-[11.5px] text-slate-400">{s.desc}</span>
+            </span>
+          </li>
+        ))}
       </ol>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ 轨迹折叠 */
+
+/** 失败/澄清态没有结果面板，用一个可展开的折叠区展示轨迹——排查问题主要靠它 */
+function TraceToggle({ trace }: { trace: NonNullable<AskResult["trace"]> }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="mt-2">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        className="inline-flex items-center gap-1.5 rounded-md px-1.5 py-1 text-[12px] font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+      >
+        <ChevronRight className={cn("h-3.5 w-3.5 text-slate-400 transition-transform", open && "rotate-90")} />
+        本轮执行明细
+        <span className="num text-[11.5px] font-normal text-slate-400">
+          {trace.spans.length} 步 · {trace.totalMs < 1000 ? `${trace.totalMs}ms` : `${(trace.totalMs / 1000).toFixed(1)}s`}
+        </span>
+      </button>
+      {open && (
+        <div className="mt-1.5">
+          <TracePanel trace={trace} />
+        </div>
+      )}
     </div>
   );
 }
@@ -531,6 +605,7 @@ function AssistantCard({ result, sources, onRetry }: { result: AskResult; source
             </p>
             <p className="mt-1 text-[13px] leading-relaxed text-amber-900/90">{result.explanation}</p>
           </div>
+          {result.trace && <TraceToggle trace={result.trace} />}
         </div>
       </div>
     );
@@ -554,6 +629,7 @@ function AssistantCard({ result, sources, onRetry }: { result: AskResult; source
             <p className="mt-1 text-[12.5px] leading-relaxed text-slate-700">{result.error}</p>
             {result.sql && <SqlBlock sql={result.sql} />}
           </div>
+          {result.trace && <TraceToggle trace={result.trace} />}
           <div className="mt-2 flex gap-2">
             <button type="button" className="btn-secondary btn-sm" onClick={() => onRetry(result.question)}>
               <RefreshCw className="h-3.5 w-3.5" />

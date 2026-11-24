@@ -1,4 +1,5 @@
 /** 问数工作台共用类型（客户端与服务端契约） */
+import type { Trace } from "./trace-types";
 
 export type SourceItem = {
   id: string;
@@ -46,6 +47,8 @@ export type AskResult = {
   error?: string;
   model?: string;
   tokens?: number;
+  /** 执行轨迹 */
+  trace?: Trace;
 };
 
 export type Conversation = { id: string; title: string; datasourceId: string | null; updatedAt: number; pinned: boolean };

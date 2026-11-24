@@ -26,6 +26,11 @@ import {
   conditionSql,
 } from "../src/server/govern/relation-conditions";
 import type { RelationCondition } from "../src/server/govern/relation-conditions";
+import { deriveBase, planJoins, type RelationEdge, type TableRef } from "../src/server/semantic/wide-plan";
+import { resolvePlan } from "../src/server/semantic/wide-plan-resolve";
+import { buildWideSql } from "../src/server/semantic/wide-sql";
+import { checkStage2Sql, composeFinalSql } from "../src/server/semantic/stage2";
+import { fixChineseIdentifiers, fixAsAliases } from "../src/server/semantic/sql-fixup";
 
 let passed = 0;
 let failed = 0;
@@ -305,6 +310,125 @@ test("条件序列化往返", () => {
   assert.deepEqual(parseConditions(serializeConditions(list)), list);
   assert.deepEqual(parseConditions("脏数据"), []);
   assert.deepEqual(parseConditions('{"not":"array"}'), []);
+});
+
+console.log("\n[两阶段宽表：base 推导 / 拉宽 / 第二阶段闸门]");
+const T = (id: string, name: string): TableRef => ({ id, name, schema: "main" });
+const E = (l: string, lc: string, r: string, rc: string, cond = "[]"): RelationEdge => ({
+  leftTableId: l, leftColumn: JSON.stringify([lc]), rightTableId: r, rightColumn: JSON.stringify([rc]), conditions: cond, joinType: "left",
+});
+
+test("base 推导：唯一的多端表", () => {
+  const edges = [E("o", "customer_id", "c", "id"), E("o", "product_id", "p", "id")];
+  assert.equal(deriveBase(["o", "c", "p"], edges).baseId, "o");
+});
+test("base 推导：链式关联取最上游的多端", () => {
+  // lines → orders → customers
+  const edges = [E("l", "order_id", "o", "id"), E("o", "customer_id", "c", "id")];
+  assert.equal(deriveBase(["l", "o", "c"], edges).baseId, "l");
+});
+test("base 推导：没有关联关系时返回空", () => {
+  assert.equal(deriveBase(["a", "b"], []).baseId, null);
+});
+test("JOIN 顺序：支持链式逐级接入", () => {
+  const edges = [E("l", "order_id", "o", "id"), E("o", "customer_id", "c", "id")];
+  const { steps, unreachable } = planJoins("l", ["o", "c"], edges);
+  assert.equal(unreachable.length, 0);
+  assert.deepEqual(steps.map((s) => s.toId), ["o", "c"]);
+});
+test("JOIN 顺序：连不通的表被识别出来", () => {
+  const edges = [E("o", "customer_id", "c", "id")];
+  const { unreachable } = planJoins("o", ["c", "zzz"], edges);
+  assert.deepEqual(unreachable, ["zzz"]);
+});
+test("计划校验：拒绝候选表外的表", () => {
+  const cands = [{ table: T("o", "fact_orders"), columns: new Set(["id"]) }];
+  const r = resolvePlan({ joins: [{ table: "evil" }] }, cands, [], "o");
+  assert.equal(r.ok, false);
+});
+test("计划校验：拒绝不存在的字段", () => {
+  const cands = [
+    { table: T("o", "fact_orders"), columns: new Set(["id"]) },
+    { table: T("c", "dim_customer"), columns: new Set(["name"]) },
+  ];
+  const r = resolvePlan({ joins: [{ table: "dim_customer" }], keepColumns: ["dim_customer.nope"] }, cands, [E("o", "c_id", "c", "id")], "o");
+  assert.equal(r.ok, false);
+});
+test("拉宽 SQL：以多端为基底并带出 ON 条件", () => {
+  const tables = [T("o", "fact_orders"), T("c", "dim_customer")];
+  const edges = [E("o", "customer_id", "c", "id")];
+  const r = buildWideSql(
+    { baseTableId: "o", joins: [{ tableId: "c", columns: [] }], keepColumns: [{ tableId: "o", column: "id", alias: "订单号" }] },
+    tables, edges, "sqlite",
+  );
+  assert.equal(r.ok, true);
+  if (!r.ok) return;
+  assert.ok(r.sql.startsWith("WITH w AS ("));
+  assert.ok(r.sql.includes('FROM "fact_orders"'));
+  assert.ok(r.sql.includes("LEFT JOIN"));
+});
+test("拉宽 SQL：连不通时报错而不是生成错的 JOIN", () => {
+  const tables = [T("o", "fact_orders"), T("x", "other")];
+  const r = buildWideSql(
+    { baseTableId: "o", joins: [{ tableId: "x", columns: [] }], keepColumns: [{ tableId: "o", column: "id", alias: "a" }] },
+    tables, [], "sqlite",
+  );
+  assert.equal(r.ok, false);
+});
+test("第二阶段放行：窗口函数 / 子查询 / CTE", () => {
+  for (const sql of [
+    `SELECT name, RANK() OVER (ORDER BY cnt DESC) FROM w`,
+    `SELECT * FROM (SELECT COUNT(*) AS n FROM w) t WHERE t.n > (SELECT 1)`,
+    `WITH a AS (SELECT * FROM w), b AS (SELECT * FROM a) SELECT * FROM b`,
+  ]) {
+    assert.equal(checkStage2Sql(sql).ok, true, sql);
+  }
+});
+test("第二阶段拦截：引用原始表", () => {
+  for (const sql of [
+    `SELECT * FROM fact_orders`,
+    `SELECT (SELECT COUNT(*) FROM dim_customer) FROM w`,
+    `WITH w AS (SELECT * FROM fact_orders) SELECT * FROM w`,
+    `WITH a AS (SELECT * FROM fact_orders) SELECT * FROM a`,
+  ]) {
+    assert.equal(checkStage2Sql(sql).ok, false, sql);
+  }
+});
+test("最终 SQL：宽表 CTE 与第二阶段查询正确拼接", () => {
+  const out = composeFinalSql(`WITH w AS (\n  SELECT 1\n)`, `SELECT * FROM w;`);
+  assert.ok(out.startsWith("WITH w AS ("));
+  assert.ok(out.trim().endsWith("SELECT * FROM w"));
+});
+
+console.log("\n[标识符修复：中文别名加引号]");
+test("裸中文别名被加反引号", () => {
+  const r = fixChineseIdentifiers("SELECT info_time AS 时点, avg(w) AS 平均风速 FROM t");
+  assert.equal(r.sql, "SELECT info_time AS `时点`, avg(w) AS `平均风速` FROM t");
+  assert.deepEqual(r.fixed, ["时点", "平均风速"]);
+});
+test("已加引号的别名不再重复处理", () => {
+  const sql = "SELECT a AS `中文`, b AS \"双引号\" FROM t";
+  const r = fixChineseIdentifiers(sql);
+  assert.equal(r.sql, sql);
+  assert.deepEqual(r.fixed, []);
+});
+test("字符串字面量里的中文不受影响", () => {
+  const r = fixChineseIdentifiers("SELECT count() AS 数量 FROM t WHERE note = '中文值'");
+  assert.equal(r.sql, "SELECT count() AS `数量` FROM t WHERE note = '中文值'");
+});
+test("注释里的中文不受影响", () => {
+  const r = fixChineseIdentifiers("SELECT a AS b FROM t -- 中文注释");
+  assert.ok(r.sql.endsWith("-- 中文注释"));
+  assert.deepEqual(r.fixed, []);
+});
+test("纯 ASCII 的 SQL 原样返回", () => {
+  const sql = "SELECT count(*) AS n FROM t WHERE x = 1";
+  assert.equal(fixChineseIdentifiers(sql).sql, sql);
+});
+test("fixAsAliases 只处理 AS 后的中文", () => {
+  const r = fixAsAliases("SELECT t.中文列 AS 别名 FROM t");
+  assert.ok(r.sql.includes("AS `别名`"));
+  assert.ok(r.sql.includes("t.中文列"));
 });
 
 console.log(`\n${failed === 0 ? "全部通过" : "存在失败"}：${passed} passed, ${failed} failed\n`);

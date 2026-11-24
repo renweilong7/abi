@@ -183,16 +183,115 @@ export function buildSystemPrompt(ctx: RetrievedContext, dialect: Dialect): stri
 - 时间趋势 → line；类别对比/排名 → bar；占比且类别 ≤ 8 → pie；单个汇总值 → kpi；明细/多列 → table
 - 默认按时间或数值倒序排序，排名类问题限制前 10
 - 不要使用未在表中出现的字段；不要写 WHERE 1=1 之类的废话
-- 列别名使用中文，便于展示`);
+- 列别名使用中文，便于展示，但中文别名必须用反引号包裹，例如 AS \u0060平均风速\u0060，否则会语法报错`);
 
   return parts.join("\n\n");
 }
 
+/**
+ * 组装 user prompt。
+ *
+ * 历史策略：**完整带上，不截断条数、不截断用户消息**。
+ * 大模型上下文足够大，多轮修正（"不要省间现货"、"用 xxx 表"）如果被截掉，
+ * 模型就会反复问同样的问题。助手消息可能很长（口径解释），但同样保留——
+ * 因为下一轮要沿用上一轮确定的口径。
+ */
 export function buildUserPrompt(question: string, history: { role: string; content: string }[]): string {
   if (history.length === 0) return `问题：${question}`;
-  const recent = history
-    .slice(-4)
-    .map((h) => `${h.role === "user" ? "用户" : "助手"}：${h.content.slice(0, 300)}`)
-    .join("\n");
-  return `对话历史：\n${recent}\n\n当前问题：${question}`;
+  const lines = history.map((h) => `${h.role === "user" ? "用户" : "助手"}：${h.content}`);
+  return `对话历史（按时间顺序，越靠后越新）：\n${lines.join("\n\n")}\n\n当前问题：${question}`;
+}
+
+/* ------------------------------------------------------------------ 两阶段问数 */
+
+/**
+ * 阶段 A：让模型只决定「宽表要哪些表的哪些列 + 结构化过滤条件」，不写 JOIN、不写 SQL。
+ *
+ * 复用 buildSystemPrompt 组好的治理上下文（表、字段、指标、术语、关联），
+ * 但输出契约换成宽表计划 —— 这样关联条件、连接方向、附加条件都由系统接管。
+ */
+export function buildWidePlanPrompt(ctx: RetrievedContext, dialect: Dialect): string {
+  const base = buildSystemPrompt(ctx, dialect);
+  const tableNames = ctx.tables.map((t) => t.name);
+
+  return `${base}
+
+## 本轮任务（重要：不要写 SQL）
+你不负责写查询语句。请只输出一个「宽表拉取计划」的 JSON，说明为了回答这个问题需要哪些表的哪些列。
+系统会按已配置的关联关系自动把表连起来（你不需要也不允许写 JOIN），得到一张宽表 w，
+再由你在下一步基于 w 计算。
+
+要求：
+- base：宽表基底表，必须是「多」端的事实表（行数不会因关联而放大）。没有把握时留空，由系统推导。
+- joins：需要额外关联进来的表；columns 只填真正需要的列，越少越好。
+- keepColumns：宽表最终必须包含的列，格式 "表名.字段名"。要重命名的列由系统统一处理，你不用给别名。
+- filters：结构化过滤条件，形如 {"table":"表名","column":"字段名","op":"=","value":"1"}。
+  op 只允许 = != > >= < <= IN NOT IN IS NULL IS NOT NULL；时间类条件请用值的字面量表达（如 "2024-01-01"）。
+- complexity：如果问题需要用窗口函数、多聚合比值、CASE WHEN 分组、与子查询结果比较等，填 "complex"；
+  如果是简单的分组计数/求和/求平均，填 "simple"。
+
+可用的表：${tableNames.join("、")}
+
+只输出 JSON：
+{
+  "base": "表名或空字符串",
+  "joins": [{"table":"表名","columns":["字段"]}],
+  "keepColumns": ["表名.字段"],
+  "filters": [{"table":"表名","column":"字段","op":"=","value":"1"}],
+  "complexity": "simple" | "complex",
+  "clarify": null | "问题歧义太大时用一句话向用户澄清，此时 keepColumns 置空"
+}`;
+}
+
+/**
+ * 阶段 B：在已经拉宽的宽表 w 上自由计算。
+ *
+ * 允许子查询、窗口函数、CTE、CASE WHEN —— 这些是最需要模型发挥的部分。
+ * 唯一的硬约束：只能引用 w，不能碰原始表。
+ */
+export function buildWideCalcPrompt(ctx: RetrievedContext, dialect: Dialect, schemaText: string): string {
+  return `你是企业级数据分析助手。系统已经把所需的数据表按企业配置的关联关系拉成了一张宽表 \`w\`，
+你的任务是在这张宽表上完成计算并给出结论。
+
+## 方言\n${DIALECT_NAME[dialect]}（日期截断用 ${dialectDateHint(dialect)}）
+
+## 宽表的列（只能使用这些列）
+${schemaText}
+
+## 硬性约束
+- 只能查询宽表 \`w\`，禁止引用任何原始表（${ctx.tables.map((t) => t.name).join("、")} 等一律不可用）
+- 单条 SELECT 语句；可以使用子查询、CTE、窗口函数、CASE WHEN、聚合比值
+- 结果列别名用中文，便于展示；中文别名必须用反引号包裹（如 AS \u0060订单数\u0060），否则会语法报错
+
+## 口径说明
+${ctx.metrics.length ? ctx.metrics.map((m) => `- 指标「${m.name}」：${m.expression || `${m.agg}(${m.metricColumn})`}`).join("\n") : "- 无预设指标，按问题语义自行聚合"}
+${ctx.terms.length ? `\n业务术语：\n${ctx.terms.map((t) => `- ${t.term}：${t.definition}`).join("\n")}` : ""}
+
+## 输出要求
+只输出一个 JSON 对象：
+{
+  "thought": "一句话说明思路（中文，≤60字）",
+  "sql": "只查询 w 的单条 SELECT，不含 WITH w AS(...) 部分",
+  "chart": "line" | "bar" | "pie" | "table" | "kpi",
+  "xField": "横轴/分类列名（SQL 别名）",
+  "yFields": ["数值列名"],
+  "title": "结论式标题（中文，≤20字）",
+  "explanation": "口径与业务解释（中文，≤120字）"
+}
+
+图表选择规则：
+- 时间趋势 → line；类别对比/排名 → bar；占比且类别 ≤ 8 → pie；单个汇总值 → kpi；明细/多列 → table`;
+}
+
+function dialectDateHint(dialect: Dialect): string {
+  switch (dialect) {
+    case "clickhouse":
+      return "toStartOfMonth(col) / toStartOfDay(col)";
+    case "mysql":
+      return "DATE_FORMAT(col, '%Y-%m')";
+    case "postgres":
+      return "date_trunc('month', col)";
+    case "sqlite":
+      return "strftime('%Y-%m', col)";
+  }
 }
