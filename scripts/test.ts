@@ -31,6 +31,7 @@ import { resolvePlan } from "../src/server/semantic/wide-plan-resolve";
 import { buildWideSql } from "../src/server/semantic/wide-sql";
 import { checkStage2Sql, composeFinalSql } from "../src/server/semantic/stage2";
 import { fixChineseIdentifiers, fixAsAliases } from "../src/server/semantic/sql-fixup";
+import { looksLikePureGreeting, normalizeIntent } from "../src/server/semantic/intent";
 
 let passed = 0;
 let failed = 0;
@@ -429,6 +430,30 @@ test("fixAsAliases 只处理 AS 后的中文", () => {
   const r = fixAsAliases("SELECT t.中文列 AS 别名 FROM t");
   assert.ok(r.sql.includes("AS `别名`"));
   assert.ok(r.sql.includes("t.中文列"));
+});
+
+console.log("\n[提问分流：闲聊 / 平台问题 / 数据问题]");
+test("纯寒暄被识别为闲聊", () => {
+  for (const q of ["你好", "您好！", "hello", "谢谢", "在吗？", "ok"]) {
+    assert.equal(looksLikePureGreeting(q), true, q);
+  }
+});
+test("带业务内容的问候不算闲聊（会交给模型判定，兜底走问数）", () => {
+  for (const q of ["你好，上个月销售额多少", "hi 帮我看看订单数", "最近销量怎么样"]) {
+    assert.equal(looksLikePureGreeting(q), false, q);
+  }
+});
+test("模型输出标签归一化", () => {
+  assert.equal(normalizeIntent("data"), "data");
+  assert.equal(normalizeIntent("ChitChat"), "chitchat");
+  assert.equal(normalizeIntent("闲聊"), "chitchat");
+  assert.equal(normalizeIntent("平台"), "meta");
+  assert.equal(normalizeIntent("meta "), "meta");
+});
+test("无法识别的标签返回 null（调用方按数据问题兜底）", () => {
+  assert.equal(normalizeIntent("whatever"), null);
+  assert.equal(normalizeIntent(undefined), null);
+  assert.equal(normalizeIntent(""), null);
 });
 
 console.log(`\n${failed === 0 ? "全部通过" : "存在失败"}：${passed} passed, ${failed} failed\n`);

@@ -141,6 +141,7 @@ export function AskWorkspace({
       setConversationId(res.conversationId);
       setItems((prev) => [...prev, { kind: "assistant", id: `a_${Date.now()}`, result: res }]);
       void loadConversations();
+      // status=reply 是闲聊 / 平台问题的直接回答，不是查询结果，不弹任何提示
       if (res.status === "error") {
         toast.push({ kind: "error", title: "问数失败", description: res.error });
       } else if (res.status === "blocked") {
@@ -586,12 +587,60 @@ function TraceToggle({ trace }: { trace: NonNullable<AskResult["trace"]> }) {
   );
 }
 
+/* ------------------------------------------------------------------ 直接对话 */
+
+/**
+ * 闲聊 / 平台问题的回答。
+ *
+ * 刻意做成与「查询结果卡片」完全不同的样式：没有图表、没有 SQL、没有治理上下文徽标，
+ * 只有一段话。用户一眼就能看出这次没有查数据，不会把闲聊内容误当成数据结论。
+ */
+function ReplyBubble({ result }: { result: AskResult }) {
+  const [showTrace, setShowTrace] = useState(false);
+  const isMeta = result.intent === "meta";
+  return (
+    <div className="flex gap-2.5">
+      <Avatar />
+      <div className="min-w-0 flex-1">
+        <div className="max-w-[92%] rounded-xl rounded-tl-md border border-slate-200 bg-slate-50/70 px-3.5 py-2.5">
+          <p className="whitespace-pre-wrap text-[13.5px] leading-relaxed text-slate-800">{result.reply}</p>
+          <p className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-400">
+            <span className="inline-flex items-center gap-1 rounded bg-white px-1.5 py-0.5 ring-1 ring-inset ring-slate-200">
+              {isMeta ? <Database className="h-3 w-3" /> : <MessageSquare className="h-3 w-3" />}
+              {isMeta ? "按平台元数据回答 · 未查询数据" : "对话 · 未查询数据"}
+            </span>
+            {result.trace && (
+              <button
+                type="button"
+                onClick={() => setShowTrace((v) => !v)}
+                className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 font-medium text-slate-500 hover:bg-slate-100 hover:text-slate-700"
+              >
+                <ChevronRight className={cn("h-3 w-3 transition-transform", showTrace && "rotate-90")} />
+                本轮执行明细
+              </button>
+            )}
+          </p>
+        </div>
+        {showTrace && result.trace && (
+          <div className="mt-1.5">
+            <TracePanel trace={result.trace} />
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 /* ------------------------------------------------------------------ 回答卡片 */
 
 function AssistantCard({ result, sources, onRetry }: { result: AskResult; sources: Source[]; onRetry: (q: string) => void }) {
   const [tab, setTab] = useState<"chart" | "table" | "sql">("chart");
   const [showContext, setShowContext] = useState(false);
   const src = sources.find((s) => s.id === result.context?.datasourceId);
+
+  if (result.status === "reply") {
+    return <ReplyBubble result={result} />;
+  }
 
   if (result.status === "clarify") {
     return (

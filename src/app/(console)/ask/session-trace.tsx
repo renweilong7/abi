@@ -37,6 +37,8 @@ import { TRACE_KIND_META, type Trace, type TraceKind, type TraceSpan } from "./t
 const KIND_ICON: Record<TraceKind, React.ComponentType<{ className?: string }>> = {
   auth: ShieldCheck,
   recall: Search,
+  intent: ArrowDown,
+  reply: MessageSquare,
   prompt: FileText,
   llm: Cpu,
   plan: FileText,
@@ -73,7 +75,7 @@ export type Turn = {
   id: string;
   question: string;
   /** 该轮回答的状态与轨迹 */
-  status?: "success" | "blocked" | "error" | "clarify";
+  status?: "success" | "blocked" | "error" | "clarify" | "reply";
   trace?: Trace;
   createdAt: number;
 };
@@ -149,6 +151,7 @@ export function SessionTrace({ turns }: { turns: Turn[] }) {
                     t.status === "error" && "bg-red-500",
                     t.status === "blocked" && "bg-amber-500",
                     t.status === "clarify" && "bg-slate-400",
+                    t.status === "reply" && "bg-teal-600",
                   )}
                   style={{ width: `${w}%` }}
                   title={`第 ${i + 1} 轮 · ${ms(t.trace?.totalMs ?? 0)}`}

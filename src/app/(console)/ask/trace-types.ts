@@ -11,6 +11,8 @@
 export type TraceKind =
   | "auth" // 数据授权
   | "recall" // 治理上下文召回
+  | "intent" // 提问意图分流（闲聊 / 平台问题 / 数据问题）
+  | "reply" // 直接回答（闲聊与平台问题，不走 SQL）
   | "prompt" // 组装 prompt
   | "llm" // 模型调用
   | "plan" // 宽表计划（阶段 A）
@@ -53,6 +55,8 @@ export type Trace = {
 export const TRACE_KIND_META: Record<TraceKind, { label: string; color: string }> = {
   auth: { label: "授权", color: "bg-slate-400" },
   recall: { label: "召回", color: "bg-sky-500" },
+  intent: { label: "分流", color: "bg-cyan-500" },
+  reply: { label: "回答", color: "bg-teal-600" },
   prompt: { label: "Prompt", color: "bg-violet-500" },
   llm: { label: "模型", color: "bg-brand-600" },
   plan: { label: "计划", color: "bg-violet-500" },

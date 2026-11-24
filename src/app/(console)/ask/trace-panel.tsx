@@ -30,6 +30,8 @@ import {
   ShieldAlert,
   RotateCcw,
   Wrench,
+  ArrowDown,
+  MessageSquare,
 } from "lucide-react";
 import { cn } from "@/components/ui/cn";
 import { TRACE_KIND_META, type Trace, type TraceKind, type TraceSpan } from "./trace-types";
@@ -37,6 +39,8 @@ import { TRACE_KIND_META, type Trace, type TraceKind, type TraceSpan } from "./t
 const KIND_ICON: Record<TraceKind, React.ComponentType<{ className?: string }>> = {
   auth: ShieldCheck,
   recall: Search,
+  intent: ArrowDown,
+  reply: MessageSquare,
   prompt: FileText,
   llm: Cpu,
   plan: FileText,

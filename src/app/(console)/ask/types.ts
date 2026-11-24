@@ -25,7 +25,7 @@ export type PolicyInfo = {
 };
 
 export type AskResult = {
-  status: "success" | "blocked" | "error" | "clarify";
+  status: "success" | "blocked" | "error" | "clarify" | "reply";
   conversationId: string;
   messageId?: string;
   question: string;
@@ -47,6 +47,10 @@ export type AskResult = {
   error?: string;
   model?: string;
   tokens?: number;
+  /** 直接对话回答（status = "reply"）：闲聊或平台问题，不来自任何查询 */
+  reply?: string;
+  /** 本轮分流结论 */
+  intent?: "data" | "chitchat" | "meta";
   /** 执行轨迹 */
   trace?: Trace;
 };

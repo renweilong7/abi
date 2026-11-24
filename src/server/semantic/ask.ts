@@ -27,11 +27,19 @@ import { fixChineseIdentifiers } from "./sql-fixup";
 import { chat, extractJson, resolveLlm } from "@/server/llm/client";
 import { createTrace, type Tracer } from "./trace";
 import type { Trace } from "@/app/(console)/ask/trace-types";
+import {
+  classifyQuestion,
+  collectPlatformFacts,
+  metaTextFromFacts,
+  replyChitchat,
+  replyMeta,
+} from "./intent";
 
 export type ChartType = "line" | "bar" | "pie" | "table" | "kpi";
 
 export type AskResult = {
-  status: "success" | "blocked" | "error" | "clarify";
+  /** clarify：走的是问数链路但模型要求澄清；reply：直接对话回答（闲聊 / 平台问题） */
+  status: "success" | "blocked" | "error" | "clarify" | "reply";
   conversationId: string;
   messageId?: string;
   runId?: string;
@@ -65,6 +73,10 @@ export type AskResult = {
   model?: string;
   tokens?: number;
   usedFallback?: boolean;
+  /** 直接对话回答时的文本（status = "reply"），不来自任何查询 */
+  reply?: string;
+  /** 本轮分流结论：chitchat / meta 为直接回答，data 走了完整问数链路 */
+  intent?: "data" | "chitchat" | "meta";
   /** 执行轨迹（前端「轨迹」页展示） */
   trace?: Trace;
 };
@@ -162,6 +174,43 @@ export async function ask(params: {
     ],
     ctx.tables.length === 0 ? "warn" : "ok",
   );
+
+  // ---- 分流：闲聊 / 平台问题 / 数据问题
+  // 放在召回之后：分类模型需要知道「当前数据源有哪些表和指标」，才能区分
+  // 「你能做什么」和「你能查哪些数据」。判定失败一律按数据问题处理。
+  const intentSpan = trace.start("intent", "判断提问意图");
+  const classified = await classifyQuestion({
+    question,
+    history,
+    hint: { tables: ctx.tables.map((t) => t.name), metrics: ctx.metrics.map((m) => m.name) },
+    llm,
+  });
+  intentSpan.tokens(classified.tokens);
+  intentSpan.end(
+    `${INTENT_LABEL[classified.intent]}${classified.reason ? `：${classified.reason}` : ""}`,
+    [
+      { label: "判定方式", value: classified.by === "model" ? "模型分类" : "规则兜底" },
+      { label: "意图", value: classified.intent },
+    ],
+    classified.by === "model" ? "ok" : "warn",
+  );
+
+  if (classified.intent !== "data") {
+    return answerDirectly({
+      kind: classified.intent,
+      question,
+      history,
+      dsId,
+      plan,
+      llm,
+      trace,
+      runId,
+      conversationId: conversationId!,
+      userId: params.user.id,
+      startedAt,
+      tokensSoFar: classified.tokens,
+    });
+  }
 
   if (ctx.tables.length === 0) {
     const msg = "当前账号没有可访问的表。请联系管理员在「权限中心 → 数据集授权」中为你的角色授予数据范围。";
@@ -500,6 +549,108 @@ function summarizeContext(ctx: RetrievedContext): NonNullable<AskResult["context
     terms: ctx.terms.map((t) => ({ term: t.term, definition: t.definition })),
     notes: ctx.notes,
   };
+}
+
+const INTENT_LABEL = { data: "数据问题，走问数链路", chitchat: "闲聊，直接回复", meta: "平台问题，按元数据回答" } as const;
+
+/**
+ * 直接回答：不走 SQL 链路，但同样落库到 messages / query_runs，保证会话时间线完整。
+ *
+ * status 记为 "reply"（而不是 success/error）：
+ *   - 不计入「问数成功率」与失败数，但会话里能看到、审计里查得到
+ */
+async function answerDirectly(args: {
+  kind: "chitchat" | "meta";
+  question: string;
+  history: { role: string; content: string }[];
+  dsId: string;
+  plan: Awaited<ReturnType<typeof accessPlanFor>>;
+  llm: NonNullable<Awaited<ReturnType<typeof resolveLlm>>>;
+  trace: Tracer;
+  runId: string;
+  conversationId: string;
+  userId: string;
+  startedAt: number;
+  tokensSoFar: number;
+}): Promise<AskResult> {
+  const { kind, question, history, dsId, plan, llm, trace, runId, conversationId, userId, startedAt } = args;
+
+  const replySpan = trace.start("reply", kind === "chitchat" ? "生成闲聊回复" : "按平台元数据回答");
+  let text = "";
+  let model = llm.model;
+  let tokens = args.tokensSoFar;
+  let failed: string | null = null;
+
+  try {
+    if (kind === "chitchat") {
+      const r = await replyChitchat({ question, history, llm, datasourceName: "" });
+      text = r.text;
+      model = r.model ?? model;
+      tokens += r.tokens;
+    } else {
+      const facts = await collectPlatformFacts(dsId, plan);
+      try {
+        const r = await replyMeta({ question, facts, llm });
+        text = r.text;
+        model = r.model ?? model;
+        tokens += r.tokens;
+      } catch {
+        // 模型挂了也要如实回答：用元数据模板兜底
+        text = metaTextFromFacts(facts);
+      }
+      replySpan.end(
+        `${facts.visibleTables}/${facts.totalTables} 张可见表，${facts.metrics.length} 个指标`,
+        [
+          { label: "可见表", value: facts.tables.map((t) => t.name).join("、") || "无", mono: true },
+          { label: "指标", value: facts.metrics.map((m) => m.name).join("、") || "无" },
+          { label: "数据范围", value: facts.unrestricted ? "不限" : facts.scopes.join("、") || "无" },
+        ],
+      );
+    }
+  } catch (e) {
+    failed = (e as Error).message;
+  }
+
+  if (!text) {
+    text =
+      kind === "chitchat"
+        ? "我在。你直接说想查什么业务数据，我可以帮你转成查询并画成图表。"
+        : "这个数据源里，你可以直接问我业务数据问题，我会在你有权限的范围内生成查询。";
+  }
+  const isFallback = Boolean(failed);
+  if (isFallback) {
+    replySpan.end(`模型回复失败，已用兜底话术：${failed}`.slice(0, 120), undefined, "warn");
+  } else if (kind === "chitchat") {
+    replySpan.end(`回复 ${text.length} 字符`);
+  }
+
+  const durationMs = Date.now() - startedAt;
+  const payload: AskResult = {
+    status: "reply",
+    conversationId,
+    question,
+    intent: kind,
+    reply: text,
+    title: kind === "chitchat" ? "对话" : "平台说明",
+    model,
+    tokens,
+    durationMs,
+    trace: trace.finish(),
+  };
+
+  const msgId = await persistAssistant(conversationId, payload);
+  await persistRun({
+    runId,
+    conversationId,
+    userId,
+    datasourceId: dsId,
+    question,
+    status: "reply",
+    durationMs,
+    tokens,
+    contextUsed: { intent: kind, skipped: "直接回答，未检索数据" },
+  });
+  return { ...payload, messageId: msgId, runId };
 }
 
 async function persistAssistant(conversationId: string, payload: Partial<AskResult>): Promise<string> {
