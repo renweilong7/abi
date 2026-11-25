@@ -5,6 +5,7 @@
   "description": "ABI — 数据治理 + 智能问数一体化平台（Governed Analytics Platform）",
   "scripts": {
     "dev": "next dev",
+    "dev:debug": "next dev --inspect=9229",
     "build": "next build",
     "start": "next start",
     "setup": "tsx scripts/seed.ts",

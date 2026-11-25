@@ -10,6 +10,7 @@
 import type { RetrievedContext, TableContext } from "./retrieve";
 import { onCondition } from "@/server/govern/relation-conditions";
 import type { Dialect } from "@/server/connectors";
+import type { ChatMessage } from "@/server/llm/client";
 
 const DIALECT_NAME: Record<Dialect, string> = {
   clickhouse: "ClickHouse",
@@ -189,17 +190,137 @@ export function buildSystemPrompt(ctx: RetrievedContext, dialect: Dialect): stri
 }
 
 /**
- * 组装 user prompt。
+ * 组装对话消息列表（message list）。
  *
  * 历史策略：**完整带上，不截断条数、不截断用户消息**。
  * 大模型上下文足够大，多轮修正（"不要省间现货"、"用 xxx 表"）如果被截掉，
  * 模型就会反复问同样的问题。助手消息可能很长（口径解释），但同样保留——
  * 因为下一轮要沿用上一轮确定的口径。
+ *
+ * 与旧版 buildUserPrompt 的区别：历史以独立的 user / assistant 消息送入，
+ * 而不是拼进同一条 user 消息。这样模型能区分"谁说的"，也能吃到
+ * OpenAI 兼容接口对 assistant 消息的预填充能力（格式比"用户：/助手："更稳）。
+ * system prompt 不在这里拼，由调用方放在列表最前面。
+ *
+ * record 渲染策略（按消息形态分三类）：
+ *   - user：原文
+ *   - 成功的助手轮：渲染成「结论 + 执行记录」，含 SQL / 表 / 指标，**不是**只拿解释文本
+ *   - 失败与澄清：Markdown 引用块前缀，让模型把它们读成"上一轮没查到"，
+ *     而不是当成已经确认过的结论（旧版会把报错原样当成助手说的话）
  */
-export function buildUserPrompt(question: string, history: { role: string; content: string }[]): string {
-  if (history.length === 0) return `问题：${question}`;
-  const lines = history.map((h) => `${h.role === "user" ? "用户" : "助手"}：${h.content}`);
-  return `对话历史（按时间顺序，越靠后越新）：\n${lines.join("\n\n")}\n\n当前问题：${question}`;
+export function buildMessageList(
+  question: string,
+  history: TurnMessage[],
+): ChatMessage[] {
+  const out: ChatMessage[] = [];
+  for (const h of history) {
+    const content = renderTurnMessage(h);
+    if (!content) continue;
+    out.push({ role: h.role === "assistant" ? "assistant" : "user", content });
+  }
+  out.push({ role: "user", content: question });
+  return out;
+}
+
+/** 历史消息：用户原文，或一条带查询产物的助手轮 */
+export type TurnMessage =
+  | { role: "user"; content: string }
+  | {
+      role: "assistant";
+      content: string;
+      /** 结构化查询产物；缺失（历史数据 / 闲聊）时退化为纯文本 */
+      record?: TurnRecord;
+    };
+
+/** 上一轮真正执行过的东西 —— 这些内容决定模型的"记忆"是否可靠 */
+export type TurnRecord = {
+  status: "success" | "inserted_only" | "blocked" | "error" | "clarify" | "reply";
+  /** 上轮问题（插入被拦截时，用户那句话本身其实没执行过） */
+  question?: string;
+  /** 模型生成的 SQL（未过闸门） */
+  sql?: string;
+  /** 真正执行的 SQL（含行级过滤 / 列级遮蔽 / 补的 LIMIT） */
+  executedSql?: string;
+  tables?: string[];
+  metrics?: { name: string; expression?: string }[];
+  terms?: string[];
+  rowCount?: number;
+  /** 被截断之类的警告 */
+  warnings?: string[];
+  /** 错误或澄清原因 */
+  reason?: string;
+};
+
+/** 各状态给模型的一句话定性，避免模型把失败当成既成事实 */
+const STATUS_NOTE: Record<TurnRecord["status"], string> = {
+  success: "已执行成功",
+  inserted_only: "已执行（但本轮问题没有实际执行，只是把上一段 SQL 插进了编辑器）",
+  blocked: "未执行，被安全闸门或数据权限拦截",
+  error: "未执行成功",
+  clarify: "未执行，当时向你提出了澄清问题",
+  reply: "非查询轮（闲聊或平台说明）",
+};
+
+export function renderTurnMessage(h: TurnMessage): string | null {
+  if (h.role === "user") return (h.content ?? "").trim() || null;
+  const text = (h.content ?? "").trim();
+  const rec = h.record;
+  if (!rec) return text || null;
+
+  if (rec.status === "reply") {
+    // 闲聊 / 平台说明：普通助手发言，不复述
+    return text || "（简要回复，未查询数据）";
+  }
+
+  const lines: string[] = [];
+  const header = `【${STATUS_NOTE[rec.status]}】`;
+  lines.push(rec.question ? `${header}上一轮问题：${rec.question}` : header);
+  // 失败/拦截/澄清时 reason 就是核心信息；成功时 reason 是口径解释，放在结论位置
+  if (rec.reason && rec.status !== "success") lines.push(`原因：${rec.reason}`);
+
+  if (rec.sql) lines.push(`SQL：\n${rec.sql}`);
+  // 与原始 SQL 不同才展示 —— 行级过滤是安全要求，模型必须知道"这个账号看到的数是被限制过的"
+  if (rec.executedSql && rec.executedSql !== rec.sql) lines.push(`实际执行的 SQL（含行级过滤与遮蔽）：\n${rec.executedSql}`);
+  if (rec.tables?.length) lines.push(`涉及表：${rec.tables.join("、")}`);
+  if (rec.metrics?.length) {
+    lines.push(`使用的指标口径：${rec.metrics.map((m) => (m.expression ? `${m.name}（${m.expression}）` : m.name)).join("；")}`);
+  }
+  if (rec.terms?.length) lines.push(`命中的业务术语：${rec.terms.join("、")}`);
+  if (typeof rec.rowCount === "number") lines.push(`返回行数：${rec.rowCount}`);
+  if (rec.warnings?.length) lines.push(`提示：${rec.warnings.join("；")}`);
+  if (text) lines.push(`结论：${text}`);
+  // 成功的轮次：口径解释比 SQL 更值得留一句话（SQL 上文已完整给出）
+  else if (rec.reason) lines.push(`结论：${rec.reason}`);
+  return lines.join("\n");
+}
+
+/**
+ * 把历史助手消息的 payload 压缩成 TurnRecord。
+ * 只看真正影响"下一轮该怎么做"的字段，不把整份 payload 带进上下文。
+ */
+export function turnRecordFromPayload(
+  question: string,
+  payload: Record<string, unknown> | null | undefined,
+  text?: string,
+): TurnRecord | undefined {
+  if (!payload || typeof payload !== "object") return undefined;
+  const status = payload.status as TurnRecord["status"] | undefined;
+  if (!status) return undefined;
+  if (status === "reply") return { status };
+
+  const ctx = payload.context as { tables?: { name: string }[]; metrics?: { name: string; expression?: string }[]; terms?: { term: string }[] } | undefined;
+  return {
+    status,
+    question,
+    sql: typeof payload.sql === "string" && payload.sql ? payload.sql : undefined,
+    executedSql: typeof payload.guardedSql === "string" && payload.guardedSql ? payload.guardedSql : undefined,
+    tables: ctx?.tables?.map((t) => t.name),
+    metrics: ctx?.metrics?.map((m) => ({ name: m.name, expression: m.expression })),
+    terms: ctx?.terms?.map((t) => t.term),
+    rowCount: typeof payload.rowCount === "number" ? payload.rowCount : undefined,
+    warnings: Array.isArray(payload.warnings) ? (payload.warnings as string[]) : undefined,
+    reason: typeof payload.error === "string" ? payload.error : typeof payload.explanation === "string" ? payload.explanation : text || undefined,
+  };
 }
 
 /* ------------------------------------------------------------------ 两阶段问数 */

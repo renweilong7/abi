@@ -17,6 +17,7 @@ import { db } from "@/server/db";
 import { datasources, glossary, metrics, objects, semanticTables } from "@/server/db/schema";
 import { and, eq } from "drizzle-orm";
 import { chat, extractJson, type LlmConfig } from "@/server/llm/client";
+import { buildMessageList as messageList, type TurnMessage } from "./prompt";
 import { tableAllowed, type AccessPlan } from "@/server/policy/access";
 
 export type Intent = "data" | "chitchat" | "meta";
@@ -65,7 +66,7 @@ const CLASSIFY_SYSTEM = `你是企业智能问数助手的意图分类器。用�
 
 export async function classifyQuestion(args: {
   question: string;
-  history: { role: string; content: string }[];
+  history: TurnMessage[];
   /** 当前数据源可见的表名与指标名，帮助模型区分「数据问题」和「闲聊」 */
   hint: { tables: string[]; metrics: string[] };
   llm: LlmConfig | null;
@@ -81,13 +82,14 @@ export async function classifyQuestion(args: {
     };
   }
 
-  // 只带最近几轮，分类不需要长上下文
-  const recent = history.slice(-4).map((h) => `${h.role === "user" ? "用户" : "助手"}：${h.content.slice(0, 120)}`);
-  const user = [
-    recent.length ? `最近对话：\n${recent.join("\n")}\n` : "",
+  // 只带最近几条，分类不需要长上下文；每条截断到 120 字，避免闲聊拖着长解释
+  const recent = messageList(
+    question,
+    history.slice(-4).map((h) => ({ ...h, content: h.content.slice(0, 120) })),
+  );
+  const facts = [
     hint.tables.length ? `本数据源可用表：${hint.tables.slice(0, 20).join("、")}` : "",
     hint.metrics.length ? `已认证指标：${hint.metrics.slice(0, 20).join("、")}` : "",
-    `当前输入：${question}`,
   ]
     .filter(Boolean)
     .join("\n");
@@ -96,8 +98,8 @@ export async function classifyQuestion(args: {
     const raw = await chat(
       llm,
       [
-        { role: "system", content: CLASSIFY_SYSTEM },
-        { role: "user", content: user },
+        { role: "system", content: facts ? `${CLASSIFY_SYSTEM}\n\n${facts}` : CLASSIFY_SYSTEM },
+        ...recent,
       ],
       { json: true, timeoutMs: 15_000, maxTokens: 200 },
     );
@@ -145,7 +147,7 @@ const CHITCHAT_SYSTEM = `你是企业数据治理与智能问数平台 ABI 里�
 
 export async function replyChitchat(args: {
   question: string;
-  history: { role: string; content: string }[];
+  history: TurnMessage[];
   llm: LlmConfig;
   datasourceName: string;
 }): Promise<{ text: string; model?: string; tokens: number }> {

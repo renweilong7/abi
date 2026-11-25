@@ -17,7 +17,7 @@ import { applyRowRules } from "@/server/policy/scope";
 import { getDriver } from "@/server/connectors/pool";
 import { qualify, withTimeout, type Dialect } from "@/server/connectors";
 import { retrieveContext, type RetrievedContext } from "./retrieve";
-import { buildSystemPrompt, buildUserPrompt, buildWidePlanPrompt, buildWideCalcPrompt } from "./prompt";
+import { buildSystemPrompt, buildMessageList, buildWidePlanPrompt, buildWideCalcPrompt, turnRecordFromPayload, type TurnMessage } from "./prompt";
 import { deriveBase, type RelationEdge, type TableRef } from "./wide-plan";
 import { resolvePlan } from "./wide-plan-resolve";
 import { buildWideSql, WIDE_ALIAS } from "./wide-sql";
@@ -130,16 +130,10 @@ export async function ask(params: {
       { label: "数据范围", value: plan.scope.scopes.map((x) => x.name).join("、") || "无" },
     ],
   );
-  // 完整会话历史：不限制条数（模型上下文足够大），用户消息原样保留
-  const history = conversationId
-    ? (
-        await db
-          .select()
-          .from(messages)
-          .where(eq(messages.conversationId, conversationId))
-          .orderBy(asc(messages.createdAt))
-      ).map((m) => ({ role: m.role, content: m.content }))
-    : [];
+  // 完整会话历史：不限制条数（模型上下文足够大），用户消息原样保留。
+  // 助手轮带上 payload 里的查询产物（SQL / 表 / 口径 / 错误），
+  // 否则模型只能看到解释文本，下一轮就"忘了"上轮到底写了什么 SQL。
+  const history = conversationId ? await loadTurnHistory(conversationId) : [];
 
   const llm = await resolveLlm();
   if (!llm) {
@@ -219,7 +213,6 @@ export async function ask(params: {
   }
 
   const dialect = ds.type as Dialect;
-  const userPrompt = buildUserPrompt(question, history);
 
   const contextSummary = summarizeContext(ctx);
 
@@ -243,7 +236,7 @@ export async function ask(params: {
     try {
       raw = await chat(llm, [
         { role: "system", content: system },
-        { role: "user", content: userPrompt },
+        ...buildMessageList(question, history),
       ], { json: true, timeoutMs: 120_000 });
       llmSpan.tokens(raw.usage.total);
       llmSpan.end(
@@ -562,7 +555,7 @@ const INTENT_LABEL = { data: "数据问题，走问数链路", chitchat: "闲聊
 async function answerDirectly(args: {
   kind: "chitchat" | "meta";
   question: string;
-  history: { role: string; content: string }[];
+  history: TurnMessage[];
   dsId: string;
   plan: Awaited<ReturnType<typeof accessPlanFor>>;
   llm: NonNullable<Awaited<ReturnType<typeof resolveLlm>>>;
@@ -672,6 +665,44 @@ export async function persistUserMessage(conversationId: string, content: string
   return id;
 }
 
+/**
+ * 读会话历史，组装成「用户原文 + 带查询产物的助手轮」列表。
+ *
+ * 需要特殊处理的一类消息：编辑器里的「插入」操作会通过 persistUserMessage
+ * 把 SQL 伪装成一条用户消息落库（用户在输入框里点了插入），这一轮模型其实
+ * 没有执行它，下一轮看到时会误以为"这句话真的查过了"。这里把它标成
+ * inserted_only，并明确告诉模型"未执行"。
+ */
+async function loadTurnHistory(conversationId: string): Promise<TurnMessage[]> {
+  const rows = await db
+    .select()
+    .from(messages)
+    .where(eq(messages.conversationId, conversationId))
+    .orderBy(asc(messages.createdAt));
+
+  const isInsertedSql = (content: string) => /^\s*(select|with)\b/i.test(content) && /\bfrom\b/i.test(content);
+
+  return rows.map((m): TurnMessage => {
+    if (m.role !== "assistant") return { role: "user", content: m.content };
+    const payload = parseJson<Record<string, unknown>>(m.payload, {});
+    const record = turnRecordFromPayload("", payload, m.content);
+    // 当前问题由本轮传入，不在这里重复；其余轮次保留原始问题
+    return { role: "assistant", content: m.content, record };
+  }).map((msg, i, arr): TurnMessage => {
+    // 被插入的 SQL 挂在它前一条用户消息上
+    if (msg.role === "user" && isInsertedSql(msg.content)) {
+      const next = arr[i + 1];
+      if (next?.role === "assistant" && next.record) {
+        return {
+          ...next,
+          record: { ...next.record, status: "inserted_only", question: msg.content, sql: msg.content, executedSql: undefined, rowCount: undefined, reason: undefined },
+        };
+      }
+    }
+    return msg;
+  }).filter((msg, i, arr) => !(msg.role === "user" && isInsertedSql(msg.content) && arr[i + 1]?.role === "assistant"));
+}
+
 async function persistRun(r: {
   runId: string;
   conversationId: string | null;
@@ -754,7 +785,7 @@ export { semanticTerms, qualify };
 async function planWide(args: {
   ctx: RetrievedContext;
   question: string;
-  history: { role: string; content: string }[];
+  history: TurnMessage[];
   llm: NonNullable<Awaited<ReturnType<typeof resolveLlm>>>;
   dialect: Dialect;
   dsId: string;
@@ -796,7 +827,7 @@ async function planWide(args: {
   const planSpan = trace.start("plan", "阶段 A：生成宽表计划");
   const planRaw = await chat(llm, [
     { role: "system", content: planSystem },
-    { role: "user", content: buildUserPrompt(question, history) },
+    ...buildMessageList(question, history),
   ], { json: true, timeoutMs: 120_000 });
   planSpan.tokens(planRaw.usage.total);
 
@@ -869,7 +900,7 @@ async function planWide(args: {
   const calcSpan = trace.start("calc", "阶段 B：宽表上计算");
   const calcRaw = await chat(llm, [
     { role: "system", content: buildWideCalcPrompt(ctx, dialect, schemaText) },
-    { role: "user", content: buildUserPrompt(question, history) },
+    ...buildMessageList(question, history),
   ], { json: true, timeoutMs: 120_000 });
   calcSpan.tokens(calcRaw.usage.total);
 
