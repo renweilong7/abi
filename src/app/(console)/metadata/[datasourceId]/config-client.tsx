@@ -207,15 +207,21 @@ export function FieldsConfig({
   const allCollapsed = libKeys.length > 0 && collapsedCount === libKeys.length;
   const allExpanded = collapsedCount === 0;
 
-  /* ---- 过滤后的树 */
+  /* ---- 过滤后的树
+   *
+   * 命中语义（表名命中 ≠ 只显示表名）：
+   *   · 表名/表描述命中 → 表及其**全部字段**都展示（用于"定位到这张表、接着配字段"）
+   *   · 仅字段命中       → 只展示命中的字段
+   *   · 「已配置/未配置」筛选对两种命中都生效（不展示的字段已不存在，不用再列）
+   */
   const filtered = useMemo(() => {
     const kw = q.trim().toLowerCase();
+    const hit = (s?: string | null) => Boolean(s) && s!.toLowerCase().includes(kw);
     return local
       .map((t) => {
-        const hitTable = !kw || [t.name, t.displayName, t.comment, t.description].some((s) => s.toLowerCase().includes(kw));
+        const hitTable = !kw || [t.name, t.displayName, t.comment, t.description].some(hit);
         const cols = t.columns.filter((c) => {
-          const hitCol =
-            !kw || [c.name, c.displayName, c.comment, ...c.aliases, ...c.keywords].some((s) => s.toLowerCase().includes(kw));
+          const hitCol = !kw || hitTable || [c.name, c.displayName, c.comment, ...c.aliases, ...c.keywords].some(hit);
           if (onlyConfigured === "configured" && !hasAssets(c)) return false;
           if (onlyConfigured === "empty" && hasAssets(c)) return false;
           return hitCol;
@@ -586,6 +592,7 @@ export function FieldsConfig({
 
                     {!libCollapsed &&
                       libTables.map((t) => {
+                        // 搜索时强制展开（与库节点同一策略），命中的表下直接列出字段
                         const tableCollapsed = !q.trim() && collapsedTables.has(t.id);
                         const tableSel = sel?.tableId === t.id && !sel?.columnId;
                         return (

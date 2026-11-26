@@ -247,6 +247,37 @@ test("停用词被过滤", () => {
   assert.ok(frags.includes("订单"));
 });
 
+console.log("\n[召回打分：标签业务域]");
+
+import { TAG_BONUS_CAP, TABLE_DOMAIN_BONUS } from "../src/server/semantic/retrieve";
+
+test("标签加分有封顶，多标签不刷分", () => {
+  // 单标签 0.4 × 强度 1 = 0.4；三个标签 1.2 但封顶 0.6
+  const perTag = 0.4;
+  const three = Math.min(perTag * 3, TAG_BONUS_CAP);
+  assert.equal(three, TAG_BONUS_CAP);
+  assert.ok(three < perTag * 3);
+});
+
+test("表级业务域并集加分为 0.5", () => {
+  assert.equal(TABLE_DOMAIN_BONUS, 0.5);
+});
+
+test("业务域并集从列标签推导，细分标签归入同一域", () => {
+  // 列标签 "退款" 的 domain 是 "销售交易"；与直接标 "销售交易" 的列归入同一域
+  const tagMap = new Map([
+    ["domain:trade", { name: "销售交易", domain: "销售交易", enabled: true }],
+    ["domain:refund", { name: "退款", domain: "销售交易", enabled: true }],
+  ]);
+  const domains = new Set<string>();
+  for (const key of ["domain:trade", "domain:refund"]) {
+    const t = tagMap.get(key);
+    if (t?.enabled && t.domain) domains.add(t.domain);
+  }
+  assert.equal(domains.size, 1);
+  assert.ok(domains.has("销售交易"));
+});
+
 console.log("\n[关联关系：列配对 / 复合键]");
 test("兼容历史单值列名", () => {
   assert.deepEqual(parseCols("customer_id"), ["customer_id"]);

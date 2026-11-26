@@ -20,6 +20,11 @@ import { tableAllowed } from "@/server/policy/access";
 import type { ColumnRule } from "@/server/db/schema";
 
 /** 一次命中的来源（可解释性：trace 与治理闭环都依赖它） */
+/** 列级标签加分封顶：多标签叠加不刷分（docs/field-recall-assets-v2-concept.md §3.6） */
+export const TAG_BONUS_CAP = 0.6;
+/** 表级业务域并集命中的加分（替代原 domain ×0.6 裸子串匹配） */
+export const TABLE_DOMAIN_BONUS = 0.5;
+
 export type MatchReason =
   | { kind: "name"; text: string; token: string; strength: number }
   | { kind: "displayName"; text: string; token: string; strength: number }
@@ -201,7 +206,13 @@ export async function retrieveContext(params: {
     for (const key of parseJson<string[]>(c.tags, [])) {
       const t = tagMap.get(key);
       if (t?.enabled) {
+        // 标签名与业务域**都**参与匹配（docs/field-recall-assets-v2-concept.md §3.6）
+        // name 是标签展示名（"销售交易"），domain 是它归属的业务域；
+        // 在初始词表里两者常相同，但细分标签可以是 "退款"/domain="销售交易"。
         entries.push({ term: t.name, kind: "tag", targetId: c.id, targetType: "column", weight: 0.4, domain: t.domain });
+        if (t.domain && t.domain !== t.name) {
+          entries.push({ term: t.domain, kind: "tag", targetId: c.id, targetType: "column", weight: 0.4, domain: t.domain });
+        }
       }
     }
     if (c.comment) entries.push({ term: c.comment, kind: "comment", targetId: c.id, targetType: "column", weight: 0.35 });
@@ -242,8 +253,14 @@ export async function retrieveContext(params: {
     const reasons: MatchReason[] = [];
     let score = 0;
 
+    let tagBonus = 0;
     for (const h of colHits.get(c.id) ?? []) {
       const w = h.entry.weight * h.strength;
+      // 标签单独封顶：多标签叠加不刷分（见设计文档 §3.6）
+      if (h.entry.kind === "tag") {
+        tagBonus = Math.min(tagBonus + w, TAG_BONUS_CAP);
+        continue;
+      }
       score += w;
       const domain = h.entry.domain ?? "";
       if (h.entry.kind === "alias") reasons.push({ kind: "alias", text: h.entry.term, token: h.token, strength: h.strength });
@@ -253,6 +270,7 @@ export async function retrieveContext(params: {
       else if (h.entry.kind === "comment") reasons.push({ kind: "comment", text: h.entry.term, token: h.token, strength: h.strength });
       else reasons.push({ kind: "tag", text: h.entry.term, token: h.token, strength: h.strength, domain });
     }
+    score += tagBonus;
 
     // 样例值：权重 0.80（见设计文档 §4.3）
     for (const sh of sampleHits(c)) {
@@ -289,6 +307,22 @@ export async function retrieveContext(params: {
     for (const x of objColScores) {
       score += x.score;
       reasons.push(...(columnReasons.get(x.id) ?? []));
+    }
+
+    // 表级业务域 = 启用列标签 domain 的并集（列 → 表单向推导，只读）
+    // 命中问题里出现的业务域 → +0.5
+    const objDomains = new Set<string>();
+    for (const c of allColumns) {
+      if (c.objectId !== o.id || c.enabled !== 1) continue;
+      for (const key of parseJson<string[]>(c.tags, [])) {
+        const t = tagMap.get(key);
+        if (t?.enabled && t.domain) objDomains.add(t.domain);
+      }
+    }
+    const hitDomains = Array.from(objDomains).filter((d) => question.toLowerCase().includes(d.toLowerCase()));
+    if (hitDomains.length > 0) {
+      score += TABLE_DOMAIN_BONUS;
+      for (const d of hitDomains) reasons.push({ kind: "tag", text: d, token: d, strength: 1, domain: d });
     }
 
     if (o.certified) score += 0.5;
