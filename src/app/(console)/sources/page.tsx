@@ -5,6 +5,7 @@ import { datasources, objects, columns, semanticTables, metrics } from "@/server
 import { desc, eq, sql } from "drizzle-orm";
 import { SourcesPage } from "./sources-tree-client";
 import { parseJson } from "@/lib/utils";
+import { buildAccessPlan, loadGrantsFor, loadScopeRows, tableAllowed, type AccessPlan } from "@/server/policy/access";
 
 export const dynamic = "force-dynamic";
 
@@ -14,19 +15,33 @@ export default async function Page() {
   if (!can(user, "source:read")) redirect("/");
 
   const list = await db.select().from(datasources);
-  const counts = await db
-    .select({ datasourceId: objects.datasourceId, c: sql<number>`count(*)` })
-    .from(objects)
-    .where(eq(objects.missing, 0))
-    .groupBy(objects.datasourceId);
-  const colCounts = await db
-    .select({ datasourceId: objects.datasourceId, c: sql<number>`count(*)` })
-    .from(columns)
-    .innerJoin(objects, eq(objects.id, columns.objectId))
-    .groupBy(objects.datasourceId);
-  // 库 → 表 树，附带每张表的元数据配置状态
-  const objs = await db.select().from(objects).where(eq(objects.missing, 0));
-  const allCols = await db.select({ objectId: columns.objectId, classification: columns.classification }).from(columns);
+
+  // 数据授权：grants / scopes 只读一次，按数据源批量构建 plan（纯函数，无 N+1）
+  const [grants, scopeRows] = await Promise.all([loadGrantsFor(user), loadScopeRows()]);
+  const plans = new Map<string, AccessPlan>();
+  for (const d of list) {
+    plans.set(d.id, buildAccessPlan(grants, d.id, scopeRows, user.isAdmin, d.defaultScopeId));
+  }
+  const canSeeObject = (o: { datasourceId: string; schemaName: string; name: string }) => {
+    const plan = plans.get(o.datasourceId);
+    return plan ? tableAllowed(plan, `${o.schemaName}.${o.name}`, o.name) : false;
+  };
+
+  // 表清单必须按授权过滤：未授权的表，其表名 / 注释本身也是敏感信息，
+  // 不能只在点进去时才拦（那样等于把结构泄露给了无权用户）。
+  const allObjs = await db.select().from(objects).where(eq(objects.missing, 0));
+  const objs = allObjs.filter(canSeeObject);
+  // 授权过滤掉的表数：只用于区分「真的没表」与「无权查看」两种空态
+  const hiddenByDs = new Map<string, number>();
+  for (const o of allObjs) {
+    if (canSeeObject(o)) continue;
+    hiddenByDs.set(o.datasourceId, (hiddenByDs.get(o.datasourceId) ?? 0) + 1);
+  }
+  const visibleIds = new Set(objs.map((o) => o.id));
+
+  const allCols = (await db.select({ objectId: columns.objectId, classification: columns.classification }).from(columns)).filter((c) =>
+    visibleIds.has(c.objectId),
+  );
   const colInfo = new Map<string, { n: number; sensitive: number }>();
   for (const c of allCols) {
     const cur = colInfo.get(c.objectId) ?? { n: 0, sensitive: 0 };
@@ -34,10 +49,18 @@ export default async function Page() {
     if (c.classification !== "none") cur.sensitive++;
     colInfo.set(c.objectId, cur);
   }
-  const semRows = await db.select().from(semanticTables);
+  const semRows = await db.select().from(semanticTables).then((r) => r.filter((x) => visibleIds.has(x.objectId)));
   const metricRows = await db.select().from(metrics);
   const metricBySem = new Map<string, number>();
   for (const m of metricRows) if (m.semanticTableId) metricBySem.set(m.semanticTableId, (metricBySem.get(m.semanticTableId) ?? 0) + 1);
+
+  // 表数 / 字段数按「可见表」重算，避免用统计数字泄露不可见数据源的规模
+  const tableCount = new Map<string, number>();
+  const fieldCount = new Map<string, number>();
+  for (const o of objs) {
+    tableCount.set(o.datasourceId, (tableCount.get(o.datasourceId) ?? 0) + 1);
+    fieldCount.set(o.datasourceId, (fieldCount.get(o.datasourceId) ?? 0) + (colInfo.get(o.id)?.n ?? 0));
+  }
 
   const treeByDs = new Map<
     string,
@@ -102,8 +125,9 @@ export default async function Page() {
           host: String(cfg.host ?? ""),
           port: Number(cfg.port ?? 0),
           database: String(cfg.database ?? ""),
-          tables: tree.reduce((acc, l) => acc + l.tables.length, 0),
-          columns: colCounts.find((c) => c.datasourceId === d.id)?.c ?? 0,
+          tables: tableCount.get(d.id) ?? 0,
+          hiddenTables: hiddenByDs.get(d.id) ?? 0,
+          columns: fieldCount.get(d.id) ?? 0,
           tree,
         };
       })}

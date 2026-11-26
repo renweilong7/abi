@@ -1,15 +1,28 @@
 import { client } from "./index";
 import { CN_WORDS } from "../govern/profile";
+import { FIELD_TAG_SEEDS } from "./schema";
 
 /**
  * 幂等迁移：老库补列、清理历史遗留的自动生成名。
  * 在 seed 与启动时调用，可安全重复执行。
+ */
+/**
+ * 代码依赖、但**可能不存在于老库**的列 —— 迁移必须补齐的清单。
+ *
+ * 这张表同时服务两件事：
+ *   1. `migrate()` 按它补列；
+ *   2. `verifySchema()` 按它校验「库里的列」是否满足「代码的期望」。
+ * 加新列时**只改这里一处**，两边自动保持一致。
  */
 const COLUMNS: { table: string; column: string; ddl: string }[] = [
   { table: "objects", column: "synced_comment", ddl: "ALTER TABLE objects ADD COLUMN synced_comment TEXT NOT NULL DEFAULT ''" },
   { table: "objects", column: "time_dimension", ddl: "ALTER TABLE objects ADD COLUMN time_dimension TEXT NOT NULL DEFAULT ''" },
   { table: "columns", column: "role", ddl: "ALTER TABLE columns ADD COLUMN role TEXT NOT NULL DEFAULT 'none'" },
   { table: "columns", column: "enabled", ddl: "ALTER TABLE columns ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1" },
+  // 字段级召回资产：别名 / 关键词 / 标签。三者语义不同，见 schema.ts 注释与 docs/field-recall-assets-v2-concept.md
+  { table: "columns", column: "aliases", ddl: "ALTER TABLE columns ADD COLUMN aliases TEXT NOT NULL DEFAULT '[]'" },
+  { table: "columns", column: "keywords", ddl: "ALTER TABLE columns ADD COLUMN keywords TEXT NOT NULL DEFAULT '[]'" },
+  { table: "columns", column: "tags", ddl: "ALTER TABLE columns ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'" },
   { table: "semantic_relations", column: "source", ddl: "ALTER TABLE semantic_relations ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'" },
   { table: "semantic_relations", column: "constraint_name", ddl: "ALTER TABLE semantic_relations ADD COLUMN constraint_name TEXT NOT NULL DEFAULT ''" },
   { table: "semantic_relations", column: "conditions", ddl: "ALTER TABLE semantic_relations ADD COLUMN conditions TEXT NOT NULL DEFAULT '[]'" },
@@ -56,6 +69,7 @@ export async function migrate(): Promise<string[]> {
   for (const stmt of [
     "CREATE INDEX IF NOT EXISTS rel_left_idx ON semantic_relations(left_table_id)",
     "CREATE INDEX IF NOT EXISTS rel_right_idx ON semantic_relations(right_table_id)",
+    "CREATE INDEX IF NOT EXISTS field_tags_domain_idx ON field_tags(domain)",
   ]) {
     try {
       await client.execute(stmt);
@@ -63,7 +77,67 @@ export async function migrate(): Promise<string[]> {
       // 索引已存在
     }
   }
+
+  const seededTags = await seedFieldTags();
+  if (seededTags > 0) applied.push(`field_tags(基线词表 ${seededTags} 条)`);
   return applied;
+}
+
+/**
+ * 字段标签词表的基线：只建**词表本身**，不往任何列回填。
+ *
+ * 重要边界（见 docs/field-recall-assets-v2-concept.md §3.5）：
+ *   - 列标签只能人工维护，不做继承、不做回填、不自动生成；
+ *   - 这里的初始词表来自 objects.domain 的既有取值收敛，属于"分类法初始化"，不是数据回填。
+ * 幂等：按 key 去重，已存在的跳过（不覆盖人工改过的 name/domain）。
+ */
+async function seedFieldTags(): Promise<number> {
+  const info = await client.execute("PRAGMA table_info(field_tags)");
+  if (info.rows.length === 0) return 0;
+  let added = 0;
+  for (let i = 0; i < FIELD_TAG_SEEDS.length; i++) {
+    const t = FIELD_TAG_SEEDS[i];
+    const exists = await client.execute({ sql: "SELECT id FROM field_tags WHERE key = ?", args: [t.key] });
+    if (exists.rows.length > 0) continue;
+    await client.execute({
+      sql: "INSERT INTO field_tags (id, key, name, domain, description, enabled, sort_order, created_at) VALUES (?, ?, ?, ?, ?, 1, ?, unixepoch())",
+      args: [`ftag_${t.key.replace(/[^a-z0-9]/gi, "_")}`, t.key, t.name, t.domain, t.description, i],
+    });
+    added++;
+  }
+  return added;
+}
+
+/**
+ * 校验「库里的表结构」是否满足「代码的期望」。
+ *
+ * 为什么要做这件事：drizzle 的 `select()` 会列出 schema.ts 里声明的**全部**列，
+ * 而 SQLite 的补列依赖 migrate.ts —— 只要迁移没跑（老库 / 热更新没重启 / 迁移静默失败），
+ * 就会在**第一次打开相关页面**时抛 `no such column`，而不是在启动时。
+ *
+ * 返回缺失的 `表.列` 列表；空数组表示结构一致。
+ */
+export async function verifySchema(): Promise<string[]> {
+  const missing: string[] = [];
+  const byTable = new Map<string, string[]>();
+  for (const c of COLUMNS) {
+    byTable.set(c.table, [...(byTable.get(c.table) ?? []), c.column]);
+  }
+  for (const [table, wanted] of byTable) {
+    const info = await client.execute(`PRAGMA table_info(${table})`);
+    if (info.rows.length === 0) {
+      missing.push(`${table}（整表缺失）`);
+      continue;
+    }
+    const have = new Set(info.rows.map((r) => String(r.name)));
+    for (const col of wanted) if (!have.has(col)) missing.push(`${table}.${col}`);
+  }
+  // 独立建表（不通过 COLUMNS 补列）的关键表
+  for (const t of ["field_tags"]) {
+    const info = await client.execute(`PRAGMA table_info(${t})`);
+    if (info.rows.length === 0) missing.push(`${t}（整表缺失）`);
+  }
+  return missing;
 }
 
 /**

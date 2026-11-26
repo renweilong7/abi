@@ -6,8 +6,10 @@ import Link from "next/link";
 import {
   LayoutDashboard,
   Database,
+  Layers,
   Table2,
   BookMarked,
+  Tags,
   Ruler,
   ShieldCheck,
   Sparkles,
@@ -39,13 +41,16 @@ const NAV: NavGroup[] = [
   {
     title: "数据资产",
     items: [
-      { href: "/sources", label: "数据源与元数据", icon: Database, perm: "source:read" },
+      // 拆分职责：数据源管接入/连接/扫描；元数据配置管表与字段的治理
+      { href: "/sources", label: "数据源", icon: Database, perm: "source:read" },
+      { href: "/metadata", label: "元数据配置", icon: Layers, perm: "catalog:read" },
     ],
   },
   {
     title: "数据治理",
     items: [
       { href: "/glossary", label: "业务术语", icon: BookMarked, perm: "glossary:read" },
+      { href: "/tags", label: "标签管理", icon: Tags, perm: "catalog:read" },
       { href: "/metrics", label: "指标中心", icon: Ruler, perm: "metric:read" },
       { href: "/quality", label: "数据质量", icon: ShieldCheck, perm: "quality:read" },
     ],

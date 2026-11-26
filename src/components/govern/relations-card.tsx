@@ -192,7 +192,7 @@ export function RelationsCard({
                       <ArrowRight className="h-3 w-3 shrink-0 text-slate-300" aria-hidden />
                       {other ? (
                         <Link
-                          href={`/sources/${r.datasourceId}/tables/${other.id}`}
+                          href={`/metadata/${r.datasourceId}?table=${other.id}`}
                           className="inline-flex items-center gap-1 font-medium text-slate-800 hover:text-brand-700"
                         >
                           {other.displayName && other.displayName !== other.name ? (

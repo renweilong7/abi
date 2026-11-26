@@ -1,13 +1,18 @@
 import { NextRequest } from "next/server";
 import { db } from "@/server/db";
 import { objects, columns, datasources } from "@/server/db/schema";
-import { and, eq, like, or, sql, inArray } from "drizzle-orm";
+import { and, eq, like, or, inArray } from "drizzle-orm";
 import { requireUser, requirePermission, can } from "@/server/auth";
 import { handle, json, fail } from "@/server/http";
 import { accessPlanFor, tableAllowed } from "@/server/policy/access";
-import { guessDomain } from "@/server/govern/profile";
+import { loadFieldTags, tableDomains } from "@/server/govern/field-assets";
+import { parseJson } from "@/lib/utils";
 
-/** 数据目录列表：支持按数据源 / 关键字 / 业务域 / 认证状态过滤，并遵守数据授权 */
+/** 数据目录列表：支持按数据源 / 关键字 / 业务域 / 认证状态过滤，并遵守数据授权
+ *
+ * 业务域说明：按 `domain` 过滤时，匹配的是**由字段标签推导出的业务域并集**（列 → 表单向），
+ * 不再读取 objects.domain（该字段已关闭写入口，仅保留历史值）。
+ */
 export async function GET(req: NextRequest) {
   return handle(async () => {
     const user = await requireUser();
@@ -22,7 +27,6 @@ export async function GET(req: NextRequest) {
     const dsList = await db.select().from(datasources);
     const clauses = [eq(objects.missing, 0)];
     if (datasourceId) clauses.push(eq(objects.datasourceId, datasourceId));
-    if (domain) clauses.push(eq(objects.domain, domain));
     if (certified === "1") clauses.push(eq(objects.certified, 1));
     if (q) {
       clauses.push(
@@ -40,6 +44,17 @@ export async function GET(req: NextRequest) {
     const colCount = new Map<string, number>();
     for (const c of colRows) colCount.set(c.objectId, (colCount.get(c.objectId) ?? 0) + 1);
 
+    // 业务域改为**由字段标签单向推导**（列 → 表），不再读 objects.domain
+    const tagList = await loadFieldTags();
+    const tagMap = new Map(tagList.map((t) => [t.key, t]));
+    const tagsByObject = new Map<string, { enabled: boolean; tags: string[] }[]>();
+    for (const c of colRows) {
+      const list = tagsByObject.get(c.objectId) ?? [];
+      list.push({ enabled: c.enabled === 1, tags: parseJson<string[]>(c.tags, []) });
+      tagsByObject.set(c.objectId, list);
+    }
+    const deriveDomains = (objectId: string) => tableDomains(tagsByObject.get(objectId) ?? [], tagMap);
+
     // 授权过滤
     const plans = new Map<string, Awaited<ReturnType<typeof accessPlanFor>>>();
     for (const d of dsList) {
@@ -48,16 +63,20 @@ export async function GET(req: NextRequest) {
     const dsName = new Map(dsList.map((d) => [d.id, d.name]));
     const dsType = new Map(dsList.map((d) => [d.id, d.type]));
 
-    const visible = rows.filter((r) => {
-      const plan = plans.get(r.datasourceId);
-      return plan ? tableAllowed(plan, `${r.schemaName}.${r.name}`, r.name) : false;
+    const withDomains = rows.map((r) => ({ r, domains: deriveDomains(r.id) }));
+    const filtered = domain ? withDomains.filter((x) => x.domains.includes(domain)) : withDomains;
+
+    const visible = filtered.filter((x) => {
+      const plan = plans.get(x.r.datasourceId);
+      return plan ? tableAllowed(plan, `${x.r.schemaName}.${x.r.name}`, x.r.name) : false;
     });
 
     return Response.json({
       total: rows.length,
       visible: visible.length,
-      domains: Array.from(new Set(rows.map((r) => r.domain).filter(Boolean))).sort(),
-      items: visible.map((r) => ({
+      // 可选业务域 = 全量派生并集（用于筛选下拉）
+      domains: Array.from(new Set(withDomains.flatMap((x) => x.domains))).sort(),
+      items: visible.map(({ r, domains }) => ({
         id: r.id,
         datasourceId: r.datasourceId,
         datasourceName: dsName.get(r.datasourceId) ?? "",
@@ -67,7 +86,8 @@ export async function GET(req: NextRequest) {
         kind: r.kind,
         displayName: r.displayName,
         comment: r.comment,
-        domain: r.domain,
+        domain: domains[0] ?? "",
+        domains,
         sensitivity: r.sensitivity,
         certified: r.certified === 1,
         rowCount: r.rowCount,
@@ -80,7 +100,11 @@ export async function GET(req: NextRequest) {
   });
 }
 
-/** 维护表的业务信息（中文名、描述、业务域、敏感级别、是否认证） */
+/** 维护表的业务信息（中文名、描述、敏感级别、是否认证）
+ *
+ * 业务域（domain）**已关闭写入口**：业务域改为由字段标签（columns.tags）单向推导得出，
+ * 表级只读。历史 domain 值保留在库里仅供只读展示，不再接受写入。
+ */
 export async function PATCH(req: NextRequest) {
   return handle(async () => {
     const user = await requirePermission("catalog:write");
@@ -88,7 +112,6 @@ export async function PATCH(req: NextRequest) {
       id: string;
       displayName?: string;
       description?: string;
-      domain?: string;
       sensitivity?: "public" | "internal" | "confidential" | "restricted";
       certified?: boolean;
       owner?: string;
@@ -99,7 +122,6 @@ export async function PATCH(req: NextRequest) {
       .set({
         ...(body.displayName !== undefined ? { displayName: body.displayName } : {}),
         ...(body.description !== undefined ? { description: body.description } : {}),
-        ...(body.domain !== undefined ? { domain: body.domain } : {}),
         ...(body.sensitivity !== undefined ? { sensitivity: body.sensitivity } : {}),
         ...(body.certified !== undefined ? { certified: body.certified ? 1 : 0 } : {}),
         ...(body.owner !== undefined ? { owner: body.owner } : {}),
@@ -109,24 +131,17 @@ export async function PATCH(req: NextRequest) {
   });
 }
 
-/** 批量自动补全业务域（基于表名/注释启发式） */
-export async function PUT(req: NextRequest) {
+/** 批量自动补全业务域 —— 已停用
+ *
+ * 业务域只能来自字段标签，列标签只能人工赋（不做任何回填、不自动生成）。
+ * 本接口保留路由以返回明确提示，避免旧调用方静默失效。
+ */
+export async function PUT() {
   return handle(async () => {
     await requirePermission("catalog:write");
-    const body = await json<{ datasourceId?: string }>(req);
-    const rows = await db
-      .select()
-      .from(objects)
-      .where(body.datasourceId ? eq(objects.datasourceId, body.datasourceId) : sql`1=1`);
-    let updated = 0;
-    for (const r of rows) {
-      if (r.domain) continue;
-      const d = guessDomain(r.name, r.comment);
-      if (d) {
-        await db.update(objects).set({ domain: d }).where(eq(objects.id, r.id));
-        updated++;
-      }
-    }
-    return Response.json({ updated });
+    return fail(
+      410,
+      "业务域的自动推断已停用：业务域现在由字段标签单向推导。请在表详情里为字段标注标签，或前往「标签管理」维护词表。",
+    );
   });
 }

@@ -110,7 +110,10 @@ export const DDL: string[] = [
     classification TEXT NOT NULL DEFAULT 'none',
     is_pk INTEGER NOT NULL DEFAULT 0,
     is_nullable INTEGER NOT NULL DEFAULT 1,
-    stats TEXT NOT NULL DEFAULT '{}'
+    stats TEXT NOT NULL DEFAULT '{}',
+    aliases TEXT NOT NULL DEFAULT '[]',
+    keywords TEXT NOT NULL DEFAULT '[]',
+    tags TEXT NOT NULL DEFAULT '[]'
   )`,
   `CREATE UNIQUE INDEX IF NOT EXISTS columns_uq ON columns(object_id, name)`,
   `CREATE TABLE IF NOT EXISTS glossary (
@@ -209,6 +212,17 @@ export const DDL: string[] = [
     weight REAL NOT NULL DEFAULT 1
   )`,
   `CREATE INDEX IF NOT EXISTS st_term_idx ON semantic_terms(term)`,
+  `CREATE TABLE IF NOT EXISTS field_tags (
+    id TEXT PRIMARY KEY,
+    key TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    domain TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+  )`,
+  `CREATE INDEX IF NOT EXISTS field_tags_domain_idx ON field_tags(domain)`,
   `CREATE TABLE IF NOT EXISTS model_configs (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,

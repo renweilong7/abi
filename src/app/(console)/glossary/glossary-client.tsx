@@ -147,7 +147,7 @@ export function GlossaryPage({
                     <Link2 className="h-3 w-3" />
                     {i.bindings.map((b, idx) =>
                       b.objectId ? (
-                        <Link key={idx} href={`/sources/${b.datasourceId}/tables/${b.objectId}`} className="font-mono text-brand-700 hover:underline">
+                        <Link key={idx} href={`/metadata/${b.datasourceId}?table=${b.objectId}`} className="font-mono text-brand-700 hover:underline">
                           {b.object}
                           {b.column ? `.${b.column}` : ""}
                         </Link>

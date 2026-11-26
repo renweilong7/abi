@@ -181,6 +181,12 @@ export function DatasourceDetail({
             {datasource.unrestricted ? <span className="badge-blue">全量可见</span> : <span className="badge-amber">受数据授权限制</span>}
           </span>
         }
+        actions={
+          <Link href={`/metadata/${datasource.id}`} className="btn-primary">
+            <Layers className="h-4 w-4" />
+            元数据配置
+          </Link>
+        }
       />
 
       <div className="grid grid-cols-1 gap-3 lg:grid-cols-[300px_1fr]">
@@ -313,7 +319,7 @@ export function DatasourceDetail({
                     return (
                       <tr key={t.id}>
                         <td>
-                          <Link href={`/sources/${datasource.id}/tables/${t.id}`} className="inline-flex items-center gap-1 font-medium text-slate-900 hover:text-brand-700">
+                          <Link href={`/metadata/${datasource.id}?table=${t.id}`} className="inline-flex items-center gap-1 font-medium text-slate-900 hover:text-brand-700">
                             {t.displayName || t.name}
                             {t.certified && <BadgeCheck className="h-3.5 w-3.5 text-amber-600" aria-label="已认证" />}
                           </Link>
@@ -357,7 +363,7 @@ export function DatasourceDetail({
                               </span>
                             )}
                             <Link
-                              href={`/sources/${datasource.id}/tables/${t.id}`}
+                              href={`/metadata/${datasource.id}?table=${t.id}`}
                               className="inline-flex h-5 items-center gap-0.5 rounded-md px-1 text-[11px] font-medium text-brand-700 hover:bg-brand-50"
                             >
                               配置
@@ -376,7 +382,7 @@ export function DatasourceDetail({
           {canAsk && tables.length > 0 && (
             <p className="mt-2 flex items-center gap-1 text-[11.5px] text-slate-500">
               <ChevronRight className="h-3 w-3" />
-              点击表名进入表详情，在此维护字段、时间维度、质量规则与业务术语
+              点击表名进入「元数据配置」，在此维护字段、时间维度、质量规则与业务术语
             </p>
           )}
         </section>

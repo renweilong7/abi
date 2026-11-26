@@ -164,6 +164,21 @@ export const columns = sqliteTable(
     isPk: integer("is_pk").notNull().default(0),
     isNullable: integer("is_nullable").notNull().default(1),
     stats: text("stats").notNull().default("{}"), // JSON：null_ratio, distinct, min, max, samples[]
+    /**
+     * 别名：字段的另一个名字，**保义**（与字段名可互换）。
+     * 用途是提准——用户用它来称呼同一个字段。同表内唯一，避免歧义退化成关键词。
+     */
+    aliases: text("aliases").notNull().default("[]"), // JSON string[]
+    /**
+     * 关键词：字段的检索线索，**不保义**（"金额"未必是"单价"）。
+     * 用途是提召回；只参与打分，绝不进 prompt（否则会污染指标口径）。
+     */
+    keywords: text("keywords").notNull().default("[]"), // JSON string[]
+    /**
+     * 标签：字段的业务域归属，存 field_tags 的 key。
+     * 只允许受控词表内的 key；表级业务域由本列**单向推导**（列 → 表），不可反向写入。
+     */
+    tags: text("tags").notNull().default("[]"), // JSON string[]
   },
   (t) => [uniqueIndex("columns_uq").on(t.objectId, t.name)],
 );
@@ -314,6 +329,46 @@ export const semanticTerms = sqliteTable(
   },
   (t) => [index("st_term_idx").on(t.term)],
 );
+
+/**
+ * 字段标签词表（受控枚举）
+ *
+ * 设计要点：**标签是载体，"业务域"是标签上的一个属性**——而不是把业务域编码进 key。
+ * 这样同一业务域下可以有多个细分标签，且后续新增标签属性（数据分类、来源系统）
+ * 不需要改动 key 规则，`columns.tags` 永远是 string[]。
+ *
+ * 列标签只能人工维护：不从表级继承、不做回填、不自动生成。
+ * 表级业务域 = 其启用列标签的 domain 并集，运行时推导、只读。
+ */
+export const fieldTags = sqliteTable(
+  "field_tags",
+  {
+    id: id(),
+    /** 唯一标识，仅内部使用，如 domain:trade */
+    key: text("key").notNull().unique(),
+    /** 展示名，如「销售交易」 */
+    name: text("name").notNull(),
+    /** 业务域：标签的属性（不是 key 的一部分） */
+    domain: text("domain").notNull().default(""),
+    description: text("description").notNull().default(""),
+    enabled: integer("enabled").notNull().default(1),
+    sortOrder: integer("sort_order").notNull().default(0),
+    createdAt: integer("created_at").notNull().default(now),
+  },
+  (t) => [index("field_tags_domain_idx").on(t.domain)],
+);
+
+/** 标签基线：初始词表从 objects.domain 的既有取值收敛而来（仅词表本身，不回填到列） */
+export const FIELD_TAG_SEEDS: { key: string; name: string; domain: string; description: string }[] = [
+  { key: "domain:trade", name: "销售交易", domain: "销售交易", description: "订单、成交、售后等交易类字段" },
+  { key: "domain:customer", name: "客户主数据", domain: "客户主数据", description: "客户、会员、用户身份类字段" },
+  { key: "domain:product", name: "商品主数据", domain: "商品主数据", description: "商品、SKU、类目类字段" },
+  { key: "domain:finance", name: "财务结算", domain: "财务结算", description: "支付、发票、结算类字段" },
+  { key: "domain:supply", name: "供应链", domain: "供应链", description: "库存、仓储、物流类字段" },
+  { key: "domain:hr", name: "人力资源", domain: "人力资源", description: "员工、组织、人事类字段" },
+  { key: "domain:behavior", name: "行为分析", domain: "行为分析", description: "访问、埋点、事件类字段" },
+  { key: "domain:marketing", name: "营销运营", domain: "营销运营", description: "活动、优惠券、投放类字段" },
+];
 
 /* ------------------------------------------------------------------ 智能问数 */
 

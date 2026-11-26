@@ -242,7 +242,7 @@ export default async function OverviewPage() {
                 {recentObj.map((o) => (
                   <tr key={o.id}>
                     <td>
-                      <Link href={`/sources/${o.datasourceId}/tables/${o.id}`} className="font-medium text-slate-900 hover:text-brand-700">
+                      <Link href={`/metadata/${o.datasourceId}?table=${o.id}`} className="font-medium text-slate-900 hover:text-brand-700">
                         {o.displayName || o.name}
                       </Link>
                       <p className="font-mono text-[11px] text-slate-400">
@@ -258,7 +258,7 @@ export default async function OverviewPage() {
                 {recentObj.length === 0 && (
                   <tr>
                     <td colSpan={5} className="py-10 text-center text-slate-400">
-                      还没有纳管任何表，前往「数据源与元数据」登记一个库并扫描
+                      还没有纳管任何表，前往「数据源」登记一个库并扫描
                     </td>
                   </tr>
                 )}
