@@ -60,8 +60,8 @@ export type AskResult = {
     datasourceId: string;
     datasourceName: string;
     tables: { id: string; name: string; displayName: string; certified: boolean }[];
-    metrics: { name: string; code: string; expression: string }[];
-    terms: { term: string; definition: string }[];
+    /** 召回置信度：仅作提示 */
+    confidence: "high" | "medium" | "low";
     notes: string[];
   };
   policy?: {
@@ -157,16 +157,23 @@ export async function ask(params: {
     plan,
     pinned: convCtx,
   });
+  // 表按分数列出，命中列带上"为什么命中"——这是治理人员判断"该补哪类资产"的依据
+  const tableDetail = ctx.tables.map((t) => {
+    const hits = t.columns.filter((c) => c.score > 0);
+    const why = t.matchedBy
+      .slice(0, 3)
+      .map((m) => (m.kind === "tableName" ? `表名「${m.token}」` : m.kind === "tag" ? `标签「${m.text}」` : `${m.kind}「${m.token}」`))
+      .join("+");
+    return `${t.name}(${t.score.toFixed(1)}${hits.length ? `, ${hits.length}/${t.columns.length} 列命中` : ""}${why ? `, ${why}` : ""})`;
+  });
   recallSpan.end(
-    `召回 ${ctx.tables.length} 张表、${ctx.metrics.length} 个指标、${ctx.terms.length} 个术语`,
+    `召回 ${ctx.tables.length} 张表（置信度 ${ctx.confidence}）`,
     [
-      { label: "表", value: ctx.tables.map((t) => t.name).join("、") || "无", mono: true },
-      { label: "指标", value: ctx.metrics.map((m) => m.name).join("、") || "无" },
-      { label: "术语", value: ctx.terms.map((t) => t.term).join("、") || "无" },
-      { label: "关联", value: `${ctx.relations.length} 条` },
+      { label: "表", value: tableDetail.join("；") || "无", mono: true },
+      { label: "置信度", value: ctx.confidence },
       ...(ctx.notes.length ? [{ label: "说明", value: ctx.notes.join("；") }] : []),
     ],
-    ctx.tables.length === 0 ? "warn" : "ok",
+    ctx.confidence === "low" ? "warn" : "ok",
   );
 
   // ---- 分流：闲聊 / 平台问题 / 数据问题
@@ -176,7 +183,7 @@ export async function ask(params: {
   const classified = await classifyQuestion({
     question,
     history,
-    hint: { tables: ctx.tables.map((t) => t.name), metrics: ctx.metrics.map((m) => m.name) },
+    hint: { tables: ctx.tables.map((t) => t.name), metrics: [] },
     llm,
   });
   intentSpan.tokens(classified.tokens);
@@ -538,8 +545,7 @@ function summarizeContext(ctx: RetrievedContext): NonNullable<AskResult["context
     datasourceId: ctx.datasourceId,
     datasourceName: ctx.datasourceName,
     tables: ctx.tables.map((t) => ({ id: t.id, name: t.name, displayName: t.displayName, certified: t.certified })),
-    metrics: ctx.metrics.map((m) => ({ name: m.name, code: m.code, expression: m.expression || `${m.agg}(${m.metricColumn})` })),
-    terms: ctx.terms.map((t) => ({ term: t.term, definition: t.definition })),
+    confidence: ctx.confidence,
     notes: ctx.notes,
   };
 }
@@ -741,7 +747,7 @@ async function bumpConversation(conversationId: string, dsId: string, ctx: Retri
     .update(conversations)
     .set({
       updatedAt: nowSeconds(),
-      context: toJson({ tableIds: ctx.tables.map((t) => t.id), metricIds: ctx.metrics.map((m) => m.id) }),
+      context: toJson({ tableIds: ctx.tables.map((t) => t.id) }),
       ...(dsId ? { datasourceId: dsId } : {}),
     })
     .where(eq(conversations.id, conversationId));

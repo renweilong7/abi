@@ -9,7 +9,7 @@ import { guardSql } from "../src/server/semantic/guard";
 import { applyRowRules, injectWhere, findAlias } from "../src/server/policy/scope";
 import { buildAccessPlan, tableAllowed } from "../src/server/policy/access";
 import { pickOutputColumns } from "../src/server/semantic/ask";
-import { tokenize, significant } from "../src/server/semantic/retrieve";
+import { buildLexicon, matchLexicon, splitQuestion, significantTokens } from "../src/server/semantic/lexicon";
 import { matchTablePattern } from "../src/lib/utils";
 import {
   parseCols,
@@ -209,15 +209,42 @@ test("解析带反引号的别名", () => {
   const cols = pickOutputColumns("select `channel`, sum(amount) as total from fact_orders");
   assert.deepEqual(cols, ["channel", "total"]);
 });
-test("中文分词包含二元组", () => {
-  const t = tokenize("近半年销售额趋势");
-  assert.ok(t.includes("销售"));
-  assert.ok(t.includes("销售额"));
+console.log("\n[实体提取：词典匹配（Gazetteer）]");
+
+const testLexicon = buildLexicon([
+  { term: "出清价格", kind: "displayName", targetId: "col_1", targetType: "column", weight: 0.9 },
+  { term: "出清价", kind: "alias", targetId: "col_1", targetType: "column", weight: 0.85 },
+  { term: "节点出清价均值", kind: "keyword", targetId: "col_2", targetType: "column", weight: 0.5 },
+  { term: "电价", kind: "tag", targetId: "col_3", targetType: "column", weight: 0.4, domain: "电价" },
+]);
+
+test("整词命中强度最高", () => {
+  const hits = matchLexicon("出清价最贵的时段", testLexicon);
+  const exact = hits.find((h) => h.entry.term === "出清价");
+  assert.ok(exact);
+  assert.equal(exact!.match, "exact");
+  assert.equal(exact!.strength, 1);
 });
+
+test("用户说法与词表不完整一致时仍能识别（出清均价 → 出清价）", () => {
+  const hits = matchLexicon("昨天的出清均价是多少", testLexicon);
+  assert.ok(hits.some((h) => h.entry.term === "出清价"));
+});
+
+test("长词表项不会被短命中排除（节点出清价均值）", () => {
+  const hits = matchLexicon("最近一周节点出清价的平均值", testLexicon);
+  assert.ok(hits.some((h) => h.entry.term === "节点出清价均值"));
+});
+
+test("问题里没有的实体不会命中", () => {
+  const hits = matchLexicon("帮我订个会议室", testLexicon);
+  assert.equal(hits.length, 0);
+});
+
 test("停用词被过滤", () => {
-  const sig = significant(tokenize("帮我看看有多少订单"));
-  assert.ok(!sig.includes("帮我"));
-  assert.ok(sig.includes("订单"));
+  const frags = significantTokens(splitQuestion("帮我看看有多少订单"));
+  assert.ok(!frags.includes("帮我"));
+  assert.ok(frags.includes("订单"));
 });
 
 console.log("\n[关联关系：列配对 / 复合键]");

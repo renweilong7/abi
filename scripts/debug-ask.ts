@@ -90,7 +90,7 @@ async function main() {
   console.log(`模型        : ${result.model ?? "-"}`);
   console.log(`tokens      : ${result.tokens ?? 0}`);
   console.log(`召回表      : ${result.context?.tables.map((t) => t.name).join("、") || "-"}`);
-  console.log(`指标        : ${result.context?.metrics.map((m) => m.name).join("、") || "-"}`);
+  console.log(`置信度      : ${result.context?.confidence ?? "-"}`);
   if (result.context?.notes?.length) console.log(`说明        : ${result.context.notes.join("；")}`);
   if (result.sql) console.log(`\n--- 模型 SQL ---\n${result.sql}`);
   if (result.guardedSql && result.guardedSql !== result.sql) console.log(`\n--- 实际执行 SQL ---\n${result.guardedSql}`);

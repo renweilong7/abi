@@ -13,9 +13,22 @@ import { and, eq, inArray } from "drizzle-orm";
 import { parseJson } from "@/lib/utils";
 import { parseCols } from "@/server/govern/relation-cols";
 import { parseConditions, type RelationCondition } from "@/server/govern/relation-conditions";
+import { buildLexicon, matchLexicon, type LexiconEntry, type LexiconHit } from "./lexicon";
+import { loadFieldTags } from "@/server/govern/field-assets";
 import type { AccessPlan } from "@/server/policy/access";
 import { tableAllowed } from "@/server/policy/access";
 import type { ColumnRule } from "@/server/db/schema";
+
+/** 一次命中的来源（可解释性：trace 与治理闭环都依赖它） */
+export type MatchReason =
+  | { kind: "name"; text: string; token: string; strength: number }
+  | { kind: "displayName"; text: string; token: string; strength: number }
+  | { kind: "alias"; text: string; token: string; strength: number }
+  | { kind: "keyword"; text: string; token: string; strength: number }
+  | { kind: "sample"; text: string; token: string; strength: number }
+  | { kind: "comment"; text: string; token: string; strength: number }
+  | { kind: "tag"; text: string; token: string; strength: number; domain: string }
+  | { kind: "tableName"; text: string; token: string; strength: number };
 
 export type ColumnContext = {
   name: string;
@@ -24,7 +37,14 @@ export type ColumnContext = {
   role: string;
   displayName: string;
   comment: string;
-  classification: string;
+  /** 字段召回资产（输出给下游模型，帮助它理解业务叫法） */
+  aliases: string[];
+  keywords: string[];
+  tags: { key: string; name: string; domain: string }[];
+  /** 该列对本问题的相关性；未命中为 0 */
+  score: number;
+  /** 命中原因；未命中为空数组 */
+  matchedBy: MatchReason[];
 };
 
 export type TableContext = {
@@ -37,11 +57,10 @@ export type TableContext = {
   domain: string;
   certified: boolean;
   columns: ColumnContext[];
-  /** 表级时间维度（配置在数据目录上，不依赖是否纳入语义模型） */
-  timeDimension: string;
-  /** 该表在用户数据范围下被遮蔽 / 禁止的列 */
-  maskedColumns: string[];
-  deniedColumns: string[];
+  /** 表级相关性分数 */
+  score: number;
+  /** 该表为什么被召回 */
+  matchedBy: MatchReason[];
 };
 
 export type MetricContext = {
@@ -72,64 +91,30 @@ export type RelationContext = {
   cardinality: string;
 };
 
+/**
+ * 召回输出契约（见 docs/recall-design.md §2）
+ *
+ * 只有表和列——指标、术语、同义词、关联关系当前阶段都不维护，不进入召回。
+ * 下游拿到的是「候选表 + 完整列结构 + 相关性分数 + 命中原因」，
+ * 由模型自己决定如何拉宽 / 是否澄清。
+ */
 export type RetrievedContext = {
   datasourceId: string;
   datasourceName: string;
   dialect: string;
   tables: TableContext[];
-  metrics: MetricContext[];
-  terms: { term: string; definition: string; synonyms: string[] }[];
-  synonyms: { term: string; targetType: string; targetRef: string }[];
-  /** 候选表之间的关联关系，供 prompt 生成确定的 JOIN 条件 */
-  relations: RelationContext[];
-
   notes: string[];
+  /**
+   * 召回置信度：**仅作提示**，不是硬性门槛。
+   * 只看"顶点表与第二名差多少"，是否澄清由模型拿到 DDL 后自己判断。
+   */
+  confidence: "high" | "medium" | "low";
 };
 
-/** 中文分词：无依赖的二元组切分 + 英文/数字整词 */
-export function tokenize(text: string): string[] {
-  const lower = text.toLowerCase();
-  const tokens = new Set<string>();
-  for (const w of lower.match(/[a-z0-9_]{2,}/g) ?? []) {
-    tokens.add(w);
-    // snake_case 拆词
-    for (const part of w.split(/[_\-.]+/)) if (part.length >= 2) tokens.add(part);
-  }
-  for (const run of lower.match(/[\u4e00-\u9fa5]+/g) ?? []) {
-    if (run.length === 1) tokens.add(run);
-    for (let i = 0; i < run.length - 1; i++) tokens.add(run.slice(i, i + 2));
-    // 常见三词组合也加入，提高“销售额度”这类匹配
-    for (let i = 0; i < run.length - 2; i++) tokens.add(run.slice(i, i + 3));
-  }
-  return Array.from(tokens);
-}
-
-const STOP = new Set([
-  "的", "了", "是", "在", "和", "与", "或", "有", "这个", "那个", "多少", "哪些", "什么", "怎么", "如何", "请问",
-  "一下", "帮我", "给我", "看看", "查", "查询", "统计", "数据", "情况", "列表", "排名", "前", "后", "个", "张", "条",
-  "按", "各", "每个", "分别", "以及", "还是", "可以", "我要", "想", "看", "表", "的的",
-]);
-
-export function significant(tokens: string[]): string[] {
-  return tokens.filter((t) => !STOP.has(t) && t.length >= 2);
-}
-
-export function scoreText(tokens: string[], fields: { text: string; weight: number }[]): number {
-  let score = 0;
-  for (const f of fields) {
-    if (!f.text) continue;
-    const lower = f.text.toLowerCase();
-    for (const t of tokens) {
-      if (t.length < 2) continue;
-      const idx = lower.indexOf(t);
-      if (idx >= 0) {
-        // 越长的词命中越可信
-        score += f.weight * (1 + Math.min(t.length, 6) / 3);
-      }
-    }
-  }
-  return score;
-}
+/**
+ * 旧的字符滑窗匹配（tokenize / significant / scoreText）已移除。
+ * 实体提取改为词典匹配，见 lexicon.ts 与 docs/recall-design.md §3。
+ */
 
 export async function retrieveContext(params: {
   question: string;
@@ -138,15 +123,11 @@ export async function retrieveContext(params: {
   dialect: string;
   plan: AccessPlan;
   maxTables?: number;
-  maxColumnsPerTable?: number;
   /** 会话已有上下文，多轮追问时沿用上一轮的表 */
   pinned?: { tableIds?: string[]; metricIds?: string[] };
 }): Promise<RetrievedContext> {
   const { question, datasourceId, plan } = params;
   const maxTables = params.maxTables ?? 6;
-  const maxCols = params.maxColumnsPerTable ?? 40;
-  const tokens = tokenize(question);
-  const sig = significant(tokens);
   const notes: string[] = [];
 
   const allObjects = await db
@@ -195,95 +176,177 @@ export async function retrieveContext(params: {
       })
     : [];
 
-  // ---- 指标召回
-  const metricScores = metricRows
-    .filter((m) => m.status !== "deprecated")
-    .map((m) => {
-      const syn = parseJson<string[]>(m.synonyms, []);
-      const s =
-        scoreText(sig, [
-          { text: m.name, weight: 3 },
-          { text: m.code, weight: 1.5 },
-          { text: syn.join(" "), weight: 2.4 },
-          { text: m.description, weight: 0.8 },
-        ]) + (m.status === "certified" ? 0.6 : 0);
-      return { m, s };
-    })
-    .filter((x) => x.s > 2)
-    .sort((a, b) => b.s - a.s)
-    .slice(0, 5);
-  const pickedMetrics = metricScores.map((x) => x.m);
+  /* ================================================================
+   * 实体提取：词典匹配（Gazetteer）
+   * 见 docs/recall-design.md §3
+   * ================================================================ */
 
-  // ---- 术语召回（术语命中会污染到其绑定字段）
-  const termHits = glossaryRows
-    .filter((g) => g.status !== "deprecated")
-    .map((g) => {
-      const syn = parseJson<string[]>(g.synonyms, []);
-      const s = scoreText(sig, [
-        { text: g.term, weight: 3 },
-        { text: syn.join(" "), weight: 2.2 },
-        { text: g.definition, weight: 0.3 },
-      ]);
-      return { g, s };
-    })
-    .filter((x) => x.s > 2)
-    .sort((a, b) => b.s - a.s)
-    .slice(0, 4);
+  const tagList = await loadFieldTags();
+  const tagMap = new Map(tagList.map((t) => [t.key, t]));
+
+  // 1) 建词表：全部来自治理资产，因此不会产生"周节""点出"这类伪实体
+  const entries: LexiconEntry[] = [];
+  for (const o of eligible) {
+    if (o.displayName) entries.push({ term: o.displayName, kind: "displayName", targetId: o.id, targetType: "table", weight: 1.2 });
+    entries.push({ term: o.name, kind: "tableName", targetId: o.id, targetType: "table", weight: 1.2 });
+  }
+  for (const c of allColumns) {
+    if (c.enabled !== 1 || !eligibleIds.has(c.objectId)) continue;
+    if (c.name) entries.push({ term: c.name, kind: "name", targetId: c.id, targetType: "column", weight: 1.0 });
+    if (c.displayName) entries.push({ term: c.displayName, kind: "displayName", targetId: c.id, targetType: "column", weight: 0.9 });
+    for (const a of parseJson<string[]>(c.aliases, []))
+      entries.push({ term: a, kind: "alias", targetId: c.id, targetType: "column", weight: 0.85 });
+    for (const k of parseJson<string[]>(c.keywords, []))
+      entries.push({ term: k, kind: "keyword", targetId: c.id, targetType: "column", weight: 0.5 });
+    for (const key of parseJson<string[]>(c.tags, [])) {
+      const t = tagMap.get(key);
+      if (t?.enabled) {
+        entries.push({ term: t.name, kind: "tag", targetId: c.id, targetType: "column", weight: 0.4, domain: t.domain });
+      }
+    }
+    if (c.comment) entries.push({ term: c.comment, kind: "comment", targetId: c.id, targetType: "column", weight: 0.35 });
+  }
+  const lexicon = buildLexicon(entries);
+
+  // 2) 在问题中查找命中（双向匹配）
+  const hits = matchLexicon(question, lexicon);
+  const colHits = new Map<string, LexiconHit[]>();
+  const tableHits = new Map<string, LexiconHit[]>();
+  for (const h of hits) {
+    const bucket = h.entry.targetType === "column" ? colHits : tableHits;
+    const arr = bucket.get(h.entry.targetId) ?? [];
+    arr.push(h);
+    bucket.set(h.entry.targetId, arr);
+  }
+
+  /* ---------------------------------------------------------------- 列级打分 */
+
+  /** 样例值匹配：问题里出现某一列的真实取值时，这是极强的指向信号 */
+  const sampleHits = (c: typeof allColumns[number]): { token: string; strength: number }[] => {
+    const stats = parseJson<{ samples?: unknown[] }>(c.stats, {});
+    const samples = (stats.samples ?? []).map((x) => String(x).toLowerCase());
+    if (samples.length === 0) return [];
+    const lowerQ = question.toLowerCase();
+    const out: { token: string; strength: number }[] = [];
+    for (const s of samples) {
+      if (s.length < 2 || !lowerQ.includes(s)) continue;
+      out.push({ token: s, strength: 1.0 });
+    }
+    return out;
+  };
+
+  const columnReasons = new Map<string, MatchReason[]>();
+  const columnScores = new Map<string, number>();
+  for (const c of allColumns) {
+    if (c.enabled !== 1 || !eligibleIds.has(c.objectId)) continue;
+    const reasons: MatchReason[] = [];
+    let score = 0;
+
+    for (const h of colHits.get(c.id) ?? []) {
+      const w = h.entry.weight * h.strength;
+      score += w;
+      const domain = h.entry.domain ?? "";
+      if (h.entry.kind === "alias") reasons.push({ kind: "alias", text: h.entry.term, token: h.token, strength: h.strength });
+      else if (h.entry.kind === "keyword") reasons.push({ kind: "keyword", text: h.entry.term, token: h.token, strength: h.strength });
+      else if (h.entry.kind === "displayName") reasons.push({ kind: "displayName", text: h.entry.term, token: h.token, strength: h.strength });
+      else if (h.entry.kind === "name") reasons.push({ kind: "name", text: h.entry.term, token: h.token, strength: h.strength });
+      else if (h.entry.kind === "comment") reasons.push({ kind: "comment", text: h.entry.term, token: h.token, strength: h.strength });
+      else reasons.push({ kind: "tag", text: h.entry.term, token: h.token, strength: h.strength, domain });
+    }
+
+    // 样例值：权重 0.80（见设计文档 §4.3）
+    for (const sh of sampleHits(c)) {
+      score += 0.8 * sh.strength;
+      reasons.push({ kind: "sample", text: sh.token, token: sh.token, strength: sh.strength });
+    }
+
+    columnScores.set(c.id, score);
+    columnReasons.set(c.id, reasons);
+  }
 
   const pinnedTableIds = new Set(params.pinned?.tableIds ?? []);
 
-  // ---- 表召回
-  const tableScores = eligible.map((o) => {
-    const objCols = allColumns.filter((c) => c.objectId === o.id && c.enabled === 1);
-    let s = scoreText(sig, [
-      { text: `${o.displayName} ${o.name} ${o.comment} ${o.description}`, weight: 1.6 },
-      { text: o.domain, weight: 0.6 },
-    ]);
-    // 字段命中半权重（整词命中字段名说明问题关心这张表）
-    const colText = objCols.map((c) => `${c.name} ${c.displayName} ${c.comment}`).join(" ");
-    s += scoreText(sig, [{ text: colText, weight: 0.55 }]);
-    // 术语绑定加权
-    for (const { g } of termHits) {
-      const bindings = parseJson<{ datasourceId: string; object: string; column: string }[]>(g.bindings, []);
-      if (bindings.some((b) => b.datasourceId === o.datasourceId && (b.object === o.name || b.object === `${o.schemaName}.${o.name}`)))
-        s += 1.6;
-    }
-    // 语义层同义词加权
-    for (const t of termRows) {
-      if (scoreText(sig, [{ text: t.term, weight: 2 }]) > 0) {
-        if (t.targetType === "table" && t.targetRef === o.id) s += 2;
-        if (t.targetType === "column" && t.targetRef.startsWith(o.id + ".")) s += 1;
-      }
-    }
-    if (o.certified) s += 0.5;
-    if (pinnedTableIds.has(o.id)) s += 2.5;
-    if (o.popularity) s += Math.min(o.popularity / 50, 0.6);
-    return { o, s };
-  });
+  /* ---------------------------------------------------------------- 表级打分 */
 
-  let selected = tableScores
-    .filter((x) => x.s > 0.8)
-    .sort((a, b) => b.s - a.s)
-    .slice(0, maxTables)
-    .map((x) => x.o);
+  /** 表级：命中列取 Top-4 求和，避免"宽表靠列多占优" */
+  const TOP_FIELD_HITS = 4;
+  const tableScores = new Map<string, number>();
+  const tableReasons = new Map<string, MatchReason[]>();
+  for (const o of eligible) {
+    const reasons: MatchReason[] = [];
+    let score = 0;
 
-  // 指标所在表必须进候选
-  for (const m of pickedMetrics) {
+    for (const h of tableHits.get(o.id) ?? []) {
+      score += h.entry.weight * h.strength;
+      reasons.push({ kind: "tableName", text: h.entry.term, token: h.token, strength: h.strength });
+    }
+
+    const objColScores = allColumns
+      .filter((c) => c.objectId === o.id && c.enabled === 1 && (columnScores.get(c.id) ?? 0) > 0)
+      .map((c) => ({ id: c.id, score: columnScores.get(c.id)! }))
+      .sort((a, b) => b.score - a.score)
+      .slice(0, TOP_FIELD_HITS);
+    for (const x of objColScores) {
+      score += x.score;
+      reasons.push(...(columnReasons.get(x.id) ?? []));
+    }
+
+    if (o.certified) score += 0.5;
+    if (pinnedTableIds.has(o.id)) score += 2.5;
+    if (o.popularity) score += Math.min(o.popularity / 50, 0.6);
+
+    tableScores.set(o.id, score);
+    tableReasons.set(o.id, reasons);
+  }
+
+  /* ---------------------------------------------------------------- TopN 筛选 */
+
+  // TopN 是唯一上限：不做阈值过滤，也不做二次截断（见设计文档 §6）
+  const allObjCols = (objectId: string) =>
+    allColumns.filter((c) => c.objectId === objectId && c.enabled === 1);
+
+  // 指标所在表强制入选（指标口径必须和它所在的表一起给模型）
+  const metricTableObjectIds = new Set<string>();
+  for (const m of metricRows) {
+    if (m.status === "deprecated") continue;
     const st = semTables.find((s) => s.id === m.semanticTableId);
-    if (st) {
-      const obj = eligible.find((o) => o.id === st.objectId);
-      if (obj && !selected.some((s) => s.id === obj.id)) selected = [obj, ...selected].slice(0, maxTables + 1);
-    }
-  }
-  // 兜底：一个问题都没命中时，取热度最高 / 认证表
-  if (selected.length === 0) {
-    selected = eligible
-      .slice()
-      .sort((a, b) => Number(b.certified) - Number(a.certified) || b.popularity - a.popularity)
-      .slice(0, Math.min(3, maxTables));
-    notes.push("问题未直接命中字段，已回退到热度最高 / 已认证的表");
+    if (st && eligibleIds.has(st.objectId)) metricTableObjectIds.add(st.objectId);
   }
 
+  const ranked = eligible
+    .map((o) => ({ o, s: tableScores.get(o.id) ?? 0 }))
+    .sort((a, b) => b.s - a.s);
+
+  // 有分的表先取，然后补上指标表；总量受 TopN 约束
+  const selectedMap = new Map<string, typeof eligible[number]>();
+  for (const x of ranked) {
+    if (selectedMap.size >= maxTables) break;
+    if (x.s > 0) selectedMap.set(x.o.id, x.o);
+  }
+  for (const oid of metricTableObjectIds) {
+    if (selectedMap.size >= maxTables) break;
+    const o = eligible.find((x) => x.id === oid);
+    if (o && !selectedMap.has(oid)) selectedMap.set(oid, o);
+  }
+  // 一个问题都没命中时也要给出低分的候选，让下游模型看到"DLL 和极低分"自行决定是否澄清，
+  // 而不是由召回阶段硬塞热门表（旧逻辑）或直接返回空
+  if (selectedMap.size === 0) {
+    for (const x of ranked) {
+      if (selectedMap.size >= maxTables) break;
+      selectedMap.set(x.o.id, x.o);
+    }
+    notes.push("问题未命中任何治理资产，返回分数最高的候选表供下游判断（置信度 low）");
+  }
+  const selected = Array.from(selectedMap.values());
+
+  // 置信度：仅作提示，看顶点表与第二名的分差
+  const selScores = selected.map((o) => tableScores.get(o.id) ?? 0).sort((a, b) => b - a);
+  const gap = selScores.length > 1 && selScores[0] > 0 ? (selScores[0] - selScores[1]) / selScores[0] : selScores[0] > 0 ? 1 : 0;
+  const confidence: RetrievedContext["confidence"] = gap >= 0.3 ? "high" : gap >= 0.12 ? "medium" : "low";
+
+  // 指标/术语：当前阶段权重为 0（暂不维护），仅作为元数据随表一起输出
+  const pickedMetrics = metricRows.filter((m) => m.status !== "deprecated").slice(0, 5);
+  const termHits = glossaryRows.filter((g) => g.status !== "deprecated").slice(0, 4);
 
   // 已停用的字段：其相关指标不再进入上下文（避免口径里出现不可用字段）
   const disabledColumnNames = new Set(
@@ -303,10 +366,19 @@ export async function retrieveContext(params: {
     }
   }
 
+  /**
+   * 组装输出。
+   *
+   * 关键契约（见 docs/recall-design.md §2）：
+   *   - 返回**全部启用列**，不按 position 截断、不按 showColumns 白名单过滤
+   *     （下游要据完整 DDL 决定如何拉宽，缺列就拼不出宽表）
+   *   - 命中列在前（按 score 降序），其余列按 time > id > 其余 排序
+   *   - 每列/每表带 matchedBy，trace 能说清"为什么是这张表"
+   */
+  const SEMANTIC_ORDER: Record<string, number> = { time: 0, id: 1, measure: 2, text: 3, boolean: 4, unknown: 5 };
+
   const tables: TableContext[] = selected.map((o) => {
-    const objCols = allColumns
-      .filter((c) => c.objectId === o.id)
-      .sort((a, b) => a.position - b.position);
+    const objCols = allColumns.filter((c) => c.objectId === o.id);
     const denied: string[] = [];
     const masked: string[] = [];
     const shown: ColumnContext[] = [];
@@ -329,17 +401,27 @@ export async function retrieveContext(params: {
         role: c.role,
         displayName: c.displayName,
         comment: c.comment,
-        classification: c.classification,
+        aliases: parseJson<string[]>(c.aliases, []),
+        keywords: parseJson<string[]>(c.keywords, []),
+        tags: parseJson<string[]>(c.tags, [])
+          .map((k) => tagMap.get(k))
+          .filter((t): t is NonNullable<typeof t> => Boolean(t))
+          .map((t) => ({ key: t.key, name: t.name, domain: t.domain })),
+        score: columnScores.get(c.id) ?? 0,
+        matchedBy: columnReasons.get(c.id) ?? [],
       });
     }
+
+    // 排序：命中列按分数降序，未命中列按语义优先级
+    const ordered = [...shown].sort((a, b) => {
+      if (a.score !== b.score) return b.score - a.score;
+      const pa = SEMANTIC_ORDER[a.semanticType] ?? 9;
+      const pb = SEMANTIC_ORDER[b.semanticType] ?? 9;
+      if (pa !== pb) return pa - pb;
+      return 0;
+    });
+
     const st = semTableByObject.get(o.id);
-    const cfg = st ? parseJson<{ timeDimension?: string; showColumns?: string[] }>(st.config, {}) : {};
-    let columnsOut = shown;
-    // 语义层可限制“给模型看的字段”，减少噪音
-    if (cfg.showColumns && cfg.showColumns.length > 0) {
-      // 白名单之外的字段不展示给模型；时间维度字段始终保留
-      columnsOut = shown.filter((c) => cfg.showColumns!.includes(c.name) || /date|time|_at$|_ts$/i.test(c.name));
-    }
     return {
       id: o.id,
       datasourceId: o.datasourceId,
@@ -349,14 +431,14 @@ export async function retrieveContext(params: {
       comment: o.comment || o.description,
       domain: o.domain,
       certified: o.certified === 1,
-      columns: columnsOut.slice(0, maxCols),
+      columns: ordered,
+      score: tableScores.get(o.id) ?? 0,
+      matchedBy: tableReasons.get(o.id) ?? [],
       timeDimension: o.timeDimension || (st ? parseJson<{ timeDimension?: string }>(st.config, {}).timeDimension ?? "" : ""),
       maskedColumns: masked,
       deniedColumns: denied,
     };
   });
-
-  if (maskedOrDenied(tables)) notes.push("部分字段已被数据范围的列级规则隐藏或遮蔽");
 
   const metricTableId = new Map<string, string | null>();
   for (const m of pickedMetrics) {
@@ -369,31 +451,8 @@ export async function retrieveContext(params: {
     datasourceName: params.datasourceName,
     dialect: params.dialect,
     tables,
-    metrics: pickedMetrics
-      .filter((m) => metricTableId.get(m.id) && !metricUsesDisabled(m))
-      .map((m) => ({
-        id: m.id,
-        code: m.code,
-        name: m.name,
-        description: m.description,
-        agg: m.agg,
-        expression: m.expression,
-        metricColumn: m.metricColumn,
-        unit: m.unit,
-        format: m.format,
-        extraFilter: m.extraFilter,
-        semanticTableId: metricTableId.get(m.id) ?? null,
-      })),
-    terms: termHits.map(({ g }) => ({
-      term: g.term,
-      definition: g.definition,
-      synonyms: parseJson<string[]>(g.synonyms, []),
-    })),
-    synonyms: termRows
-      .filter((t) => scoreText(sig, [{ text: t.term, weight: 2 }]) > 0)
-      .map((t) => ({ term: t.term, targetType: t.targetType, targetRef: t.targetRef })),
-    relations: relationContext(tables, relationRows),
     notes,
+    confidence,
   };
 }
 
@@ -423,6 +482,3 @@ function relationContext(
     .filter((r) => r.leftColumns.length > 0 && r.leftColumns.length === r.rightColumns.length);
 }
 
-function maskedOrDenied(tables: TableContext[]): boolean {
-  return tables.some((t) => t.maskedColumns.length > 0 || t.deniedColumns.length > 0);
-}
