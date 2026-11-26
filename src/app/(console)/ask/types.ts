@@ -14,8 +14,8 @@ export type ContextInfo = {
   datasourceId: string;
   datasourceName: string;
   tables: { id: string; name: string; displayName: string; certified: boolean }[];
-  metrics: { name: string; code: string; expression: string }[];
-  terms: { term: string; definition: string }[];
+  /** 召回置信度：仅作提示，不代表结果对错 */
+  confidence: "high" | "medium" | "low";
   notes: string[];
 };
 

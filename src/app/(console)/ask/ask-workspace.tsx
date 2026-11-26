@@ -10,8 +10,6 @@ import {
   Code2,
   ShieldCheck,
   Database,
-  Ruler,
-  BookMarked,
   Table2,
   BarChart3,
   AlertTriangle,
@@ -59,6 +57,9 @@ type ChatItem =
   | { kind: "assistant"; id: string; result: AskResult };
 
 /* ------------------------------------------------------------------ 主组件 */
+
+/** 召回置信度文案：仅作提示，不代表结果对错 */
+const CONFIDENCE_LABEL: Record<string, string> = { high: "高", medium: "中", low: "低" };
 
 export function AskWorkspace({
   user,
@@ -714,18 +715,16 @@ function AssistantCard({ result, sources, onRetry }: { result: AskResult; source
         {/* 治理上下文徽标 */}
         {context && (
           <div className="flex flex-wrap items-center gap-1.5">
-            {context.metrics.map((m) => (
-              <span key={m.code} className="badge-amber" title={m.expression}>
-                <Ruler className="h-3 w-3" />
-                {m.name}
+            {context.confidence && (
+              <span
+                className={
+                  context.confidence === "high" ? "badge-green" : context.confidence === "medium" ? "badge-amber" : "badge-red"
+                }
+                title="召回置信度：仅作提示，不代表结果对错"
+              >
+                置信度 {CONFIDENCE_LABEL[context.confidence] ?? context.confidence}
               </span>
-            ))}
-            {context.terms.map((t) => (
-              <span key={t.term} className="badge-violet" title={t.definition}>
-                <BookMarked className="h-3 w-3" />
-                {t.term}
-              </span>
-            ))}
+            )}
             {context.tables.slice(0, 4).map((t) => (
               <span key={t.id} className={t.certified ? "badge-blue" : "badge-slate"} title={t.name}>
                 <Table2 className="h-3 w-3" />
@@ -746,18 +745,11 @@ function AssistantCard({ result, sources, onRetry }: { result: AskResult; source
 
         {showContext && context && (
           <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-[12px] leading-relaxed text-slate-600 animate-fade-in">
-            {context.metrics.length > 0 && (
-              <p>
-                <span className="font-medium text-slate-700">指标口径：</span>
-                {context.metrics.map((m) => `${m.name}（${m.expression || "—"}）`).join("；")}
-              </p>
-            )}
-            {context.terms.length > 0 && (
-              <p className="mt-1">
-                <span className="font-medium text-slate-700">业务术语：</span>
-                {context.terms.map((t) => `${t.term} = ${t.definition}`).join("；")}
-              </p>
-            )}
+            <p>
+              <span className="font-medium text-slate-700">置信度：</span>
+              {context.confidence ? (CONFIDENCE_LABEL[context.confidence] ?? context.confidence) : "—"}
+              {context.confidence === "low" && <span className="text-amber-700">（候选表分数接近，必要时请向用户澄清）</span>}
+            </p>
             <p className="mt-1">
               <span className="font-medium text-slate-700">召回表：</span>
               {context.tables.map((t) => `${t.name}${t.displayName && t.displayName !== t.name ? `(${t.displayName})` : ""}`).join("、")}
