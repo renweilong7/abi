@@ -34,6 +34,8 @@ import { QualityRuleModal, type QualityRule, RULE_TYPES } from "@/components/gov
 import { SynonymModal } from "@/components/govern/synonym-modal";
 import { RelationsCard } from "@/components/govern/relations-card";
 import { LookupCard } from "@/components/govern/lookup-card";
+import { DefaultFilterCard } from "@/components/govern/default-filter-card";
+import type { PredicateGroup } from "@/server/govern/predicate";
 import { api, useToast } from "@/components/ui/toast";
 import { cn } from "@/components/ui/cn";
 import { formatBytes, formatNumber } from "@/lib/utils";
@@ -41,6 +43,9 @@ import { formatBytes, formatNumber } from "@/lib/utils";
 /* ------------------------------------------------------------------ 类型 */
 
 type TagOption = { id: string; key: string; name: string; domain: string; enabled: boolean };
+
+/** 表级默认筛选：直接复用服务端的条件树类型，避免两处结构漂移 */
+type DefaultFilterTree = PredicateGroup;
 
 type Column = {
   id: string;
@@ -79,6 +84,8 @@ type TableNode = {
   historicalDomain: string;
   inSemanticLayer: boolean;
   showColumnsCount: number;
+  /** 表级默认筛选：下游使用该表时强制带上的条件（AND / OR / NOT + 括号） */
+  defaultFilter: PredicateGroup;
   columns: Column[];
   metrics: { id: string; code: string; name: string; agg: string; metricColumn: string; status: string; unit: string }[];
   terms: { id: string; term: string; definition: string; status: string }[];
@@ -341,13 +348,21 @@ export function FieldsConfig({
   }
 
   /** 表级治理信息（时间维度走 catalog/[id]，其余走 catalog） */
-  async function patchTable(patch: { displayName?: string; description?: string; owner?: string; sensitivity?: string; certified?: boolean; timeDimension?: string }) {
+  async function patchTable(patch: {
+    displayName?: string;
+    description?: string;
+    owner?: string;
+    sensitivity?: string;
+    certified?: boolean;
+    timeDimension?: string;
+    defaultFilter?: DefaultFilterTree;
+  }) {
     if (!selTable) return;
     const prev = local;
     setSaving(true);
     patchLocalTable(selTable.id, patch as Partial<TableNode>);
     try {
-      const { timeDimension, ...rest } = patch;
+      const { timeDimension, defaultFilter, ...rest } = patch;
       if (timeDimension !== undefined) {
         await api(`/api/catalog/${selTable.id}`, { method: "PATCH", body: JSON.stringify({ timeDimension }) });
       }
@@ -767,6 +782,7 @@ export function FieldsConfig({
                   saving={saving}
                   runningRule={runningRule}
                   onPatchTable={(patch) => void patchTable(patch)}
+                  onTableSaved={(patch) => patchLocalTable(selTable.id, patch)}
                   onToggleSemantic={(next) => void toggleSemantic(next)}
                   onToggleAllColumns={(v) => void toggleAllColumns(v)}
                   onPatchColumn={(columnId, patch) => void patchColumn(columnId, patch)}
@@ -1017,6 +1033,7 @@ function TablePanels({
   saving,
   runningRule,
   onPatchTable,
+  onTableSaved,
   onToggleSemantic,
   onToggleAllColumns,
   onPatchColumn,
@@ -1035,7 +1052,17 @@ function TablePanels({
   canSyncFk: boolean;
   saving: boolean;
   runningRule: string | null;
-  onPatchTable: (patch: { displayName?: string; description?: string; owner?: string; sensitivity?: string; certified?: boolean; timeDimension?: string }) => void;
+  onPatchTable: (patch: {
+    displayName?: string;
+    description?: string;
+    owner?: string;
+    sensitivity?: string;
+    certified?: boolean;
+    timeDimension?: string;
+    defaultFilter?: DefaultFilterTree;
+  }) => void;
+  /** 只把新值同步进本地副本（卡片自己发保存请求时用，不再重复 PATCH） */
+  onTableSaved: (patch: Partial<TableNode>) => void;
   onToggleSemantic: (next: boolean) => void;
   onToggleAllColumns: (enabled: boolean) => void;
   onPatchColumn: (columnId: string, patch: Record<string, string | boolean>) => void;
@@ -1146,6 +1173,22 @@ function TablePanels({
           已打标签的字段：{table.columns.filter((c) => c.tags.length).length} / {table.columns.length}
         </p>
       </section>
+
+      <DefaultFilterCard
+        tableId={table.id}
+        tableName={table.name}
+        columns={table.columns.map((c) => ({
+          name: c.name,
+          displayName: c.displayName,
+          comment: c.comment,
+          dataType: c.dataType,
+          enabled: c.enabled,
+        }))}
+        initial={table.defaultFilter}
+        canWrite={canWrite}
+        // 保存请求由卡片自己发；这里只同步左侧/本地的表数据，避免再发一次 PATCH
+        onSaved={(next) => onTableSaved({ defaultFilter: next })}
+      />
 
       <section className="card p-4">
         <h3 className="mb-2 flex items-center gap-1.5 text-[13px] font-semibold text-slate-800">
