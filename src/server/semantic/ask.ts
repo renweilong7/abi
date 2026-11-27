@@ -186,7 +186,16 @@ export async function ask(params: {
       { label: "数据源", value: ds.name },
     ],
   });
-  const plan = await accessPlanFor(params.user, dsId, { datasourceDefaultScopeId: ds.defaultScopeId });
+  /**
+   * 授权与历史**互不依赖**，并发发起，只在各自结果被用到时 await。
+   *
+   * 完整会话历史：不限制条数（模型上下文足够大），用户消息原样保留。
+   * 助手轮带上 payload 里的查询产物（SQL / 表 / 口径 / 错误），
+   * 否则模型只能看到解释文本，下一轮就"忘了"上轮到底写了什么 SQL。
+   */
+  const planPromise = accessPlanFor(params.user, dsId, { datasourceDefaultScopeId: ds.defaultScopeId });
+  const historyPromise = conversationId ? loadTurnHistory(conversationId) : Promise.resolve([]);
+  const plan = await planPromise;
   authSpan.end(
     plan.unrestricted ? "全量可见" : `授权模式：${plan.scope.scopes.length} 个数据范围生效`,
     {
@@ -196,10 +205,7 @@ export async function ask(params: {
       ],
     },
   );
-  // 完整会话历史：不限制条数（模型上下文足够大），用户消息原样保留。
-  // 助手轮带上 payload 里的查询产物（SQL / 表 / 口径 / 错误），
-  // 否则模型只能看到解释文本，下一轮就"忘了"上轮到底写了什么 SQL。
-  const history = conversationId ? await loadTurnHistory(conversationId) : [];
+  const history = await historyPromise;
 
   const llm = await resolveLlm();
   /**
@@ -282,6 +288,27 @@ export async function ask(params: {
     else checkpoint.answered.push({ question: "", answer: answerTextForCheckpoint });
   }
 
+  /**
+   * ---- 分流与召回**并发发起**
+   *
+   * 分类只需要「问题 + 历史」，召回是纯本地计算，两者没有先后依赖。
+   * 过去分类排在召回之后，用户要多等一整次模型往返（0.5~2s）才看到结果。
+   *
+   * 代价：分类拿不到「本数据源有哪些表」这个提示。该提示只用于帮模型区分
+   * 「你能查什么」和「查某一个数」，去掉后仍可依据问题文本判断；
+   * 换来的是每次数据提问都省掉一次串行的模型延迟。
+   *
+   * 澄清续问（有 checkpoint）不走这条：那一轮直接用新的问题再判一次即可。
+   */
+  const intentSpan = trace.start("intent", "判断提问意图");
+  const classifiedPromise = classifyQuestion({
+    question,
+    history,
+    // 不再等召回：提示留空（见上）
+    hint: { tables: [], metrics: [] },
+    llm,
+  });
+
   let ctx: RetrievedContext;
   if (checkpoint || snapshot) {
     const savedCtx = (checkpoint ?? snapshot)!.ctx;
@@ -314,16 +341,8 @@ export async function ask(params: {
     recallSpan.end(...recallTraceOutput(ctx), ctx.confidence === "low" ? "warn" : "ok");
   }
 
-  // ---- 分流：闲聊 / 平台问题 / 数据问题
-  // 放在召回之后：分类模型需要知道「当前数据源有哪些表和指标」，才能区分
-  // 「你能做什么」和「你能查哪些数据」。判定失败一律按数据问题处理。
-  const intentSpan = trace.start("intent", "判断提问意图");
-  const classified = await classifyQuestion({
-    question,
-    history,
-    hint: { tables: ctx.tables.map((t) => t.name), metrics: [] },
-    llm,
-  });
+  // ---- 分流：等并发发起的分类结果（与召回的耗时互相重叠）
+  const classified = await classifiedPromise;
   intentSpan.tokens(classified.tokens);
   intentSpan.end(
     `${INTENT_LABEL[classified.intent]}${classified.reason ? `：${classified.reason}` : ""}`,

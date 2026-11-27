@@ -90,5 +90,37 @@ test("降级只发生一次：第 2 次失败不再重试", () => {
   assert.equal(shouldRetryExecution("Unknown identifier: x", 2, 2).retry, false);
 });
 
+console.log("\n[资源 / 权限类错误：不得白跑重试]");
+
+/**
+ * 这些报错即使重写 SQL 也不会好转，重试只是让用户多等一轮。
+ * 由该用例锁定 —— 曾因正则只认英文短语，漏掉了 ClickHouse 的下划线大写错误码。
+ */
+test("ClickHouse MEMORY_LIMIT_EXCEEDED 不重试", () => {
+  assert.equal(shouldRetryExecution("Code: 241. DB::Exception: ... (MEMORY_LIMIT_EXCEEDED)", 1, 2).retry, false);
+  assert.equal(shouldRetryExecution("Memory limit exceeded for query", 1, 2).retry, false);
+});
+
+test("ACCESS_DENIED 与 Authentication failed 不重试", () => {
+  assert.equal(shouldRetryExecution("Code: 497. ... (ACCESS_DENIED)", 1, 2).retry, false);
+  assert.equal(shouldRetryExecution("Code: 516. Authentication failed: password is incorrect", 1, 2).retry, false);
+  assert.equal(shouldRetryExecution('password authentication failed for user "x"', 1, 2).retry, false);
+});
+
+test("并发过多 / 分区过多 不重试", () => {
+  assert.equal(shouldRetryExecution("Code: 202. ... (TOO_MANY_SIMULTANEOUS_QUERIES)", 1, 2).retry, false);
+  assert.equal(shouldRetryExecution("Too many parts to merge", 1, 2).retry, false);
+});
+
+test("连接被关闭不重试", () => {
+  assert.equal(shouldRetryExecution("Connection is closed", 1, 2).retry, false);
+  assert.equal(shouldRetryExecution("read ECONNRESET", 1, 2).retry, false);
+});
+
+test("SQL 写错仍然重试（不能被上面的规则误伤）", () => {
+  assert.equal(shouldRetryExecution("Code: 47. Missing columns: 'x'", 1, 2).retry, true);
+  assert.equal(shouldRetryExecution("Unknown column 'y' in 'field list'", 1, 2).retry, true);
+});
+
 console.log(`\n全部${failed === 0 ? "通过" : "结束"}：${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);

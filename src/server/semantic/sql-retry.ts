@@ -52,22 +52,55 @@ const FIXABLE = [
   /\bnear "\S+": syntax error\b/i,
 ];
 
-/** 不可修复：重试无意义，甚至有害 */
+/**
+ * 不可修复：重试无意义，甚至有害。
+ *
+ * 这些错误即使让模型重写 SQL 也不会好转 —— 让模型再试一次只会白跑一轮，
+ * 用户多等几秒，最后仍然失败。
+ *
+ * 覆盖三类：
+ *   1. 超时 / 连接中断 / 账号认证 — 环境与权限问题
+ *   2. 资源限制（内存、并发）    — 与 SQL 写法无关
+ *   3. 权限不足                  — SQL 再对也查不出来
+ *
+ * 注意：ClickHouse 常把错误码写成 `Code: 241 ... (MEMORY_LIMIT_EXCEEDED)`，
+ * 括号里是下划线大写形式，普通短语匹配不到，因此下面额外列出这些别名。
+ * 曾因漏掉它们，实测 `MEMORY_LIMIT_EXCEEDED` / `ACCESS_DENIED` / `Authentication failed`
+ * 都被误判为「可修复」，白跑了一次模型调用。
+ */
 const UNFIXABLE = [
+  // ---- 超时
   /\btimeout\b/i,
   /\btimed out\b/i,
   // 注意：\b 是 ASCII 词边界，中文两侧不算边界（"查询超时" 用 \b 匹配不到），
   // 所以中文关键词不能加 \b。
   /查询超时/,
   /超时/,
+  // ClickHouse: Code: 159 (TIMEOUT_EXCEEDED) / Code: 209 (SOCKET_TIMEOUT)
+  /\bTIMEOUT_EXCEEDED\b/i,
+  /\bSOCKET_TIMEOUT\b/i,
+  // ---- 连接
   /\bconnection\b.*\b(refused|reset|lost|closed)\b/i,
+  /\bconnection is closed\b/i,
   /\bECONNREFUSED\b/i,
+  /\bECONNRESET\b/i,
   /\bETIMEDOUT\b/i,
+  /\bEPIPE\b/i,
+  // ---- 认证 / 权限
   /\baccess denied\b/i,
+  /\bACCESS_DENIED\b/,
   /\bpermission denied\b/i,
   /\bnot enough privileges\b/i,
+  /\bauthentication failed\b/i,
+  /\bunknown user\b/i,
+  /\bpassword authentication failed\b/i,
+  // ---- 资源限制
   /\bmemory limit\b/i,
+  /\bMEMORY_LIMIT_EXCEEDED\b/,
   /\btoo many active queries\b/i,
+  /\bTOO_MANY_SIMULTANEOUS_QUERIES\b/,
+  /\btoo many parts\b/i,
+  /\bTOO_MANY_PARTS\b/,
 ];
 
 /** 判定一次执行失败是否值得重试 */
