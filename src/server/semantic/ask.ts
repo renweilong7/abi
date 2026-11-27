@@ -187,15 +187,29 @@ export async function ask(params: {
   const history = conversationId ? await loadTurnHistory(conversationId) : [];
 
   const llm = await resolveLlm();
+  /**
+   * 统一出口的上下文：所有出口共用的字段在这里一次性装配。
+   * 出口只需要说明「结果是什么」，不必再重复 runId / conversationId / question 等。
+   */
+  const finishCtx = (extra?: { conversationTables?: RetrievedContext }) => ({
+    runId,
+    conversationId: conversationId!,
+    userId: params.user.id,
+    datasourceId: dsId!,
+    question,
+    startedAt,
+    trace,
+    takeUserText: () => userTextFor(conversationId!),
+    ...extra,
+  });
+
   if (!llm) {
     const msg =
       "尚未配置大模型。请在「系统设置 → 模型管理」中新增一个 OpenAI 兼容模型，或设置环境变量 ABI_LLM_BASE_URL / ABI_LLM_API_KEY / ABI_LLM_MODEL。";
-    await persistRun({ runId, conversationId, userId: params.user.id, datasourceId: dsId, question, status: "error", error: msg, durationMs: Date.now() - startedAt });
-    {
-      const payload: AskResult = { status: "error", conversationId: conversationId!, question, error: msg };
-      const { messageId } = await persistFailure(conversationId!, payload as AskResult & { status: "error" }, userTextFor(conversationId!));
-      return { ...payload, messageId, runId };
-    }
+    return finish({
+      outcome: { status: "error", error: msg, payload: {}, run: {} },
+      ctx: finishCtx(),
+    });
   }
 
   // ---- 治理上下文检索：输入是「问题 + 授权范围 + 会话 pinned 表」，输出是「候选表 + 列 + 命中原因」
@@ -306,12 +320,16 @@ export async function ask(params: {
 
   if (ctx.tables.length === 0) {
     const msg = "当前账号没有可访问的表。请联系管理员在「权限中心 → 数据集授权」中为你的角色授予数据范围。";
-    await persistRun({ runId, conversationId, userId: params.user.id, datasourceId: dsId, question, status: "blocked", error: msg, durationMs: Date.now() - startedAt, contextUsed: { notes: ctx.notes } });
-    {
-      const payload: AskResult = { status: "blocked", conversationId: conversationId!, question, error: msg, context: summarizeContext(ctx), trace: trace.finish(), policy: { filters: [], masks: [] } };
-      const { messageId } = await persistFailure(conversationId!, payload as AskResult & { status: "blocked" }, userTextFor(conversationId!));
-      return { ...payload, messageId, runId };
-    }
+    return finish({
+      outcome: {
+        status: "blocked",
+        error: msg,
+        payload: { context: summarizeContext(ctx), policy: { filters: [], masks: [] } },
+        // 这张表还没有候选集上下文，run 里只记召回提示
+        run: { contextUsedOverride: { notes: ctx.notes } },
+      },
+      ctx: finishCtx(),
+    });
   }
 
   const dialect = ds.type as Dialect;
@@ -326,12 +344,12 @@ export async function ask(params: {
    */
   const visibleTables = await (async () => {
     const rows = await db
-      .select({ name: objects.name, schemaName: objects.schemaName })
+      .select({ id: objects.id, name: objects.name, schemaName: objects.schemaName })
       .from(objects)
       .where(and(eq(objects.datasourceId, dsId!), eq(objects.missing, 0)));
     return rows
       .filter((o) => tableAllowed(plan, `${o.schemaName}.${o.name}`, o.name))
-      .map((o) => ({ schema: o.schemaName, name: o.name }));
+      .map((o) => ({ id: o.id, schema: o.schemaName, name: o.name }));
   })();
 
   /**
@@ -359,17 +377,6 @@ export async function ask(params: {
     });
     if (ambiguity) {
       const span = trace.start("clarify", "确认使用哪张表");
-      const { messageId: msgId } = await persistAssistant(conversationId!, {
-        status: "clarify",
-        question,
-        title: "需要你确认用哪张表",
-        explanation: ambiguity.question,
-        context: contextSummary,
-        clarify: ambiguity,
-      }, userTextFor(conversationId!));
-      span.end(`候选 ${ambiguity.options?.length ?? 0} 张表待确认`, {
-        sections: [{ label: "澄清问题", value: ambiguity.question, tone: "warn" }],
-      }, "warn");
       // 存下完整召回结果：第二轮用户选完后直接复用，不再重新检索
       await saveRecallSnapshot(conversationId!, {
         question: rawQuestion,
@@ -377,23 +384,23 @@ export async function ask(params: {
         ctx,
         savedAt: Date.now(),
       });
-      await persistRun({
-        runId, conversationId, userId: params.user.id, datasourceId: dsId, question,
-        status: "clarify", error: ambiguity.question, durationMs: Date.now() - startedAt,
-        contextUsed: contextSummary,
+      span.end(`候选 ${ambiguity.options?.length ?? 0} 张表待确认`, {
+        sections: [{ label: "澄清问题", value: ambiguity.question, tone: "warn" }],
+      }, "warn");
+      return finish({
+        outcome: {
+          status: "clarify",
+          payload: {
+            title: "需要你确认用哪张表",
+            explanation: ambiguity.question,
+            clarify: ambiguity,
+            context: contextSummary,
+            policy: { filters: [], masks: [] },
+          },
+          run: { contextUsed: contextSummary },
+        },
+        ctx: finishCtx(),
       });
-      return {
-        status: "clarify",
-        conversationId: conversationId!,
-        messageId: msgId,
-        question,
-        title: "需要你确认用哪张表",
-        explanation: ambiguity.question,
-        clarify: ambiguity,
-        context: contextSummary,
-        policy: { filters: [], masks: [] },
-        trace: trace.finish(),
-      };
     }
   }
 
@@ -430,13 +437,15 @@ export async function ask(params: {
       );
     } catch (e) {
       llmSpan.end((e as Error).message, undefined, "error");
-      const msg = `模型调用失败：${(e as Error).message}`;
-      await persistRun({ runId, conversationId, userId: params.user.id, datasourceId: dsId, question, status: "error", error: msg, durationMs: Date.now() - startedAt, contextUsed: contextSummary });
-      {
-        const payload: AskResult = { status: "error", conversationId: conversationId!, question, error: msg, context: contextSummary, policy: { filters: [], masks: [] }, trace: trace.finish() };
-        const { messageId } = await persistFailure(conversationId!, payload as AskResult & { status: "error" }, userTextFor(conversationId!));
-        return { ...payload, messageId, runId };
-      }
+      return finish({
+        outcome: {
+          status: "error",
+          error: `模型调用失败：${(e as Error).message}`,
+          payload: { context: contextSummary, policy: { filters: [], masks: [] } },
+          run: { contextUsed: contextSummary },
+        },
+        ctx: finishCtx(),
+      });
     }
   }
 
@@ -450,12 +459,20 @@ export async function ask(params: {
   } catch (e) {
     const msg = `模型输出无法解析：${(e as Error).message}`;
     const bad = wide ? JSON.stringify(wide.spec).slice(0, 300) : (raw?.raw.slice(0, 300) ?? "");
-    await persistRun({ runId, conversationId, userId: params.user.id, datasourceId: dsId, question, status: "error", error: `${msg}｜原文：${bad}`, durationMs: Date.now() - startedAt, contextUsed: contextSummary, tokens: raw?.usage.total ?? wide?.tokens ?? 0 });
-    {
-      const payload: AskResult = { status: "error", conversationId: conversationId!, question, error: msg, context: contextSummary, trace: trace.finish(), policy: { filters: [], masks: [] } };
-      const { messageId } = await persistFailure(conversationId!, payload as AskResult & { status: "error" }, userTextFor(conversationId!));
-      return { ...payload, messageId, runId };
-    }
+    return finish({
+      outcome: {
+        status: "error",
+        // 给用户看的是简短原因；run 里额外留一段原文，便于排查是哪段输出坏了
+        error: msg,
+        payload: { context: contextSummary, policy: { filters: [], masks: [] } },
+        run: {
+          contextUsed: contextSummary,
+          tokens: raw?.usage.total ?? wide?.tokens ?? 0,
+          errorDetail: `${msg}｜原文：${bad}`,
+        },
+      },
+      ctx: finishCtx(),
+    });
   }
 
   // 两阶段里模型在阶段 A 就要求澄清的情况（结构化对象原样透传）
@@ -473,29 +490,22 @@ export async function ask(params: {
         "问题中没有可以定位的表或指标，请补充业务口径（例如：按月份统计销售额）。",
         "sql",
       );
-    const { messageId: msgId } = await persistAssistant(conversationId!, {
-      status: "clarify",
-      question,
-      title: "需要澄清",
-      explanation: req.question,
-      context: contextSummary,
-      clarify: req,
-    }, userTextFor(conversationId!));
-    await persistRun({ runId, conversationId, userId: params.user.id, datasourceId: dsId, question, status: "clarify", error: req.question, durationMs: Date.now() - startedAt, contextUsed: contextSummary, tokens: tokensUsed });
-    return {
-      status: "clarify",
-      conversationId: conversationId!,
-      messageId: msgId,
-      question,
-      title: "需要澄清",
-      explanation: req.question,
-      clarify: req,
-      context: contextSummary,
-      policy: { filters: [], masks: [] },
-      model: modelName,
-      tokens: tokensUsed,
-      trace: trace.finish(),
-    };
+    return finish({
+      outcome: {
+        status: "clarify",
+        payload: {
+          title: "需要澄清",
+          explanation: req.question,
+          clarify: req,
+          context: contextSummary,
+          policy: { filters: [], masks: [] },
+          model: modelName,
+          tokens: tokensUsed,
+        },
+        run: { contextUsed: contextSummary, tokens: tokensUsed, errorDetail: req.question },
+      },
+      ctx: finishCtx(),
+    });
   }
 
   /**
@@ -633,11 +643,18 @@ export async function ask(params: {
      * 授权的真正来源是 accessPlan（tableAllowed），闸门只负责确认「这张表用户本来就有权访问」，
      * 不应额外收紧到召回子集 —— 那会把「未召回」错报成「未授权」。
      */
+    /**
+     * 闸门的两条约束必须**口径一致**：白名单是「授权内全部可见表」，
+     * 黑名单（未启用字段）也取同一集合的禁用列。
+     *
+     * 过去黑名单只取召回 TopN 的列 —— 于是「没被召回的表上的禁用列」照样能过闸门，
+     * 管理员取消勾选某列后，只要那张表没进本轮召回，拦截就失效。
+     */
     const allowedTables = visibleTables;
     const disabledColumns = await db
-      .select({ name: columns.name, objectId: columns.objectId })
+      .select({ name: columns.name })
       .from(columns)
-      .where(and(inArray(columns.objectId, ctx.tables.map((t) => t.id)), eq(columns.enabled, 0)));
+      .where(and(inArray(columns.objectId, visibleTables.map((t) => t.id)), eq(columns.enabled, 0)));
     const guardSpan = trace.start("guard", "SQL 安全闸门");
     const guarded = guardSql(sql, dialect, { allowedTables, blockedColumns: Array.from(new Set(disabledColumns.map((c) => c.name))) }, 1000);
     if (!guarded.ok) {
@@ -706,39 +723,39 @@ export async function ask(params: {
     if (!pipeline.ok) {
       // 后处理被拦截（闸门 / 权限）：重试没有意义，错误性质与执行失败不同
       if (pipeline.kind === "blocked") {
-        const payload: AskResult = {
-          status: "blocked",
-          conversationId: conversationId!,
-          question,
-          sql: spec.sql,
-          error: pipeline.message,
-          title: spec.title,
-          explanation: spec.explanation,
-          context: contextSummary,
-          policy: { filters: [], masks: [] },
-          model: modelName,
-          tokens: tokensUsed,
-          trace: trace.finish(),
-        };
-        await persistRun({ runId, conversationId, userId: params.user.id, datasourceId: dsId, question, status: "blocked", sql: spec.sql, error: pipeline.message, durationMs: Date.now() - startedAt, contextUsed: contextSummary, tokens: tokensUsed });
-        const { messageId } = await persistFailure(conversationId!, payload as AskResult & { status: "blocked" }, userTextFor(conversationId!));
-        return { ...payload, messageId, runId };
+        return finish({
+          outcome: {
+            status: "blocked",
+            error: pipeline.message,
+            payload: {
+              sql: spec.sql,
+              title: spec.title,
+              explanation: spec.explanation,
+              context: contextSummary,
+              policy: { filters: [], masks: [] },
+              model: modelName,
+              tokens: tokensUsed,
+            },
+            run: { sql: spec.sql, contextUsed: contextSummary, tokens: tokensUsed },
+          },
+          ctx: finishCtx(),
+        });
       }
-      // 权限拦截
-      const payload: AskResult = {
-        status: "blocked",
-        conversationId: conversationId!,
-        question,
-        sql: spec.sql,
-        error: pipeline.message,
-        context: contextSummary,
-        policy: { filters: pipeline.filters, masks: pipeline.masks },
-        model: modelName,
-        trace: trace.finish(),
-      };
-      await persistRun({ runId, conversationId, userId: params.user.id, datasourceId: dsId, question, status: "blocked", sql: spec.sql, guardedSql: pipeline.guardedSql, error: pipeline.message, durationMs: Date.now() - startedAt, contextUsed: contextSummary, tokens: tokensUsed });
-      const { messageId } = await persistFailure(conversationId!, payload as AskResult & { status: "blocked" }, userTextFor(conversationId!));
-      return { ...payload, messageId, runId };
+      // 权限拦截（deny 列）
+      return finish({
+        outcome: {
+          status: "blocked",
+          error: pipeline.message,
+          payload: {
+            sql: spec.sql,
+            context: contextSummary,
+            policy: { filters: pipeline.filters, masks: pipeline.masks },
+            model: modelName,
+          },
+          run: { sql: spec.sql, guardedSql: pipeline.guardedSql, contextUsed: contextSummary, tokens: tokensUsed },
+        },
+        ctx: finishCtx(),
+      });
     }
 
     const { rewrites, warnings: guardWarnings } = pipeline;
@@ -764,39 +781,42 @@ export async function ask(params: {
       const warnings = [...guardWarnings];
       if (rows.length >= 1000) warnings.push("结果超过 1000 行，已截断");
 
-      const payload: Partial<AskResult> = {
-        status: "success",
-        question,
-        sql: spec.sql,
-        guardedSql: rewrites.sql,
-        title: spec.title,
-        thought: spec.thought,
-        explanation: spec.explanation,
-        chart: spec.chart,
-        xField: spec.xField,
-        yFields: spec.yFields,
-        columns: result.columns,
-        rows,
-        rowCount: rows.length,
-        durationMs,
-        context: contextSummary,
-        policy: { filters: rewrites.filters, masks: rewrites.masks },
-        warnings,
-        model: modelName,
-        tokens: tokensUsed,
-        trace: trace.finish(),
-      };
-
-      const { messageId: msgId } = await persistAssistant(conversationId!, payload as AskResult, userTextFor(conversationId!));
-      await persistRun({
-        runId, conversationId, userId: params.user.id, datasourceId: dsId, question,
-        status: "success", sql: spec.sql, guardedSql: rewrites.sql, rowCount: rows.length,
-        // 用户消息与助手消息是同一次插入（seq 相邻），轮次耗时不能把它们算进去
-        durationMs, tokens: tokensUsed, contextUsed: contextSummary, startedAt,
+      return finish({
+        outcome: {
+          status: "success",
+          payload: {
+            sql: spec.sql,
+            guardedSql: rewrites.sql,
+            title: spec.title,
+            thought: spec.thought,
+            explanation: spec.explanation,
+            chart: spec.chart,
+            xField: spec.xField,
+            yFields: spec.yFields,
+            columns: result.columns,
+            rows,
+            rowCount: rows.length,
+            durationMs,
+            context: contextSummary,
+            policy: { filters: rewrites.filters, masks: rewrites.masks },
+            warnings,
+            model: modelName,
+            tokens: tokensUsed,
+          },
+          run: {
+            sql: spec.sql,
+            guardedSql: rewrites.sql,
+            rowCount: rows.length,
+            tokens: tokensUsed,
+            contextUsed: contextSummary,
+            // 在执行返回时定格，不含组装 payload 的耗时
+            durationMs,
+          },
+          bump: true,
+        },
+        // 成功轮：把本轮候选表写回会话（pinned）并加热度
+        ctx: finishCtx({ conversationTables: ctx }),
       });
-      await bumpConversation(conversationId!, dsId!, ctx);
-      await bumpPopularity(ctx);
-      return { ...(payload as AskResult), conversationId: conversationId!, messageId: msgId, runId };
     } catch (e) {
       lastError = (e as Error).message;
       execSpan.end(`执行失败：${lastError.slice(0, 160)}`, {
@@ -831,25 +851,23 @@ export async function ask(params: {
 
   // ---- 所有尝试都失败
   const msg = `执行失败：${lastError ?? "未知错误"}${attempt > 1 ? `（已尝试 ${attempt} 次）` : ""}`;
-  await persistRun({ runId, conversationId, userId: params.user.id, datasourceId: dsId, question, status: "error", sql: spec.sql, error: msg, durationMs: Date.now() - startedAt, contextUsed: contextSummary, tokens: tokensUsed });
-  {
-    const payload: AskResult = {
+  return finish({
+    outcome: {
       status: "error",
-      conversationId: conversationId!,
-      question,
-      sql: spec.sql,
-      title: spec.title,
-      explanation: spec.explanation,
       error: msg,
-      context: contextSummary,
-      policy: { filters: [], masks: [] },
-      model: modelName,
-      tokens: tokensUsed,
-      trace: trace.finish(),
-    };
-    const { messageId } = await persistFailure(conversationId!, payload as AskResult & { status: "error" }, userTextFor(conversationId!));
-    return { ...payload, messageId, runId };
-  }
+      payload: {
+        sql: spec.sql,
+        title: spec.title,
+        explanation: spec.explanation,
+        context: contextSummary,
+        policy: { filters: [], masks: [] },
+        model: modelName,
+        tokens: tokensUsed,
+      },
+      run: { sql: spec.sql, contextUsed: contextSummary, tokens: tokensUsed },
+    },
+    ctx: finishCtx(),
+  });
 }
 
 type GenSpec = {
@@ -935,6 +953,116 @@ export function pickOutputColumns(sql: string): string[] {
     const last = p.split(".").pop() ?? p;
     return last.replace(/["`\[\]]/g, "").trim();
   });
+}
+
+/* ------------------------------------------------------------------ 统一出口 */
+
+/**
+ * 一次问数的终态。
+ *
+ * 过去每个出口都手写「组装 payload → persistRun → persistAssistant → return」，
+ * 17 处抄下来，口径已经不一致（有的带 trace 有不带、有的补 contextUsed 有的不补）。
+ * 现在出口只**声明结果**，落库细节统一由 `finish()` 负责。
+ */
+export type Outcome =
+  | { status: "success"; payload: Omit<AskResult, "status" | "conversationId" | "question">; run: RunExtras & { rowCount: number }; bump: true }
+  | { status: "clarify"; payload: Omit<AskResult, "status" | "conversationId" | "question">; run: RunExtras }
+  | { status: "reply"; payload: Omit<AskResult, "status" | "conversationId" | "question">; run: RunExtras }
+  | { status: "blocked"; error: string; payload: Omit<AskResult, "status" | "conversationId" | "question" | "error">; run: RunExtras }
+  | { status: "error"; error: string; payload: Omit<AskResult, "status" | "conversationId" | "question" | "error">; run: RunExtras };
+
+/** run 记录里除了通用字段（会由 finish 补）之外的部分 */
+type RunExtras = {
+  sql?: string;
+  guardedSql?: string;
+  tokens?: number;
+  contextUsed?: unknown;
+  /** 覆盖默认的 contextUsed（少数出口需要自定义，如 notes-only） */
+  contextUsedOverride?: unknown;
+  /** 落 run 时使用的错误文本（比展示给用户的更详细，如附上模型原文） */
+  errorDetail?: string;
+  /**
+   * 覆盖轮次耗时。
+   *
+   * 成功出口需要在**执行返回**的那一刻定格耗时（不含后续组装 payload 的时间）；
+   * 其余出口用 finish 里的 Date.now() 即可。
+   */
+  durationMs?: number;
+};
+
+/**
+ * 统一出口：落库 run + message，返回 AskResult。
+ *
+ * 这里集中了三件以前散落各处的口径：
+ *   1. 用户提问与助手消息**同一次插入**（seq 相邻，避免时间线倒序）
+ *   2. `status=reply` 不进成功率分子，但仍落 query_runs（审计可查）
+ *   3. trace 保留策略统一：**所有终态都保留 trace**，便于回放排查
+ *      （此前 blocked/error 被 persistFailure 剥掉，恰恰是最需要排查的轮次没有轨迹）
+ */
+async function finish(args: {
+  outcome: Outcome;
+  ctx: {
+    runId: string;
+    conversationId: string;
+    userId: string;
+    datasourceId: string;
+    question: string;
+    startedAt: number;
+    trace: Tracer;
+    /** 取走待写的用户提问（同一轮只写一次） */
+    takeUserText: () => string | undefined;
+    /** 成功轮要写回会话的候选表（pinned + 热度），其他终态不需要 */
+    conversationTables?: RetrievedContext;
+  },
+}): Promise<AskResult> {
+  const { outcome, ctx } = args;
+  const { runId, conversationId, userId, datasourceId, question, startedAt, trace } = ctx;
+
+  // 所有终态的 trace 都在这里取一次快照，保证 payload 与返回一致
+  const traceSnapshot = trace.finish();
+
+  const payload = {
+    ...outcome.payload,
+    status: outcome.status,
+    conversationId,
+    question,
+    ...(outcome.status === "blocked" || outcome.status === "error" ? { error: outcome.error } : {}),
+    trace: traceSnapshot,
+  } as AskResult;
+
+  // ---- 落 run
+  await persistRun({
+    runId,
+    conversationId,
+    userId,
+    datasourceId,
+    question,
+    status: outcome.status,
+    sql: outcome.run.sql,
+    guardedSql: outcome.run.guardedSql,
+    rowCount: outcome.status === "success" ? outcome.run.rowCount : undefined,
+    durationMs: outcome.run.durationMs ?? Date.now() - startedAt,
+    tokens: outcome.run.tokens,
+    startedAt,
+    contextUsed: "contextUsedOverride" in outcome.run && outcome.run.contextUsedOverride !== undefined
+      ? outcome.run.contextUsedOverride
+      : outcome.run.contextUsed ?? payload.context ?? {},
+    error:
+      outcome.status === "blocked" || outcome.status === "error"
+        ? outcome.run.errorDetail ?? outcome.error
+        : undefined,
+  });
+
+  // ---- 落 message（带本轮用户提问）
+  const { messageId } = await persistAssistant(conversationId, payload, ctx.takeUserText());
+
+  // ---- 成功轮才推进会话上下文与表热度
+  if (outcome.status === "success" && outcome.bump && ctx.conversationTables) {
+    await bumpConversation(conversationId, datasourceId, ctx.conversationTables);
+    await bumpPopularity(ctx.conversationTables);
+  }
+
+  return { ...payload, messageId, runId };
 }
 
 function summarizeContext(ctx: RetrievedContext): NonNullable<AskResult["context"]> {
@@ -1168,34 +1296,31 @@ async function answerDirectly(args: {
     replySpan.end(`回复 ${text.length} 字符`);
   }
 
-  const durationMs = Date.now() - startedAt;
-  const payload: AskResult = {
-    status: "reply",
-    conversationId,
-    question,
-    intent: kind,
-    reply: text,
-    title: kind === "chitchat" ? "对话" : "平台说明",
-    model,
-    tokens,
-    durationMs,
-    trace: trace.finish(),
-  };
-
-  const { messageId: msgId } = await persistAssistant(conversationId, payload, userTextFor(conversationId!));
-  await persistRun({
-    runId,
-    conversationId,
-    userId,
-    datasourceId: dsId,
-    question,
-    status: "reply",
-    durationMs,
-    tokens,
-    contextUsed: { intent: kind, skipped: "直接回答，未检索数据" },
-    startedAt,
+  return finish({
+    outcome: {
+      status: "reply",
+      payload: {
+        intent: kind,
+        reply: text,
+        title: kind === "chitchat" ? "对话" : "平台说明",
+        model,
+        tokens,
+        durationMs: Date.now() - startedAt,
+      },
+      // 直接回答不检索数据，contextUsed 里留一句话说明为何没有候选表
+      run: { tokens, contextUsedOverride: { intent: kind, skipped: "直接回答，未检索数据" } },
+    },
+    ctx: {
+      runId,
+      conversationId,
+      userId,
+      datasourceId: dsId,
+      question,
+      startedAt,
+      trace,
+      takeUserText: () => userTextFor(conversationId),
+    },
   });
-  return { ...payload, messageId: msgId, runId };
 }
 
 /**
@@ -1224,22 +1349,6 @@ async function nextSeq(conversationId: string): Promise<number> {
     .from(messages)
     .where(eq(messages.conversationId, conversationId));
   return (row?.maxSeq ?? 0) + 1;
-}
-
-/**
- * 失败 / 拦截轮次也要落 messages。
- *
- * 为什么必须：这些轮次原先只写 query_runs，messages 里是空的 ——
- * 刷新会话后整轮凭空消失，用户看到的就是「历史还原不回来」。
- * 落库时只保留对复盘有用的字段（SQL、错误原因），trace 丢掉以免 payload 过大。
- */
-async function persistFailure(
-  conversationId: string,
-  payload: AskResult & { status: "blocked" | "error" },
-  userText?: string,
-): Promise<{ messageId: string; userMessageId?: string }> {
-  const { trace: _trace, ...rest } = payload;
-  return persistAssistant(conversationId, rest as Partial<AskResult>, userText);
 }
 
 /**

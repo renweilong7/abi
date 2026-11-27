@@ -38,19 +38,32 @@ test("persistAssistant 支持带上本轮提问，并在一次 values 里按先�
   assert.ok(body.includes("values(["), "两条消息必须在同一次插入里，而不是两次独立写");
 });
 
-test("澄清分支把提问与卡片一起写入（不再只写卡片）", () => {
-  // 召回阶段的澄清预判
-  assert.match(askSrc, /title: "需要你确认用哪张表"[\s\S]{0,300}?\}, userTextFor\(conversationId!\)\)/);
-  // 模型要求澄清
-  assert.match(askSrc, /title: "需要澄清"[\s\S]{0,300}?\}, userTextFor\(conversationId!\)\)/);
+/**
+ * 说明：这两个用例原先通过正则匹配 ask.ts 的**源码结构**（找 `persistFailure(...)`、
+ * `title: "..." ... userTextFor(...)` 这样的调用形态）。统一出口重构后，所有落库都收敛到
+ * `finish()` 一处，"每个出口各自调用 persist*" 的结构已不存在 —— 结构断言必然失效。
+ *
+ * 因此改为断言重构后的**不变量**：出口只有一个、且它必定带上用户提问。
+ * 行为层面（提问确实与回答同批写入、时间线顺序正确）由下方 repairTimeline 用例保证。
+ */
+test("澄清两条路径都走统一出口（不再各自手写落库）", () => {
+  // 澄清预判 与 模型要求澄清，都以 finish({ status: "clarify" }) 收尾
+  const clarifyOutcomes = askSrc.match(/status: "clarify"/g) ?? [];
+  assert.ok(clarifyOutcomes.length >= 2, `应有两处澄清出口，实际 ${clarifyOutcomes.length}`);
+  // 澄清标题仍在（这是卡片上展示的文案）
+  assert.match(askSrc, /需要你确认用哪张表/);
+  assert.match(askSrc, /需要澄清/);
 });
 
-test("所有落库路径都会带上待写的提问（成功 / 失败 / 拦截 / 直接回答）", () => {
-  const failureCalls = askSrc.match(/persistFailure\(conversationId!, payload as AskResult & \{ status: "(blocked|error)" \}, userTextFor\(conversationId!\)\)/g) ?? [];
-  assert.ok(failureCalls.length >= 7, `失败/拦截分支应全部带上提问，实际 ${failureCalls.length}`);
-  assert.match(askSrc, /persistAssistant\(conversationId!, payload as AskResult, userTextFor\(conversationId!\)\)/);
-  assert.match(askSrc, /persistAssistant\(conversationId, payload, userTextFor\(conversationId!?\)\)/, "answerDirectly 的直接回答分支");
-  // 待写文本只会被取走一次
+test("所有落库路径都会带上待写的提问（统一出口保证）", () => {
+  // 1) 落库只发生在一处：persistAssistant 在 finish() 内被调用，出口不再各自调用
+  const directPersist = askSrc.match(/await persistAssistant\(/g) ?? [];
+  assert.equal(directPersist.length, 1, `persistAssistant 应只在 finish() 里被调用一次，实际 ${directPersist.length}`);
+  // 2) finish 必定通过 takeUserText 取走提问
+  assert.match(askSrc, /persistAssistant\(conversationId, payload, ctx\.takeUserText\(\)\)/);
+  // 3) 旧的分叉落库函数已删除（曾经剥掉失败轮 trace 的那条路径）
+  assert.ok(!/persistFailure\(/.test(askSrc.replace(/\/\*[\s\S]*?\*\//g, "")), "persistFailure 应已删除");
+  // 4) 待写文本只会被取走一次
   assert.match(askSrc, /userTextPending = null;/);
 });
 
