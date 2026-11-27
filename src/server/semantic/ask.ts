@@ -84,6 +84,21 @@ export type AskResult = {
   intent?: "data" | "chitchat" | "meta";
   /** 结构化澄清请求（status = "clarify" 时）：前端据此渲染可点选的卡片 */
   clarify?: ClarifyRequest;
+  /**
+   * 多结果集：当 IR 里的表互相不连通时，引擎会拆成多组分别查询。
+   * 长度 > 1 时前端应按「多张表并列」展示，各结果集之间不做合并（设计文档 §9.1）。
+   */
+  parts?: {
+    /** 参与该结果集的物理表（base 在前） */
+    tables: string[];
+    columns: { name: string; type: string }[];
+    rows: Record<string, unknown>[];
+    rowCount: number;
+    /** 该结果集实际执行的 SQL */
+    sql: string;
+    /** 一行代表什么 */
+    grain: string;
+  }[];
   /** 执行轨迹（前端「轨迹」页展示） */
   trace?: Trace;
 };
@@ -771,8 +786,27 @@ export async function ask(params: {
   for (let round = 1; round <= MAX_ATTEMPTS; round++) {
     attempt = round;
 
-    // ---- 后处理：库名 / 中文标识符 / 闸门 / 权限
-    const pipeline = await postProcess(spec.sql ?? "");
+    /**
+     * 本轮要执行的 SQL 列表。
+     *
+     * 宽表链路可能产出多个结果集（IR 里的表互不连通），它们**各自独立执行**、
+     * 各自并列返回（设计文档 §9.1：组合与呈现由代码决定，不做跨结果集合并）。
+     * 单阶段 / 单结果集时就只有一条。
+     */
+    const sqlList: { sql: string; tables: string[]; grain: string; columns: WideResultPart["columns"] }[] =
+      wide && (wide.parts?.length ?? 0) > 1
+        ? wide.parts!.map((p) => ({ sql: p.sql, tables: p.tables, grain: p.grain, columns: p.columns }))
+        : [{ sql: spec.sql ?? "", tables: wide?.joined ? [wide.base, ...wide.joined] : [], grain: "", columns: [] }];
+
+    // ---- 后处理：库名 / 中文标识符 / 闸门 / 权限（逐条）
+    const pipelines = [];
+    for (const item of sqlList) {
+      const pl = await postProcess(item?.sql ?? "");
+      pipelines.push(pl);
+      if (!pl.ok) break;
+    }
+    const failed = pipelines.find((x) => !x.ok);
+    const pipeline = failed ?? pipelines[0];
     if (!pipeline.ok) {
       // 后处理被拦截（闸门 / 权限）：重试没有意义，错误性质与执行失败不同
       if (pipeline.kind === "blocked") {
@@ -811,28 +845,67 @@ export async function ask(params: {
       });
     }
 
-    const { rewrites, warnings: guardWarnings } = pipeline;
+    const okPipelines = pipelines as Extract<typeof pipelines[number], { ok: true }>[];
+    const rewrites = okPipelines[0].rewrites;
+    const guardWarnings = okPipelines.flatMap((x) => x.warnings);
+    const multi = okPipelines.length > 1;
+
     const execSpan = trace.start(
       "execute",
-      round === 1 ? "执行查询" : `执行查询（第 ${round} 次）`,
-      { sections: [{ label: "执行的 SQL", value: rewrites.sql, mono: true }] },
+      multi
+        ? `执行查询（${okPipelines.length} 个结果集${round === 1 ? "" : `，第 ${round} 次`}）`
+        : round === 1 ? "执行查询" : `执行查询（第 ${round} 次）`,
+      { sections: okPipelines.map((x, i) => ({ label: multi ? `结果集 ${i + 1} 的 SQL` : "执行的 SQL", value: x.rewrites.sql, mono: true })) },
     );
     try {
-      const result = await withTimeout(src.driver.execute(rewrites.sql, { timeoutMs: 60_000, maxRows: 1000 }), 65_000, "查询超时");
-      execSpan.end(`${result.rows.length} 行 × ${result.columns.length} 列`, {
-        metrics: [
-          { label: "行数", value: String(result.rows.length) },
-          { label: "列数", value: String(result.columns.length) },
-          { label: "耗时", value: `${result.durationMs} ms` },
-        ],
-        tables: [{ label: "结果列", columns: ["列名", "类型"], rows: result.columns.map((c) => [c.name, c.type]) }],
-        sections: [{ label: "执行的 SQL", value: rewrites.sql, mono: true }],
-      });
+      /** 逐个执行：多结果集互不依赖，任何一条失败都算本轮失败（避免半套结果） */
+      const execs = [];
+      for (const pl of okPipelines) {
+        const r = await withTimeout(src.driver.execute(pl.rewrites.sql, { timeoutMs: 60_000, maxRows: 1000 }), 65_000, "查询超时");
+        execs.push(r);
+      }
+      const result = execs[0];
+
+      execSpan.end(
+        multi
+          ? `${execs.length} 个结果集：${execs.map((r) => `${r.rows.length} 行`).join(" / ")}`
+          : `${result.rows.length} 行 × ${result.columns.length} 列`,
+        {
+          metrics: multi
+            ? [
+                { label: "结果集", value: String(execs.length) },
+                { label: "总行数", value: String(execs.reduce((n, r) => n + r.rows.length, 0)) },
+                { label: "耗时", value: `${execs.reduce((n, r) => n + r.durationMs, 0)} ms` },
+              ]
+            : [
+                { label: "行数", value: String(result.rows.length) },
+                { label: "列数", value: String(result.columns.length) },
+                { label: "耗时", value: `${result.durationMs} ms` },
+              ],
+          tables: [{ label: "结果列", columns: ["列名", "类型"], rows: result.columns.map((c) => [c.name, c.type]) }],
+          sections: okPipelines.map((x, i) => ({ label: multi ? `结果集 ${i + 1} 的 SQL` : "执行的 SQL", value: x.rewrites.sql, mono: true })),
+        },
+      );
 
       const rows = result.rows;
       const durationMs = Date.now() - startedAt;
       const warnings = [...guardWarnings];
       if (rows.length >= 1000) warnings.push("结果超过 1000 行，已截断");
+
+      /**
+       * 多结果集：按设计文档 §9.1 以多张表并列返回，代码决定组合，不做合并计算。
+       * 每个结果集带自己的列、行、粒度与来源表。
+       */
+      const parts: AskResult["parts"] = multi
+        ? execs.map((r, i) => ({
+            tables: sqlList[i].tables,
+            columns: r.columns,
+            rows: r.rows,
+            rowCount: r.rows.length,
+            sql: okPipelines[i].rewrites.sql,
+            grain: sqlList[i].grain,
+          }))
+        : undefined;
 
       return finish({
         outcome: {
@@ -855,6 +928,7 @@ export async function ask(params: {
             warnings,
             model: modelName,
             tokens: tokensUsed,
+            ...(parts ? { parts, explanation: spec.explanation } : {}),
           },
           run: {
             sql: spec.sql,
@@ -922,6 +996,16 @@ export async function ask(params: {
     ctx: finishCtx(),
   });
 }
+
+/** 一个结果集：一条可独立执行的完整 SQL + 列信息 + 粒度说明 */
+type WideResultPart = {
+  sql: string;
+  /** 参与该结果集的物理表（base 在前） */
+  tables: string[];
+  columns: { alias: string; table: string; column: string }[];
+  /** 一行代表什么 */
+  grain: string;
+};
 
 type GenSpec = {
   thought?: string;
@@ -1862,6 +1946,11 @@ async function planWide(args: {
   model?: string;
   tokens: number;
   clarify: ClarifyRequest | null;
+  /**
+   * IR 里的表互不连通时会被拆成多个结果集（设计文档 §6.2）。
+   * 长度 > 1 表示本轮的查询答案由多张表共同组成。
+   */
+  parts?: WideResultPart[];
 } | null> {
   const { ctx, question, history, llm, dialect, dsId, trace } = args;
 
@@ -2072,6 +2161,15 @@ async function planWide(args: {
           columns: ["别名", "来源", "原列"],
           rows: wide.columns.map((c) => [c.alias, c.table, c.column]),
         },
+        // 多结果集：让用户看出「为什么会拆开」
+        ...(wide.parts.length > 1
+          ? [{
+              label: `结果集拆分（共 ${wide.parts.length} 组）`,
+              columns: ["#", "参与表", "列数", "粒度"],
+              rows: wide.parts.map((p, i) => [i + 1, p.involved.join(" + "), p.columns.length, p.grain.rows]),
+              note: "这些表之间没有配置关联关系，无法 JOIN，已按连通性拆成多组分别查询",
+            }]
+          : []),
       ],
       sections: [
         { label: "粒度", value: wide.grain.rows },
@@ -2104,21 +2202,40 @@ async function planWide(args: {
    */
   args.notice(`宽表：${wide.involved.join(" + ")}`);
 
-  const finalSql = composeFinalSql(wide.sql, `SELECT * FROM ${WIDE_ALIAS}`);
+  /**
+   * 多结果集：引擎按连通性拆出了多组，每组各自成一条完整 SQL。
+   *
+   * 组合与呈现由**代码**决定（设计文档 §9.1）：
+   *   - 不做跨结果集合并计算
+   *   - 交给上层按「多张表」并列返回
+   */
+  const parts: WideResultPart[] = wide.parts.map((p) => ({
+    sql: composeFinalSql(p.sql, `SELECT * FROM ${WIDE_ALIAS}`),
+    tables: p.involved,
+    columns: p.columns.map((c) => ({ alias: c.alias, table: c.table, column: c.column })),
+    grain: p.grain.rows,
+  }));
+
+  // 兼容字段：主结果集（与 parts[0] 一致）
+  const first = parts[0];
+  const multi = parts.length > 1;
 
   return {
     spec: {
-      sql: finalSql,
+      sql: first.sql,
       chart: undefined,
       title: undefined,
-      explanation: `宽表：${wide.involved.join(" + ")}（${wide.columns.length} 列，一行 = ${wide.grain.rows}）`,
+      explanation: multi
+        ? `按连通性拆成 ${parts.length} 组：${parts.map((p) => p.tables.join("+")).join(" | ")}`
+        : `宽表：${wide.involved.join(" + ")}（${wide.columns.length} 列，一行 = ${wide.grain.rows}）`,
     },
     wideSql: wide.sql,
-    columns: wide.columns.map((c) => ({ alias: c.alias, table: c.table, column: c.column })),
+    columns: first.columns,
     base: wide.involved[0],
     joined: wide.involved.slice(1),
     model: modelName,
     tokens: tokensUsed,
     clarify: null,
+    parts,
   };
 }

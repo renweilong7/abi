@@ -43,7 +43,7 @@ export type Ref = {
   includeBridgeColumns?: boolean;
   /**
    * 可选：同一对物理表之间有多条可用边时的消歧（如 order.buyer_id→user.id 与 seller_id→user.id）。
-   * 不给则引擎在遇到多条候选边时拒绝（ambiguous_edge），绝不猜。
+   * 不给则引擎在遇到多条等长路径时拒绝（multiple_paths），绝不猜。
    */
   joinHint?: {
     /** 接到哪个 ref */
@@ -69,8 +69,6 @@ export type WidePlan = {
  * 不存在「生成了一条可能对也可能错的 SQL」这种中间状态。
  */
 export type WideFailCode =
-  | "no_path"            // 表间无关联路径
-  | "ambiguous_edge"     // 同一对表多条可用边
   | "multiple_paths"     // 多条不同路径
   | "direction_violation" // 边方向为「一→多」，会放大行数
   | "fanout"             // 路径上 ≥2 个多端事实表，会互相放大

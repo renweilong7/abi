@@ -451,7 +451,11 @@ test("one_to_one 反向也不放大", () => {
 
 console.log("\n[无关联关系]");
 
-test("两表无路径 → no_path，绝不猜", () => {
+test("两表无路径 → 不报错，拆成两个结果集", () => {
+  /**
+   * 设计文档 §6.2：IR 里的表互不连通时，引擎**不失败**，
+   * 而是按连通性拆成多个结果集（返回多张表）。
+   */
   const r = runWideEngine({
     rawPlan: {
       base: "o",
@@ -464,8 +468,12 @@ test("两表无路径 → no_path，绝不猜", () => {
     world: world({ order: ["id"], region: ["name"] }),
     dialect: "mysql",
   });
-  assert.equal(r.ok, false);
-  assert.equal(!r.ok && r.code, "no_path");
+  assert.equal(r.ok, true);
+  if (!r.ok) return;
+  assert.equal(r.parts.length, 2, "应拆成两个结果集");
+  assert.deepEqual(r.parts.map((p) => p.involved[0]).sort(), ["order", "region"]);
+  // 每个结果集都要能独立执行
+  for (const part of r.parts) assert.match(part.sql, /^WITH w AS \(/i);
 });
 
 test("歧义：同一对表多条可用边 → 拒绝", () => {
@@ -664,6 +672,86 @@ test("ON 上的治理条件随寻路结果带出（供轨迹展示）", () => {
     assert.equal(cond.side, "RIGHT");
     assert.match(r.sql, /status/);
   }
+});
+
+
+/* ================================================================ 多结果集 */
+
+console.log("\n[不连通拆多结果集]");
+
+test("两表不连通 → 拆成两个结果集，各自可独立执行", () => {
+  const r = runWideEngine({
+    rawPlan: {
+      base: "o",
+      refs: [
+        { ref: "o", table: "order", columns: ["id"] },
+        { ref: "x", table: "region", columns: ["name"] },
+      ],
+    },
+    edges: [],
+    world: world({ order: ["id"], region: ["name"] }),
+    dialect: "mysql",
+  });
+  assert.equal(r.ok, true);
+  if (!r.ok) return;
+  assert.equal(r.parts.length, 2);
+  for (const p of r.parts) {
+    assert.match(p.sql, /^WITH w AS \(/i);
+    assert.ok(p.involved.length >= 1);
+    assert.ok(p.grain.rows.includes("一行"));
+  }
+});
+
+test("连通的多表仍合成一个结果集（不误拆）", () => {
+  const r = runWideEngine({
+    rawPlan: {
+      base: "o",
+      refs: [
+        { ref: "o", table: "orders", columns: ["id", "customer_id"] },
+        { ref: "c", table: "customer", columns: ["name"] },
+      ],
+    },
+    edges: [E("orders", ["customer_id"], "customer", ["id"])],
+    world: world({ orders: ["id", "customer_id"], customer: ["id", "name"] }),
+    dialect: "mysql",
+  });
+  assert.equal(r.ok, true);
+  if (!r.ok) return;
+  assert.equal(r.parts.length, 1, "连通的表不应被拆开");
+  assert.deepEqual(r.parts[0].involved, ["orders", "customer"]);
+});
+
+test("三表：两表连通 + 一表孤立 → 两个结果集", () => {
+  const r = runWideEngine({
+    rawPlan: {
+      base: "o",
+      refs: [
+        { ref: "o", table: "orders", columns: ["id", "customer_id"] },
+        { ref: "c", table: "customer", columns: ["name"] },
+        { ref: "p", table: "node_price", columns: ["price"] },
+      ],
+    },
+    edges: [E("orders", ["customer_id"], "customer", ["id"])],
+    world: world({ orders: ["id", "customer_id"], customer: ["id", "name"], node_price: ["price"] }),
+    dialect: "mysql",
+  });
+  assert.equal(r.ok, true);
+  if (!r.ok) return;
+  assert.equal(r.parts.length, 2);
+  assert.deepEqual(r.parts[0].involved, ["orders", "customer"]);
+  assert.deepEqual(r.parts[1].involved, ["node_price"]);
+});
+
+test("兼容字段 sql/columns 等于第一个结果集", () => {
+  const r = runWideEngine({
+    rawPlan: { base: "o", refs: [{ ref: "o", table: "order", columns: ["id"] }, { ref: "x", table: "region", columns: ["name"] }] },
+    edges: [],
+    world: world({ order: ["id"], region: ["name"] }),
+    dialect: "mysql",
+  });
+  if (!r.ok) return assert.fail("应成功");
+  assert.equal(r.sql, r.parts[0].sql);
+  assert.deepEqual(r.columns, r.parts[0].columns);
 });
 
 console.log(`\n全部${failed === 0 ? "通过" : "结束"}：${passed} passed, ${failed} failed`);

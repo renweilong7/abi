@@ -415,8 +415,9 @@ test("连不通时报错，而不是生成错的 JOIN", () => {
     world: W({ fact_orders: ["id"], other: ["id"] }),
     dialect: "sqlite",
   });
-  assert.equal(r.ok, false);
-  assert.equal(!r.ok && r.code, "no_path");
+  // 设计文档 §6.2：不连通不再报错，改为拆多结果集
+  assert.equal(r.ok, true);
+  assert.equal(!r.ok ? 0 : r.parts.length, 2);
 });
 
 test("拒绝候选表外的表", () => {

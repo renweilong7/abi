@@ -131,6 +131,12 @@ export type Assembled = {
   bridges: string[];
   /** ref 名 → 物理表名 */
   refTables: Map<string, string>;
+  /**
+   * 无法接入 base 的 ref（与 base 之间没有可用关联路径）。
+   *
+   * 这些不是错误：它们各自成一组，由上层拆成独立的结果集（见设计文档 §6.2）。
+   */
+  unreachable: Ref[];
 };
 
 export type AssembleResult =
@@ -140,11 +146,10 @@ export type AssembleResult =
 /**
  * 组装：以 base 为根，把所有 ref 接入关联图。
  *
- * 规则（对应文档 §4.3）：
- *   - 无路径                  → no_path
- *   - 同一对表多条可用边      → ambiguous_edge（除非 IR 给了 joinHint）
- *   - 同一对表多条等长路径    → multiple_paths
- *   - 某步方向为「一→多」     → direction_violation
+ * 规则（对应文档 §4.3 / §6.2）：
+ *   - 与 base 无路径           → **不算失败**，放入 `unreachable`，由上层拆成独立结果集
+ *   - 同一对表多条等长路径     → multiple_paths（除非 IR 给了 joinHint）
+ *   - 某步方向为「一→多」      → direction_violation
  */
 export function assemble(plan: WidePlan, edges: GraphEdge[]): AssembleResult {
   const refTables = new Map<string, string>();
@@ -243,16 +248,15 @@ export function assemble(plan: WidePlan, edges: GraphEdge[]): AssembleResult {
     if (!progressed) break;
   }
 
-  if (pending.size > 0) {
-    const names = Array.from(pending.values()).map((r) => r.table);
-    return {
-      ok: false,
-      code: "no_path",
-      detail: `表 ${names.join("、")} 与 ${baseTable} 之间没有可用的关联关系，无法拉宽`,
-    };
-  }
+  /**
+   * 接不上的 ref：**不再报错**。
+   *
+   * 按设计文档 §6.2，与 base 不连通不是失败 —— 它们是独立的一组数据，
+   * 由上层拆成单独的结果集（多张表并列返回）。
+   */
+  const unreachable = Array.from(pending.values());
 
-  return { ok: true, plan: { steps, bridges: Array.from(bridges), refTables } };
+  return { ok: true, plan: { steps, bridges: Array.from(bridges), refTables, unreachable } };
 }
 
 /**
