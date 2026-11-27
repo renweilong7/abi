@@ -1106,6 +1106,31 @@ function formatValue(v: unknown): string {
 /* ------------------------------------------------------------------ 表格 */
 
 function ResultTable({ result }: { result: AskResult }) {
+  /**
+   * 多结果集：IR 里的表互相不连通时，引擎会拆成多组分别查询。
+   * 按设计文档 §9.1 以「多张表并列」展示，各结果集之间不做合并。
+   */
+  const parts = result.parts ?? [];
+  if (parts.length > 1) {
+    return (
+      <div className="space-y-5">
+        {parts.map((p, i) => (
+          <div key={i} className="rounded-lg border border-slate-200/70 bg-slate-50/40 p-3">
+            <div className="mb-2 flex flex-wrap items-center gap-2">
+              <span className="rounded bg-slate-700 px-1.5 py-0.5 text-[10.5px] font-medium text-white">结果集 {i + 1}</span>
+              <span className="font-mono text-[11.5px] text-slate-600">{p.tables.join(" + ") || "—"}</span>
+              <span className="text-[11px] text-slate-400">{p.rowCount} 行</span>
+              {p.grain ? <span className="text-[11px] text-slate-400">· {p.grain}</span> : null}
+            </div>
+            <ResultTable result={{ ...result, rows: p.rows, columns: p.columns, parts: undefined }} />
+          </div>
+        ))}
+        <p className="text-[11.5px] text-slate-400">
+          这些表之间没有配置关联关系，无法合并成一张表，已按连通性分别查询。
+        </p>
+      </div>
+    );
+  }
   const rows = result.rows ?? [];
   const cols = result.columns?.length ? result.columns : rows.length ? Object.keys(rows[0]).map((name) => ({ name, type: "" })) : [];
   if (rows.length === 0) return <p className="py-8 text-center text-[12.5px] text-slate-400">查询没有返回数据</p>;

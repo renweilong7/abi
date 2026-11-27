@@ -70,6 +70,19 @@ export type AskResult = {
   intent?: "data" | "chitchat" | "meta";
   /** 结构化澄清（status = "clarify"） */
   clarify?: ClarifyRequest;
+  /**
+   * 多结果集：IR 里的表互相不连通时，引擎按连通性拆成多组分别查询。
+   * 长度 > 1 时应按「多张表并列」展示，各结果集之间不做合并。
+   */
+  parts?: {
+    tables: string[];
+    columns: { name: string; type: string }[];
+    rows: Record<string, unknown>[];
+    rowCount: number;
+    sql: string;
+    /** 一行代表什么 */
+    grain: string;
+  }[];
   /** 执行轨迹 */
   trace?: Trace;
 };
