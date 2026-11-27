@@ -140,6 +140,20 @@ export const objects = sqliteTable(
     syncedComment: text("synced_comment").notNull().default(""),
     /** 时间维度字段：问数时用于「本月/近7天」等时间问题的默认截断字段 */
     timeDimension: text("time_dimension").notNull().default(""),
+    /**
+     * 表级默认筛选：JSON Predicate[]（见 govern/predicate.ts），例如
+     *   [{"column":"status","op":"=","values":["paid"]},{"column":"deleted","op":"=","values":["0"]}]
+     *
+     * 语义是「这张表被下游使用时**必须**带上的行列范围」，而不是一句提示：
+     *   - 问数：单阶段写进 prompt 作为硬约束；宽表链路把宽表 w 下推成
+     *     `(SELECT * FROM t WHERE …) t`，模型在阶段 B 根本看不到未过滤的行
+     *   - 预览：样例数据同样先过默认筛选
+     *   - 最终执行前：以 SQL 改写兜底，未带上该条件的表引用会被补进最内层查询
+     *
+     * 与数据范围（scopes）的分工：数据范围是「某个账号能看哪些行」，本字段是
+     * 「这张表在业务上默认代表哪些行」，对所有访问者一致生效。
+     */
+    defaultFilter: text("default_filter").notNull().default("[]"),
     missing: integer("missing").notNull().default(0), // 源端已删除
   },
   (t) => [uniqueIndex("objects_uq").on(t.datasourceId, t.schemaName, t.name)],

@@ -18,6 +18,7 @@
  */
 import { quoteIdent, qualify, type Dialect } from "@/server/connectors";
 import type { Ref, WidePlan, RefCondition } from "./ir";
+import { conditionTreeSql, type Predicate, type PredicateGroup } from "@/server/govern/predicate";
 import type { PathStep } from "./graph";
 
 /** 宽表在计算层 SQL 里的名字 */
@@ -43,6 +44,16 @@ export type BuildInput = {
    * 来自这些表的列统一用「表名_列名」命名，便于辨识（设计文档 §6.3）。
    */
   lookupTables?: Set<string>;
+  /**
+   * 表级默认筛选（物理表名 → 条件片段，已编译成对应方言的 SQL）。
+   *
+   * 宽表 `w` 就是最终结果（主体查询固定为 `SELECT * FROM w`），
+   * 所以默认筛选只能在这里下推到**源表**：给该表的 FROM/JOIN 换成
+   * `(SELECT * FROM t WHERE …) 别名`，保证 `SELECT * FROM w` 天然只含合规行。
+   * 不依赖执行前改写的那一层兜底 —— 那一层只会改到 `FROM w`，
+   * 改不到 `WITH w AS (…)` 内部。
+   */
+  defaultFilters?: Map<string, PredicateGroup | Predicate[]>;
 };
 
 export type BuildOutput = {
@@ -108,6 +119,27 @@ function tableSource(ref: Ref, alias: string, dialect: Dialect, schema = ""): st
   // 子查询内部不能引用外层别名，条件里的列必须是非限定的
   const cond = where.map((c) => renderCondition(c, "", dialect)).join(" AND ");
   return `(SELECT * FROM ${t} WHERE ${cond}) ${alias}`;
+}
+
+/**
+ * 表级默认筛选下推：该表配置了默认筛选时，把物理表换成带 WHERE 的子查询。
+ *
+ * 与 `tableSource` 的区别：`tableSource` 用的是 IR 里模型给的行过滤（可能为空），
+ * 这里用的是**治理配置**，两者可以叠加（治理条件在里层，IR 条件在外层）。
+ */
+function withDefaultFilter(
+  table: string,
+  alias: string,
+  dialect: Dialect,
+  schema: string,
+  filters?: Map<string, PredicateGroup | Predicate[]>,
+): string | null {
+  const key = table.toLowerCase();
+  const tree = filters && (filters.get(key) ?? filters.get(`${schema}.${key}`.toLowerCase()));
+  if (!tree) return null;
+  // 条件树整体加括号，保证它和外层的其它 AND 条件不会被优先级改变含义
+  const cond = `(${conditionTreeSql(Array.isArray(tree) ? { items: tree } : tree, "", true, dialect)})`;
+  return `(SELECT * FROM ${qualifiedName(dialect, schema, table)} WHERE ${cond}) ${alias}`;
 }
 
 /* ---------------------------------------------------------------- 列命名 */
@@ -246,18 +278,34 @@ export function buildWideSql(input: BuildInput, dialect: Dialect): BuildOutput {
   });
 
   // ---- FROM / JOIN
+  const filters = input.defaultFilters;
   const lines: string[] = [`SELECT`, `  ${selParts.join(",\n  ")}`];
-  lines.push(`FROM ${tableSource(baseRef, aliasOfRef.get(baseRef.ref)!, dialect, schemaOf(baseRef.table))}`);
+  {
+    const alias = aliasOfRef.get(baseRef.ref)!;
+    const source =
+      withDefaultFilter(baseRef.table, alias, dialect, schemaOf(baseRef.table), filters) ??
+      tableSource(baseRef, alias, dialect, schemaOf(baseRef.table));
+    lines.push(`FROM ${source}`);
+  }
 
   for (const step of steps) {
     const toKey = step.toTable.toLowerCase();
-    const ref = refOfTable.get(toKey);
-    const alias = aliasOfTable(step.toTable);
+    /**
+     * 自关联 step（同表多引用）：两端物理表同名，必须用 step 上的 ref 名
+     * 定位到各自的别名，否则会用同一个别名 JOIN 自己。
+     */
+    const isSelfJoin = Boolean(step.toRef);
+    const ref = isSelfJoin
+      ? plan.refs.find((r) => r.ref === step.toRef)
+      : refOfTable.get(toKey);
+    const alias = isSelfJoin ? aliasOfRef.get(step.toRef!)! : aliasOfTable(step.toTable);
     // 桥接表没有 ref：用空列集，只做 JOIN 不输出
-    const source = ref
-      ? tableSource(ref, alias, dialect, schemaOf(ref.table))
-      : `${qualifiedName(dialect, schemaOf(step.toTable), step.toTable)} ${alias}`;
-    const on = renderOn(step, aliasOfTable, dialect);
+    const source =
+      withDefaultFilter(ref ? ref.table : step.toTable, alias, dialect, schemaOf(ref ? ref.table : step.toTable), filters) ??
+      (ref
+        ? tableSource(ref, alias, dialect, schemaOf(ref.table))
+        : `${qualifiedName(dialect, schemaOf(step.toTable), step.toTable)} ${alias}`);
+    const on = renderOn(step, aliasOfTable, dialect, aliasOfRef);
     const joinType = step.edge.joinType === "inner" ? "INNER JOIN" : "LEFT JOIN";
     lines.push(`${joinType} ${source} ON ${on}`);
   }
@@ -269,14 +317,23 @@ export function buildWideSql(input: BuildInput, dialect: Dialect): BuildOutput {
 }
 
 /** 渲染 ON：边的列按「左=多端、右=一端」存储，需映射到实际方向 */
-function renderOn(step: PathStep, aliasOfTable: (t: string) => string, dialect: Dialect): string {
+function renderOn(
+  step: PathStep,
+  aliasOfTable: (t: string) => string,
+  dialect: Dialect,
+  aliasOfRef: Map<string, string>,
+): string {
   const { edge } = step;
   const leftIsFrom = edge.leftTable.toLowerCase() === step.fromTable.toLowerCase();
   const fromCols = leftIsFrom ? edge.leftColumns : edge.rightColumns;
   const toCols = leftIsFrom ? edge.rightColumns : edge.leftColumns;
 
-  const a = aliasOfTable(step.fromTable);
-  const b = aliasOfTable(step.toTable);
+  /**
+   * 自关联（同表多引用）：物理表同名，按 ref 名取两端别名；
+   * 普通 step 仍按物理表取别名。
+   */
+  const a = step.fromRef ? (aliasOfRef.get(step.fromRef) ?? aliasOfTable(step.fromTable)) : aliasOfTable(step.fromTable);
+  const b = step.toRef ? (aliasOfRef.get(step.toRef) ?? aliasOfTable(step.toTable)) : aliasOfTable(step.toTable);
 
   const pairs = fromCols.map(
     (c, i) => `${a}.${quoteIdent(dialect, c)} = ${b}.${quoteIdent(dialect, toCols[i])}`,
@@ -285,7 +342,8 @@ function renderOn(step: PathStep, aliasOfTable: (t: string) => string, dialect: 
   // 附加条件：side 相对存储的 left/right，按实际朝向映射到别名
   for (const cond of edge.conditions) {
     const which = cond.side === "LEFT" ? edge.leftTable : edge.rightTable;
-    const alias = aliasOfTable(which);
+    // 自关联时 left/right 同名，side 无法区分两端，统一落在被接入的一端（b）
+    const alias = step.toRef ? b : aliasOfTable(which);
     const col = `${alias}.${quoteIdent(dialect, cond.column)}`;
     if (cond.op === "IS NULL" || cond.op === "IS NOT NULL") pairs.push(`${col} ${cond.op}`);
     else if (cond.op === "IN" || cond.op === "NOT IN") {

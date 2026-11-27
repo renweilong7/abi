@@ -109,6 +109,20 @@ npm run typecheck  # 类型检查
   源库已声明物理外键时，**扫描会自动同步成关联关系**（MySQL / PostgreSQL / SQLite 支持，
   复合外键整体同步；ClickHouse 无外键约束）；外键同步来的关系可停用或删除，删除后不会被下次扫描加回。
   问数时只把「两端都在候选表里」的关联写进 prompt，模型据此生成确定的 JOIN 条件
+- **表级默认筛选**：在「元数据配置 → 表级配置」里给一张表声明**下游必须带上的行条件**
+  （如「订单只算 `status = 'paid'`」「软删除行不参与」），只接受「列 op 字面量」的结构化条件
+  （`= != > >= < <= IN NOT IN IS NULL IS NOT NULL BETWEEN`），不接受自由 SQL。
+  **多条条件之间的连接方式（且 AND / 或 OR / 非 NOT）与括号由用户配置**，
+  例如「（华东 或 华南）且 已支付」可以表达；括号内整体加括号注入，语义不会被外层条件改变。
+  字面量按字段类型渲染：数值/日期列不加引号，年份、邮编等文本列一律加引号（避免 `'2024'` 变 2024）。
+  兑现方式有三层，缺一不可：
+  1. **写进 prompt**：候选表命中时以「硬约束」下发，模型的口径解释与 SQL 一致；
+  2. **宽表下推**：宽表 `w` 就是最终结果，筛选直接下推到该源表的 FROM/JOIN
+     （`(SELECT * FROM t WHERE …) 别名`），`SELECT * FROM w` 天然只含合规行；
+  3. **执行前兜底**：最终 SQL 里只要引用了该表，条件会被补进**该表所在的最内层查询块**
+     （子查询 / CTE / 自关联 / JOIN 都覆盖，聚合之前生效，不把 LEFT JOIN 降级成 INNER），
+     已经带了条件的不重复包一层。样例数据预览同样先过滤。
+  与「数据范围」的分工：数据范围限定**某个账号**能看哪些行；默认筛选是**这张表在业务上代表哪些行**，对所有访问者一致。
 - **数据质量**：完整性/唯一性/有效性/及时性/准确性五维规则，直接在源库执行，结果留痕可追溯 SQL
 
 ### 2.3 智能问数
@@ -128,7 +142,7 @@ npm run typecheck  # 类型检查
 4. **Prompt 构建**：只下发召回子集（而非整库 DDL），附方言语法要点与指标口径
 5. **模型生成**：结构化 JSON —— SQL + 图表类型 + 结论式标题 + 口径解释
 6. **SQL 闸门**：单条 SELECT、禁 DDL/DML 关键字、表级白名单、禁系统库、自动 LIMIT
-7. **权限改写**：行级 WHERE 注入（自动带表别名）、列级遮蔽/禁止
+7. **权限改写与默认筛选**：行级 WHERE 注入（自动带表别名）、表级默认筛选强制补齐、列级遮蔽/禁止
 8. **执行与审计**：只读执行，记录 SQL、耗时、tokens、命中的治理资产
 
 闲聊与平台问题的运行记录以 `reply` 状态落库：审计里可查，但不计入问数成功率与失败数。
@@ -190,13 +204,14 @@ src/
     ├── validation.ts         Zod 校验 + 权限清单
     ├── connectors/           数据源 Driver 抽象与连接池
     ├── db/                   Drizzle schema + DDL
-    ├── govern/               扫描、画像与分类、质量执行
-    ├── policy/               数据范围改写、数据集授权
+    ├── govern/               扫描、画像与分类、质量执行、结构化条件、表级默认筛选
+    ├── policy/               数据范围与默认筛选的 SQL 改写、数据集授权
     ├── semantic/             检索、Prompt、SQL 闸门、问数主流程
     └── llm/                  OpenAI 兼容客户端
 scripts/
 ├── seed.ts                   演示数据初始化
-└── test.ts                   安全逻辑单测
+├── test.ts                   安全逻辑单测
+└── test-default-filter.ts    表级默认筛选单测（条件校验 / SQL 改写 / 宽表下推 / prompt）
 design-system/abi/MASTER.md   设计系统（颜色、字体、组件规范）
 ```
 
@@ -208,7 +223,7 @@ design-system/abi/MASTER.md   设计系统（颜色、字体、组件规范）
 | GET/POST/PATCH/DELETE | `/api/datasources` | 数据源管理（含连接测试） |
 | POST | `/api/datasources/test` | 新增前连通性测试 |
 | POST | `/api/scan` | 扫描元数据（可画像） |
-| GET/PATCH/PUT | `/api/catalog` · `/api/catalog/[id]` | 目录查询、表/字段治理信息维护 |
+| GET/PATCH/PUT | `/api/catalog` · `/api/catalog/[id]` | 目录查询、表/字段治理信息维护（含表级默认筛选 `defaultFilter`，字段须存在且启用，写入进审计） |
 | GET/POST/PATCH/DELETE | `/api/glossary` · `/api/metrics` | 术语与指标 |
 | GET/POST/PATCH/DELETE | `/api/quality` | 质量规则与执行 |
 | GET/POST | `/api/semantic` | 纳入问数召回、同义词 |
@@ -228,6 +243,7 @@ design-system/abi/MASTER.md   设计系统（颜色、字体、组件规范）
 | 全表扫描拖垮源库 | 自动追加 `LIMIT`；执行超时；ClickHouse `readonly=1` 与 `max_result_rows` |
 | 敏感数据泄露 | AES-256-GCM 加密连接密码与 API Key；接口只回传掩码；列级遮蔽作用于结果与预览 |
 | 越权看数据 | 行级过滤注入到最终 SQL；未授权表不进入检索与提示词 |
+| 治理条件被绕过 | 表级默认筛选只接受结构化条件（禁止自由 SQL），在 prompt、宽表下推、执行前改写三处同时生效，任一被绕过都仍有兜底 |
 | 追溯 | 治理与权限变更进审计日志；每次问数记录问题、SQL、命中的上下文、耗时与拦截原因 |
 | 口令 | scrypt 加盐哈希；Session 为 HMAC 签名 Cookie（HttpOnly / SameSite=Lax） |
 
@@ -238,7 +254,7 @@ design-system/abi/MASTER.md   设计系统（颜色、字体、组件规范）
 ## 5. 验证
 
 ```bash
-npm test        # 25 项断言：SQL 闸门、行级过滤别名限定、列级遮蔽、授权匹配、检索分词
+npm test        # SQL 闸门、行级过滤、列级遮蔽、授权匹配、检索分词、默认筛选改写与宽表下推
 ```
 
 演示环境可直接对比不同角色的同一问题：

@@ -9,6 +9,8 @@
  */
 import type { RetrievedContext, TableContext } from "./retrieve";
 import { onCondition } from "@/server/govern/relation-conditions";
+import { conditionTreeSql } from "@/server/govern/predicate";
+import type { DefaultFilterSpec } from "@/server/policy/scope";
 import type { Dialect } from "@/server/connectors";
 import type { ChatMessage } from "@/server/llm/client";
 
@@ -63,6 +65,20 @@ function dialectHints(dialect: Dialect): string {
   }
 }
 
+/** 表名（带库名时一并写出，便于模型区分同名表） */
+function tableLabel(f: DefaultFilterSpec): string {
+  return f.schema && f.schema !== "main" ? `${f.schema}.${f.name}` : f.name;
+}
+
+/**
+ * 条件编译成 SQL 片段（不带别名，模型自己按 sql 里的别名加前缀）。
+ * 条件树里的 AND / OR / NOT 与括号按原样渲染，模型需要据此理解「哪些行算数」。
+ */
+function filterSql(f: DefaultFilterSpec, dialect: Dialect): string {
+  const tree = Array.isArray(f.predicates) ? { items: f.predicates } : f.predicates;
+  return conditionTreeSql(tree, "", true, dialect);
+}
+
 /** 表 DDL：带治理资产，让模型看到"这列大概是什么" */
 function tableBlock(t: TableContext, dialect: Dialect): string {
   const lines: string[] = [];
@@ -95,7 +111,11 @@ function tableBlock(t: TableContext, dialect: Dialect): string {
   return lines.join("\n");
 }
 
-export function buildSystemPrompt(ctx: RetrievedContext, dialect: Dialect): string {
+export function buildSystemPrompt(
+  ctx: RetrievedContext,
+  dialect: Dialect,
+  defaultFilters?: Map<string, DefaultFilterSpec>,
+): string {
   const parts: string[] = [];
   parts.push(
     `你是企业级数据分析助手，负责把业务问题翻译成可执行的 ${DIALECT_NAME[dialect]} 查询，并给出结论。` +
@@ -133,6 +153,26 @@ ${ctx.notes.length ? `说明：${ctx.notes.join("；")}` : ""}`);
     const confirmedMark = t.confirmed ? "★用户已确认★" : "";
     const header = `### ${t.schema}.${t.name}（相关度 ${t.score.toFixed(1)}${hits.length ? `，${hits.length} 列命中` : ""}${confirmedMark ? `，${confirmedMark}` : ""}${why ? `；命中依据：${why}` : ""}）`;
     parts.push([header, tableBlock(t, dialect)].join("\n"));
+  }
+
+  /**
+   * 表级默认筛选：**硬约束**，不是建议。
+   *
+   * 为什么必须写进 prompt：引擎在最终执行前会把条件补进 SQL（见 policy/scope.ts），
+   * 但那是「兜底」——若模型自己写的口径里没有带上它，模型给出的口径解释、排序依据、
+   * 指标口径都可能与实际执行结果不一致。先让模型写对，再由引擎保证一定生效。
+   */
+  if (defaultFilters && defaultFilters.size > 0) {
+    const rows = ctx.tables
+      .map((c) => defaultFilters.get(c.name.toLowerCase()) ?? defaultFilters.get(`${c.schema}.${c.name}`.toLowerCase()))
+      .filter((f): f is DefaultFilterSpec => Boolean(f));
+    if (rows.length > 0) {
+      parts.push(`## 表级默认筛选（硬约束，必须照做）
+下列表在业务上**只代表满足条件的那部分行**。凡是在 SQL 里用到这些表，都必须在该表的查询中带上对应条件；
+不满足条件的行在业务口径上**不存在**（引擎也会在最终 SQL 里强制补上，但你的口径解释必须与之一致）：
+${rows.map((f) => `- 表 \`${tableLabel(f)}\` 必须带上 \`${filterSql(f, dialect)}\`（列属于该表，写法按你给它起的别名加前缀）`).join("\n")}
+注意：条件加在**该表的查询**上（例如子查询里、或 JOIN 前先过滤），不要把它当成用户的特殊要求去反问。`);
+    }
   }
 
   parts.push(`## 输出要求
@@ -309,8 +349,12 @@ export function turnRecordFromPayload(
  *
  * 输出的 IR 会交给 runWideEngine 做校验与拉宽，失败码会带回来重试。
  */
-export function buildWidePlanPrompt(ctx: RetrievedContext, dialect: Dialect): string {
-  const base = buildSystemPrompt(ctx, dialect);
+export function buildWidePlanPrompt(
+  ctx: RetrievedContext,
+  dialect: Dialect,
+  defaultFilters?: Map<string, DefaultFilterSpec>,
+): string {
+  const base = buildSystemPrompt(ctx, dialect, defaultFilters);
   const tableNames = ctx.tables.map((t) => t.name);
 
   return `${base}
@@ -333,6 +377,7 @@ export function buildWidePlanPrompt(ctx: RetrievedContext, dialect: Dialect): st
   - 不要写聚合函数、不要写表达式，只写列的原始名字。
 - where：可选，某张表上的行过滤条件（如地区、状态），格式 {"column":"字段","op":"=","values":["值"]}。
   op 只允许 = != > >= < <= IN NOT IN IS NULL IS NOT NULL。它会挂在**该表**上、在关联之前生效。
+  **表级默认筛选已经在系统侧强制下推到源表**，你不需要在 where 里重复；也不要因为它而拒绝回答。
 - clarify：如果问题歧义太大无法确定口径，给结构化澄清（其它字段置空）：
   {"question":"一句话说明缺什么","options":[{"value":"回填值","label":"中文选项","hint":"可选说明"}],"multiple":false}
   选项要能直接落地成表名/列名/过滤值，用户点选后系统据此重建计划。

@@ -148,11 +148,48 @@ export function validatePlanShape(raw: unknown): PlanValidation {
     if (!Array.isArray(r.columns) || r.columns.length === 0) return fail(`${label}（${r.ref}）没有选择任何列`);
     if (r.columns.some((c) => typeof c !== "string" || !c.trim())) return fail(`${label}（${r.ref}）的列表含非法列名`);
     if (new Set(r.columns).size !== r.columns.length) return fail(`${label}（${r.ref}）的列表有重复列`);
+
+    /**
+     * where 逐条校验。
+     *
+     * 模型给的 where 经常不合契约（写成对象、数组里混进 null、缺 values…），
+     * 这些畸形值如果放行，会在后续 `w.column` / `c.values[0]` 处**抛异常**——
+     * 异常会击穿整条链路，而不是像其他失败码那样可解释、可重试。
+     * 所以在这里一次性拦下，统一归为 plan_invalid。
+     */
+    const rawWhere = (r as { where?: unknown }).where;
+    let where: RefCondition[] = [];
+    if (rawWhere !== undefined && rawWhere !== null) {
+      // 契约是数组；写成单个对象时容忍为「只有一个条件」
+      const list = Array.isArray(rawWhere) ? rawWhere : [rawWhere];
+      const conds: RefCondition[] = [];
+      for (const [j, w] of list.entries()) {
+        const wlabel = `${label}（${r.ref}）where[${j}]`;
+        if (!w || typeof w !== "object" || Array.isArray(w)) return fail(`${wlabel} 不是对象`);
+        const cond = w as Partial<RefCondition>;
+        if (typeof cond.column !== "string" || !cond.column.trim()) return fail(`${wlabel} 缺少 column`);
+        if (typeof cond.op !== "string" || !cond.op.trim()) return fail(`${wlabel} 缺少 op`);
+        // IS NULL / IS NOT NULL 不需要 values；其余必须有数组
+        if (cond.op !== "IS NULL" && cond.op !== "IS NOT NULL") {
+          if (!Array.isArray(cond.values)) return fail(`${wlabel} 缺少 values 数组`);
+          if (cond.values.some((v) => typeof v !== "string" && typeof v !== "number")) {
+            return fail(`${wlabel} 的 values 只能是字符串或数字`);
+          }
+        }
+        conds.push({
+          column: cond.column.trim(),
+          op: cond.op as RefCondition["op"],
+          values: Array.isArray(cond.values) ? cond.values.map((v) => String(v)) : [],
+        });
+      }
+      where = conds;
+    }
+
     refs.push({
       ref: r.ref.trim(),
       table: r.table.trim(),
       columns: r.columns.map((c) => String(c).trim()),
-      where: Array.isArray(r.where) ? r.where : [],
+      where,
       joinHint: r.joinHint,
       includeBridgeColumns: r.includeBridgeColumns === true,
     });

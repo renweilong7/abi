@@ -64,6 +64,12 @@ export type PathStep = {
   toTable: string;
   /** 这条边在该方向上是否「多→一」 */
   manyToOne: boolean;
+  /**
+   * 自关联（同表多引用）时两端物理表同名，靠 ref 名区分。
+   * 普通 step 不填，靠物理表找别名即可。
+   */
+  fromRef?: string;
+  toRef?: string;
 };
 
 export type PathSearch =
@@ -166,13 +172,24 @@ export function assemble(plan: WidePlan, edges: GraphEdge[]): AssembleResult {
   // IR 里出现过的物理表（小写）：不在其中的中间表 = 桥接
   const inPlan = new Set(plan.refs.map((r) => r.table.toLowerCase()));
 
-  // 需要接入的表：除 base 外的所有 ref 物理表（去重）
+  /**
+   * 需要接入的 ref：除 base 外的**每一个** ref（不按物理表去重）。
+   *
+   * 不能按表名去重：同一张物理表可以被多个 ref 引用（买家/卖家都是 user、
+   * 员工与其上级都是 emp）。按表去重会让第二个 ref 被当成「已连通」直接丢掉，
+   * 于是它的别名永远进不了 FROM，而 buildWideSql 仍在投影里引用它 ——
+   * 生成一条引用了未定义别名的 SQL。
+   */
   const pending = new Map<string, Ref>();
   for (const r of plan.refs) {
     if (r.ref === plan.base) continue;
-    const key = r.table.toLowerCase();
-    if (!pending.has(key)) pending.set(key, r);
+    pending.set(r.ref, r);
   }
+
+  /** 已经接入的 ref 名（按接入顺序） */
+  const joinedRefs: Ref[] = [baseRef];
+  /** 已经为哪些表补过自关联 JOIN（同一张表最多补一次） */
+  const selfJoined = new Set<string>();
 
   /**
    * 增量寻路：从**已连通集合里的任一表**出发找目标，
@@ -182,9 +199,44 @@ export function assemble(plan: WidePlan, edges: GraphEdge[]): AssembleResult {
   while (pending.size > 0) {
     let progressed = false;
 
-    for (const [key, ref] of Array.from(pending)) {
-      if (connected.has(key)) {
-        pending.delete(key);
+    for (const [refKey, ref] of Array.from(pending)) {
+      const taskTable = ref.table.toLowerCase();
+
+      /**
+       * 目标表已连通但没有走自关联：
+       *   - 它已被某个 ref 接入 → 本 ref 就是该表的第二个引用，需要自关联 JOIN
+       *   - 这张表在本 plan 里没有自关联边 → 无法再引用一次，按「接不上」处理
+       */
+      const alreadyConnected = connected.has(taskTable);
+      const selfEdge = edges.find(
+        (e) => e.leftTable.toLowerCase() === taskTable && e.rightTable.toLowerCase() === taskTable,
+      );
+
+      if (alreadyConnected && !selfJoined.has(taskTable)) {
+        if (!selfEdge) {
+          // 同表但无自关联边：不能凭空 JOIN 自己，留到下面走失败/未连通分支
+        } else {
+          // 补一条自关联：从已接入的同表实例出发
+          const fromRef = joinedRefs.filter((j) => j.table.toLowerCase() === taskTable).pop();
+          const step: PathStep = {
+            edge: selfEdge,
+            fromTable: ref.table,
+            toTable: ref.table,
+            manyToOne: true, // 自关联恒不放大（由 edgeDirection 的约定保证）
+            fromRef: fromRef?.ref ?? baseRef.ref,
+            toRef: ref.ref,
+          };
+          steps.push(step);
+          selfJoined.add(taskTable);
+          pending.delete(refKey);
+          joinedRefs.push(ref);
+          progressed = true;
+          continue;
+        }
+      }
+
+      if (alreadyConnected && selfJoined.has(taskTable)) {
+        pending.delete(refKey);
         progressed = true;
         continue;
       }
@@ -241,7 +293,8 @@ export function assemble(plan: WidePlan, edges: GraphEdge[]): AssembleResult {
           if (!inPlan.has(toKey)) bridges.add(s.toTable);
         }
       }
-      pending.delete(key);
+      pending.delete(refKey);
+      joinedRefs.push(ref);
       progressed = true;
     }
 

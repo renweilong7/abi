@@ -19,6 +19,7 @@ import {
 import { assemble, detectFanout, type PathStep } from "./graph";
 import { planLookups, type LookupTrigger } from "./lookup";
 import { buildWideSql, type WideColumn } from "./sql";
+import type { Predicate, PredicateGroup } from "@/server/govern/predicate";
 
 export type WideGrain = {
   /** 一行代表什么 */
@@ -110,14 +111,17 @@ export type WideOutcome = WideSuccess | WideFailure;
  * @param edges    数据源的全部启用关联关系（GraphEdge[]）
  * @param world    物理表 → 列 的快照，用于校验表和列存在性
  * @param dialect  方言
+ * @param defaultFilters 表级默认筛选（物理表名 → 条件片段）。宽表即最终结果，
+ *        所以在这里把条件下推到源表，`SELECT * FROM w` 才算「默认全部带上」。
  */
 export function runWideEngine(args: {
   rawPlan: unknown;
   edges: GraphEdge[];
   world: TableWorld;
   dialect: Parameters<typeof buildWideSql>[1];
+  defaultFilters?: Map<string, PredicateGroup | Predicate[]>;
 }): WideOutcome {
-  const { edges, world, dialect } = args;
+  const { edges, world, dialect, defaultFilters } = args;
 
   // ---- 1. 结构校验
   const shape = validatePlanShape(args.rawPlan);
@@ -182,7 +186,7 @@ export function runWideEngine(args: {
     base: plan2.base,
     refs: plan2.refs.filter((r) => connectedTables.has(r.table.toLowerCase())),
   };
-  const built = buildWideSql({ plan: mainPlan, steps, bridges, schemas: world.schemas, lookupTables }, dialect);
+  const built = buildWideSql({ plan: mainPlan, steps, bridges, schemas: world.schemas, lookupTables, defaultFilters }, dialect);
   const first: WidePart = {
     base: plan2.base,
     sql: built.sql,
@@ -212,7 +216,7 @@ export function runWideEngine(args: {
      * buildWideSql 仍能产出（单表无需 JOIN），方向问题交给后续扇出/方向校验。
      */
     const subPlan: WidePlan = { base: nextBase.ref, refs: [nextBase, ...restRefs] };
-    const sub = runWideEngine({ rawPlan: subPlan, edges, world, dialect });
+    const sub = runWideEngine({ rawPlan: subPlan, edges, world, dialect, defaultFilters });
     if (sub.ok) {
       parts.push(...sub.parts);
     } else {

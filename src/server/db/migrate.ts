@@ -17,6 +17,8 @@ import { FIELD_TAG_SEEDS } from "./schema";
 const COLUMNS: { table: string; column: string; ddl: string }[] = [
   { table: "objects", column: "synced_comment", ddl: "ALTER TABLE objects ADD COLUMN synced_comment TEXT NOT NULL DEFAULT ''" },
   { table: "objects", column: "time_dimension", ddl: "ALTER TABLE objects ADD COLUMN time_dimension TEXT NOT NULL DEFAULT ''" },
+  // 表级默认筛选：JSON Predicate[]，下游使用该表时强制带入（见 govern/default-filter.ts）
+  { table: "objects", column: "default_filter", ddl: "ALTER TABLE objects ADD COLUMN default_filter TEXT NOT NULL DEFAULT '[]'" },
   { table: "messages", column: "seq", ddl: "ALTER TABLE messages ADD COLUMN seq INTEGER NOT NULL DEFAULT 0" },
   // 澄清 checkpoint：独立于 conversations.context，避免被成功轮的 bumpConversation 覆盖
   { table: "conversations", column: "clarify_checkpoint", ddl: "ALTER TABLE conversations ADD COLUMN clarify_checkpoint TEXT NOT NULL DEFAULT ''" },

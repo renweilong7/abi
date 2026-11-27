@@ -399,15 +399,35 @@ test("where 任意畸形输入都不抛异常", () => {
   }
 });
 
-test("where 写成对象时，引擎仍按「无过滤条件」正常拉宽", () => {
-  // 这正是线上触发 bug 的形态：对象而非数组
+test("where 写成对象（非数组）时，按「单个条件」正常拉宽", () => {
+  // 这正是线上触发 bug 的形态：对象而非数组。合法对象应被容忍为一个条件，
+  // 不能因为少了外层数组就让整条链路失败。
   const r = runWideEngine({
-    rawPlan: { base: "o", refs: [{ ref: "o", table: "orders", columns: ["id"], where: { column: "x" } as never }] },
+    rawPlan: { base: "o", refs: [{ ref: "o", table: "orders", columns: ["id"], where: { column: "is_new", op: "=", values: ["1"] } as never }] },
     edges: [],
-    world: world({ orders: ["id"] }),
+    world: world({ orders: ["id", "is_new"] }),
     dialect: "mysql",
   });
   assert.equal(r.ok, true, !r.ok ? `${r.code}: ${r.detail}` : "");
+});
+
+test("where 写成残缺对象时，返回 plan_invalid 而不是抛异常", () => {
+  // 缺 op / 缺 values / 数组内混入 null —— 这些曾在渲染阶段抛异常击穿链路，
+  // 现在必须在结构校验阶段被明确拒绝。
+  const broken = [{ column: "x" }, { column: "x", op: "=" }, [null], [{}]];
+  for (const w of broken) {
+    let r: ReturnType<typeof runWideEngine> | undefined;
+    assert.doesNotThrow(() => {
+      r = runWideEngine({
+        rawPlan: { base: "o", refs: [{ ref: "o", table: "orders", columns: ["id"], where: w as never }] },
+        edges: [],
+        world: world({ orders: ["id"], x: ["x"] }),
+        dialect: "mysql",
+      });
+    }, `where ${JSON.stringify(w)} 抛异常了`);
+    assert.equal(r!.ok, false, `where ${JSON.stringify(w)} 应被拒绝`);
+    assert.equal(!r!.ok && r!.code, "plan_invalid");
+  }
 });
 
 /* ================================================================ 方向 */
