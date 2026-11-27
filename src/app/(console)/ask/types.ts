@@ -20,8 +20,10 @@ export type ContextInfo = {
 };
 
 export type PolicyInfo = {
-  filters: { column: string; operator: string; values: string[]; scopeName: string }[];
+  filters: { column: string; operator: string; values: string[]; scopeName: string; sql?: string }[];
   masks: { column: string; action: string; scopeName: string }[];
+  /** 执行前被强制补上的表级默认筛选（表级治理配置，对所有访问者生效） */
+  defaultFilters?: { table: string; sql: string }[];
 };
 
 /** 澄清选项（与 src/server/semantic/clarify.ts 一致） */

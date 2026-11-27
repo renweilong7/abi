@@ -881,7 +881,7 @@ function AssistantCard({
         )}
 
         {/* 权限说明 */}
-        {policy && (policy.filters.length > 0 || policy.masks.length > 0) && (
+        {policy && (policy.filters.length > 0 || policy.masks.length > 0 || (policy.defaultFilters?.length ?? 0) > 0) && (
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg bg-blue-50/70 px-2.5 py-1.5 text-[11.5px] text-blue-900 ring-1 ring-inset ring-blue-600/10">
             <span className="flex items-center gap-1 font-medium">
               <ShieldCheck className="h-3.5 w-3.5" />
@@ -892,6 +892,12 @@ function AssistantCard({
                 <Filter className="h-3 w-3" />
                 {f.column} {f.operator === "in" ? "∈" : f.operator === "not_in" ? "∉" : f.operator} [
                 {f.values.join(",") || "按授权解析"}] · {f.scopeName}
+              </span>
+            ))}
+            {(policy.defaultFilters ?? []).map((f, i) => (
+              <span key={`d${i}`} className="inline-flex items-center gap-1" title={f.sql}>
+                <Filter className="h-3 w-3" />
+                默认筛选 · <span className="font-mono">{f.table}</span>
               </span>
             ))}
             {policy.masks.map((m, i) => (

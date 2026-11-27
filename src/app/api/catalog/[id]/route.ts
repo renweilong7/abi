@@ -7,7 +7,10 @@ import { handle, json, fail } from "@/server/http";
 import { parseJson } from "@/lib/utils";
 import { getDriver } from "@/server/connectors/pool";
 import { accessPlanFor, tableAllowed } from "@/server/policy/access";
-import { applyRowRules } from "@/server/policy/scope";
+import { applyRowRules, buildDefaultFilterIndex } from "@/server/policy/scope";
+import { loadDefaultFilters, normalizeDefaultFilter } from "@/server/govern/default-filter";
+import { checkPredicates, conditionTreeSql, groupSize, parseConditionTree, type PredicateGroup } from "@/server/govern/predicate";
+import { logAudit } from "@/server/audit";
 import { guardSql } from "@/server/semantic/guard";
 import { classifyColumn, guessColumnRole, guessSemanticType } from "@/server/govern/profile";
 
@@ -57,7 +60,12 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
             .map((c) => (src.dialect === "mysql" ? `\`${c.name}\`` : `"${c.name}"`))
             .join(", ");
           const base = `SELECT ${selectList} FROM ${table} LIMIT 20`;
-          const rw = applyRowRules(src.dialect, base, plan.scope, ds.id);
+          /**
+           * 预览同样带**表级默认筛选**：治理人员在配置时看到的样例，
+           * 应当与「问数/下游使用这张表时」看到的数据口径一致。
+           */
+          const df = await loadDefaultFilters(ds.id, src.dialect);
+          const rw = applyRowRules(src.dialect, base, plan.scope, ds.id, { defaultFilters: df.byKey });
           if (rw.blocked.length > 0) {
             sample.error = `字段 ${rw.blocked.join("、")} 受保护，无法预览`;
           } else {
@@ -113,7 +121,15 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
       semanticConfig: semTables.length
         ? { id: semTables[0].id, enabled: semTables[0].enabled === 1, timeDimension: obj.timeDimension }
         : null,
-      tableConfig: { timeDimension: obj.timeDimension, inSemanticLayer: semTables.length > 0 },
+      tableConfig: {
+        timeDimension: obj.timeDimension,
+        inSemanticLayer: semTables.length > 0,
+        /** 表级默认筛选：条件树（AND / OR / NOT + 括号），下游使用这张表时必须带上 */
+        defaultFilter: normalizeDefaultFilter(obj.defaultFilter),
+        defaultFilterSql: groupSize(normalizeDefaultFilter(obj.defaultFilter))
+          ? conditionTreeSql(normalizeDefaultFilter(obj.defaultFilter), "", true, ds.type as "clickhouse" | "mysql" | "postgres" | "sqlite")
+          : "",
+      },
       // 绑定到本表的业务术语（含字段绑定）
       glossaryAll: glos
         .filter((g) => parseJson<{ object: string }[]>(g.bindings, []).some((b) => b.object === obj.name || b.object === `${obj.schemaName}.${obj.name}`))
@@ -187,6 +203,9 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
     const { id } = await ctx.params;
     const body = await json<{
       timeDimension?: string;
+      /** 表级默认筛选：Predicate[]（传 [] 表示清除） */
+      /** 条件树 `{ items: [...] }`（旧数组形态也接受，等于全部 AND） */
+      defaultFilter?: unknown;
       columnId?: string;
       displayName?: string;
       comment?: string;
@@ -195,6 +214,40 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
       enabled?: boolean;
       classification?: string;
     }>(req);
+    /**
+     * 表级默认筛选：下游使用这张表时必须带上的条件。
+     *
+     * 只接受「列 op 字面量」的结构化条件（不接受自由 SQL），写前校验：
+     *   - 字段必须存在且**未停用**（停用列不会进入任何下游）
+     *   - 操作符、值的个数与形态必须合法
+     * 传空数组表示清除。
+     */
+    if (body.defaultFilter !== undefined) {
+      // PATCH 入口已经 requirePermission("catalog:write")，这里只取当前用户用于审计
+      const session = await requireUser();
+      const [obj] = await db.select().from(objects).where(eq(objects.id, id)).limit(1);
+      if (!obj) return fail(404, "表不存在");
+      const cols = await db.select().from(columns).where(and(eq(columns.objectId, id), eq(columns.enabled, 1)));
+      // 解析 + 归一：接受条件树 { items: [...] } 或旧数组形态；操作符统一成大写字面量
+      const tree = parseConditionTree(body.defaultFilter);
+      const err = checkPredicates(tree, new Set(cols.map((c) => c.name)));
+      if (err) return fail(400, err);
+      // 按字段类型标注 numeric：数值/日期列原样渲染，其余一律加引号（年份、邮编不能变数字）
+      const typeOf = new Map(cols.map((c) => [c.name, c.dataType]));
+      tagNumeric(tree, typeOf);
+      await db.update(objects).set({ defaultFilter: JSON.stringify(tree) }).where(eq(objects.id, id));
+      await logAudit({
+        userId: session.id,
+        actorName: session.name,
+        action: "table.default_filter.update",
+        targetType: "table",
+        targetId: obj.id,
+        detail: `${obj.schemaName}.${obj.name} → ${groupSize(tree) ? JSON.stringify(tree) : "（清除）"}`,
+      });
+      // 回传归一后的树：前端拿它作为「已保存」的基准，避免两边结构不一致
+      return Response.json({ ok: true, defaultFilter: tree });
+    }
+
     // 表级：时间维度字段直接配置在表上，不依赖是否纳入语义模型
     if (body.timeDimension !== undefined) {
       if (body.timeDimension) {
@@ -243,4 +296,25 @@ export async function PUT(req: NextRequest, ctx: { params: Promise<{ id: string 
     }
     return Response.json({ updated: cols.length });
   });
+}
+
+/**
+ * 给条件树里的叶子打上 `numeric` 标记：
+ * 数值/日期类型的列按原样渲染（`amount >= 100`），其余按字符串渲染（`year >= '2024'`）。
+ * 递归处理分组，写库前统一在这里做，读路径不必关心字段类型。
+ */
+function tagNumeric(group: PredicateGroup, typeOf: Map<string, string>): void {
+  for (const item of group.items) {
+    if ("items" in item) {
+      tagNumeric(item, typeOf);
+      continue;
+    }
+    item.numeric = isNumericType(typeOf.get(item.column) ?? "");
+  }
+}
+
+/** 判断字段类型是否应走数值/日期比较（文本、编码类字段一律加引号） */
+function isNumericType(dataType: string): boolean {
+  const t = dataType.toLowerCase();
+  return /^(u?int|int|bigint|smallint|tinyint|mediumint|float|double|decimal|numeric|number|real|money)/.test(t);
 }

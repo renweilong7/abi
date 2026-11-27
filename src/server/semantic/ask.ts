@@ -13,7 +13,7 @@ import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { newId, nowSeconds, parseJson, toJson } from "@/lib/utils";
 import type { SessionUser } from "@/server/auth";
 import { accessPlanFor, loadScopeRows, buildAccessPlan, loadGrantsFor, tableAllowed } from "@/server/policy/access";
-import { applyRowRules } from "@/server/policy/scope";
+import { applyRowRules, type DefaultFilterSpec } from "@/server/policy/scope";
 import { getDriver } from "@/server/connectors/pool";
 import { qualify, withTimeout, type Dialect } from "@/server/connectors";
 import { retrieveContext, type MatchReason, type RetrievedContext } from "./retrieve";
@@ -21,6 +21,8 @@ import { buildSystemPrompt, buildMessageList, buildWidePlanPrompt, turnRecordFro
 import { runWideEngine, renderWhereSafe, WIDE_ALIAS, type GraphEdge, type TableWorld, type WidePlan } from "./wide-plan";
 import { parseCols } from "@/server/govern/relation-cols";
 import { parseConditions } from "@/server/govern/relation-conditions";
+import { loadDefaultFilters } from "@/server/govern/default-filter";
+
 import { composeFinalSql } from "./stage2";
 import { guardSql } from "./guard";
 import { fixChineseIdentifiers } from "./sql-fixup";
@@ -70,8 +72,10 @@ export type AskResult = {
     notes: string[];
   };
   policy?: {
-    filters: { column: string; operator: string; values: string[]; scopeName: string }[];
+    filters: { column: string; operator: string; values: string[]; scopeName: string; sql?: string }[];
     masks: { column: string; action: string; scopeName: string }[];
+    /** 执行前被强制补上的表级默认筛选 */
+    defaultFilters?: { table: string; sql: string }[];
   };
   warnings?: string[];
   error?: string;
@@ -409,6 +413,35 @@ export async function ask(params: {
   })();
 
   /**
+   * 表级默认筛选：在**召回之前**加载，prompt 与 SQL 改写共用同一份。
+   *
+   * `defaultFilters.list` 是本数据源所有配置了默认筛选的表：
+   * prompt 只展示候选表里命中的那些，SQL 改写则覆盖最终 SQL 里出现的所有表。
+   * 加载失败按「没有默认筛选」处理：不能因为一条治理配置读不出来就让整次问数失败，
+   * 这一步的产物会写进轨迹，异常不会被悄悄吞掉。
+   */
+  const dfSpan = trace.start("policy", "表级默认筛选", { metrics: [{ label: "数据源", value: ds.name }] });
+  const defaultFilters = await loadDefaultFilters(dsId!, dialect).catch(() => ({ byKey: new Map(), list: [] }));
+  if (defaultFilters.list.length > 0) {
+    dfSpan.end(
+      `${defaultFilters.list.length} 张表配置了默认筛选：${defaultFilters.list.map((f) => f.name).join("、")}`,
+      {
+        metrics: [{ label: "配置表数", value: String(defaultFilters.list.length) }],
+        tables: [
+          {
+            label: "本数据源的表级默认筛选",
+            columns: ["表", "条件"],
+            rows: defaultFilters.list.map((f) => [`${f.schema}.${f.name}`, f.sql]),
+            note: "这些表在问数时会被强制带上条件：写进提示词 + 宽表下推 + 执行前 SQL 改写兜底",
+          },
+        ],
+      },
+    );
+  } else {
+    dfSpan.end("未配置", undefined, "skipped");
+  }
+
+  /**
    * ---- 判断节点：这些表和列能否回答用户的问题？
    *
    * 由**模型**判定（不再用规则预判）。只看「够不够」，不产出 IR、不做承诺 ——
@@ -511,14 +544,24 @@ export async function ask(params: {
   let raw: TaskResult<GenSpec> | null = null;
   let wide: Awaited<ReturnType<typeof planWide>> = null;
   if (ctx.tables.length >= 2) {
-    wide = await planWide({ ctx, question, history, llm, dialect, dsId, trace, notice: (m: string) => contextSummary.notes.push(m) }).catch((e: Error) => {
+    wide = await planWide({
+      ctx,
+      question,
+      history,
+      llm,
+      dialect,
+      dsId,
+      trace,
+      defaultFilters: defaultFilters.byKey,
+      notice: (m: string) => contextSummary.notes.push(m),
+    }).catch((e: Error) => {
       contextSummary.notes.push(`宽表流程失败，已回退到单阶段：${e.message}`);
       return null;
     });
   }
   if (wide) trace.setTwoStage(true);
 
-  const system = buildSystemPrompt(ctx, dialect);
+  const system = buildSystemPrompt(ctx, dialect, defaultFilters.byKey);
 
   if (!wide) {
     const llmSpan = trace.start("llm", "模型生成 SQL");
@@ -691,7 +734,8 @@ export async function ask(params: {
    *   blocked 闸门拦截（SQL 不合规，不去打数据库）
    *   denied  权限拦截（引用了被禁止的列）
    */
-  type Rewrite = ReturnType<typeof applyRowRules>;
+  /** 重写结果 + 改写前的 SQL（展示「模型原样写的」用） */
+  type Rewrite = ReturnType<typeof applyRowRules> & { beforeRewrite: string };
   async function postProcess(rawSql: string): Promise<
     | { ok: true; rewrites: Rewrite; warnings: string[] }
     | { ok: false; kind: "blocked" | "denied"; message: string; filters: Rewrite["filters"]; masks: Rewrite["masks"]; guardedSql: string }
@@ -776,21 +820,41 @@ export async function ask(params: {
       guarded.warnings.length ? "warn" : "ok",
     );
 
-    // ---- 行级 / 列级
-    const policySpan = trace.start("policy", "行级过滤 / 列级遮蔽");
-    const rewritten = applyRowRules(dialect, guarded.sql, plan.scope, dsId!);
+    // ---- 行级 / 列级 / 表级默认筛选
+    /**
+     * 表级默认筛选在这里**最后一道兜底**：不管模型是否按 prompt 写了条件、
+     * 宽表链路是否已经把筛选下推到源表，只要 SQL 里引用了配置了默认筛选的表，
+     * 就把条件补进该表所在的最内层查询块。prompt 是「让模型写对」，这里是「保证一定带上」。
+     */
+    const policySpan = trace.start("policy", "行级过滤 / 列级遮蔽 / 默认筛选");
+    const rewritten = {
+      ...applyRowRules(dialect, guarded.sql, plan.scope, dsId!, { defaultFilters: defaultFilters?.byKey }),
+      beforeRewrite: guarded.sql,
+    };
     policySpan.end(
-      rewritten.filters.length || rewritten.masks.length
-        ? `${rewritten.filters.length} 条行级过滤，${rewritten.masks.length} 个列级遮蔽`
+      rewritten.filters.length || rewritten.masks.length || rewritten.enforced.length
+        ? [
+            rewritten.filters.length ? `${rewritten.filters.length} 条行级过滤` : "",
+            rewritten.enforced.length ? `${rewritten.enforced.length} 个默认筛选` : "",
+            rewritten.masks.length ? `${rewritten.masks.length} 个列级遮蔽` : "",
+          ]
+            .filter(Boolean)
+            .join("，")
         : "未命中任何数据范围",
       {
         metrics: [
           { label: "行级过滤", value: String(rewritten.filters.length) },
+          { label: "默认筛选", value: String(rewritten.enforced.length) },
           { label: "列级遮蔽", value: String(rewritten.masks.length) },
           ...(rewritten.blocked.length ? [{ label: "被拦截字段", value: rewritten.blocked.join("、"), tone: "error" as const }] : []),
         ],
         sections: [
           { label: "行级过滤", value: rewritten.filters.map((f) => `${f.column} ${f.operator} (${f.values.join(",")})`).join("；") || "无", mono: true },
+          {
+            label: "表级默认筛选（强制带上）",
+            value: rewritten.enforced.map((f) => `${f.table}：${f.sql}`).join("；") || "无",
+            mono: true,
+          },
           { label: "列级遮蔽", value: rewritten.masks.map((m) => `${m.column}:${m.action}`).join("；") || "无", mono: true },
           { label: "改写后 SQL（实际执行）", value: rewritten.sql, mono: true },
         ],
@@ -939,12 +1003,18 @@ export async function ask(params: {
           }))
         : undefined;
 
+      /**
+       * 展示用的「实际执行 SQL」= 改写前（闸门补过 LIMIT）的 SQL。
+       * 行级过滤/遮蔽/默认筛选已经分别通过 policy 展示，不再混进这一行；
+       * 历史轮次据此判断「有没有被改写」，避免每次都重复贴一遍长 SQL。
+       */
+      const executedForDisplay = rewrites.beforeRewrite;
       return finish({
         outcome: {
           status: "success",
           payload: {
             sql: spec.sql,
-            guardedSql: rewrites.sql,
+            guardedSql: executedForDisplay,
             title: spec.title,
             thought: spec.thought,
             explanation: spec.explanation,
@@ -956,7 +1026,11 @@ export async function ask(params: {
             rowCount: rows.length,
             durationMs,
             context: contextSummary,
-            policy: { filters: rewrites.filters, masks: rewrites.masks },
+            policy: {
+              filters: rewrites.filters,
+              masks: rewrites.masks,
+              defaultFilters: rewrites.enforced.map((f) => ({ table: f.table ?? "", sql: f.sql ?? "" })),
+            },
             warnings,
             model: modelName,
             tokens: tokensUsed,
@@ -964,7 +1038,7 @@ export async function ask(params: {
           },
           run: {
             sql: spec.sql,
-            guardedSql: rewrites.sql,
+            guardedSql: executedForDisplay,
             rowCount: rows.length,
             tokens: tokensUsed,
             contextUsed: contextSummary,
@@ -1971,6 +2045,8 @@ async function planWide(args: {
   dialect: Dialect;
   dsId: string;
   trace: Tracer;
+  /** 表级默认筛选（按 schema.table / 裸表名索引）：写进 IR 提示词，并告诉模型引擎会强制下推 */
+  defaultFilters: Map<string, DefaultFilterSpec>;
   notice: (msg: string) => void;
   /** 上一轮执行失败的错误原文：作为额外提示交给模型，让它避开同样的错 */
   failureHint?: string;
@@ -1992,13 +2068,22 @@ async function planWide(args: {
   const { ctx, question, history, llm, dialect, dsId, trace } = args;
 
   const [edges, world] = await Promise.all([loadGraphEdges(dsId), loadTableWorld(dsId)]);
+  /**
+   * 宽表即最终结果，默认筛选必须在**源表**层生效（见 wide-plan/sql.ts）。
+   * 条件树（含 AND / OR / NOT 与括号）原样交给引擎，由它按方言渲染。
+   */
+  const engineFilters = new Map<string, DefaultFilterSpec["predicates"]>();
+  for (const spec of args.defaultFilters.values()) {
+    engineFilters.set(spec.name.toLowerCase(), spec.predicates);
+    if (spec.schema) engineFilters.set(`${spec.schema}.${spec.name}`.toLowerCase(), spec.predicates);
+  }
   if (edges.length === 0) {
     args.notice("数据源没有配置关联关系，跳过宽表流程");
     return null;
   }
 
   // ---- 阶段 A：产出 IR
-  const planSystem = buildWidePlanPrompt(ctx, dialect);
+  const planSystem = buildWidePlanPrompt(ctx, dialect, args.defaultFilters);
   const planMessages = buildMessageList(question, history);
   const planSpan = trace.start("plan", "阶段 A：生成拉宽计划（IR）", {
     metrics: [
@@ -2084,7 +2169,7 @@ async function planWide(args: {
       };
     }
 
-    engine = runWideEngine({ rawPlan: planJson, edges, world, dialect });
+    engine = runWideEngine({ rawPlan: planJson, edges, world, dialect, defaultFilters: engineFilters });
     attempts.push([attempt + 1, engine.ok ? "ok" : engine.code, engine.ok ? "通过" : engine.detail, planRaw.usage.total]);
     if (engine.ok) break;
     lastFail = { code: engine.code, detail: engine.detail };
