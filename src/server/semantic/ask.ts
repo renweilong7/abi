@@ -26,10 +26,10 @@ import { guardSql } from "./guard";
 import { fixChineseIdentifiers } from "./sql-fixup";
 import { buildSchemaIndex, qualifyTableRefs } from "./qualify-tables";
 import { shouldRetryExecution } from "./sql-retry";
-import { extractJson, resolveLlm } from "@/server/llm/client";
+import { extractJson, resolveLlm, type LlmConfig } from "@/server/llm/client";
 import { runTask, type TaskResult, type TaskSpec } from "@/server/llm/tasks";
 import { createTrace, traceMessages, type Tracer } from "./trace";
-import { normalizeClarify, withClarifyAnswer, detectTableAmbiguity, type ClarifyRequest } from "./clarify";
+import { normalizeClarify, withClarifyAnswer, normalizeJudgment, JUDGE_SYSTEM, type ClarifyRequest, type Judgment, type JudgeInput } from "./clarify";
 import { getRecallSettings } from "@/server/settings";
 import type { Trace, TraceOutput, TraceTable } from "@/app/(console)/ask/trace-types";
 import {
@@ -244,18 +244,40 @@ export async function ask(params: {
    * 这里直接把快照拿回来用，并给用户确认过的表打上标记。
    */
   const confirmedFromAnswer = (params.clarifyAnswer?.selected ?? []).filter(Boolean);
+  /**
+   * 恢复点优先级：
+   *   1. checkpoint（独立列，成功轮不会覆盖它 —— 澄清后先问别的问题再回来作答仍有效）
+   *   2. recallSnapshot（历史数据兼容，存在 conversations.context 里，容易被覆盖）
+   */
+  const checkpoint = params.clarifyAnswer ? readCheckpoint(conversation?.clarifyCheckpoint, dsId) : null;
   const snapshot = params.clarifyAnswer ? readRecallSnapshot(conversation?.context, dsId) : null;
 
+  /**
+   * 把本轮作答记进 checkpoint。
+   *
+   * checkpoint 里最后一条是「问了但还没答」（answer 为空串），在这里补上答案，
+   * 下一轮判断节点就能看到「问过什么、用户怎么答的」，不会重复问同一件事。
+   */
+  const answerTextForCheckpoint = [params.clarifyAnswer?.selected?.join("、"), params.clarifyAnswer?.text]
+    .filter((x) => x && String(x).trim())
+    .join("；");
+  if (checkpoint && answerTextForCheckpoint) {
+    const pendingIdx = [...checkpoint.answered].map((a) => a.answer).lastIndexOf("");
+    if (pendingIdx >= 0) checkpoint.answered[pendingIdx] = { ...checkpoint.answered[pendingIdx], answer: answerTextForCheckpoint };
+    else checkpoint.answered.push({ question: "", answer: answerTextForCheckpoint });
+  }
+
   let ctx: RetrievedContext;
-  if (snapshot) {
-    ctx = applyConfirmedTable(snapshot.ctx, snapshot.confirmedTable ?? confirmedFromAnswer[0]);
+  if (checkpoint || snapshot) {
+    const savedCtx = (checkpoint ?? snapshot)!.ctx;
+    ctx = applyConfirmedTable(savedCtx, snapshot?.confirmedTable ?? confirmedFromAnswer[0]);
     recallSpan.end(
       `复用上一轮召回：${ctx.tables.length} 张表（跳过重新检索）`,
       {
         metrics: [
-          { label: "来源", value: "上一轮快照", tone: "warn" },
+          { label: "来源", value: checkpoint ? "澄清 checkpoint" : "上一轮快照", tone: checkpoint ? "success" : "warn" },
           { label: "候选表", value: String(ctx.tables.length) },
-          { label: "用户确认", value: snapshot.confirmedTable ?? confirmedFromAnswer[0] ?? "—", tone: "success" },
+          { label: "用户确认", value: snapshot?.confirmedTable ?? confirmedFromAnswer[0] ?? "—", tone: "success" },
         ],
       },
       "ok",
@@ -353,55 +375,86 @@ export async function ask(params: {
   })();
 
   /**
-   * ---- 澄清预判：在产出 IR **之前**先确认用哪张表
+   * ---- 判断节点：这些表和列能否回答用户的问题？
    *
-   * 放在这里而不是等模型出完计划再问：
-   *   - 省掉一次（或多次）注定要作废的模型调用
-   *   - 澄清的问题更贴切：「用哪张表」是召回阶段就存在的歧义，
-   *     模型生成完计划后能问的往往只剩「口径」这类下游问题
+   * 由**模型**判定（不再用规则预判）。只看「够不够」，不产出 IR、不做承诺 ——
+   * 一旦让模型同时写 IR，它会倾向于说服自己信息已经够了。
    *
-   * 用户已有明确作答（clarifyAnswer）时跳过，避免反复追问同一件事。
+   * 输入里除了候选表/列，还带两样关键信息：
+   *   - `unmatched`：问题里没匹配到任何字段的片段（代码算出，指出「可能缺什么」）
+   *   - `answered`：本轮之前已答的澄清问答（否则每轮都会重复问同一个问题）
+   *
+   * 澄清是有上限的：到 MAX_CLARIFY_ROUNDS 就必须往下走，避免用户被反复追问。
    */
-  if (!params.clarifyAnswer) {
-    const ambiguity = detectTableAmbiguity({
-      question,
-      confidence: ctx.confidence,
-      tables: ctx.tables.map((t) => ({
-        name: t.name,
-        displayName: t.displayName,
-        comment: t.comment,
-        certified: t.certified,
-        score: t.score,
-        hitColumns: t.columns.filter((c) => c.score > 0).length,
-      })),
+  // 已答问答来自 checkpoint（本轮作答已在上面补进去）；没有 checkpoint 时为空
+  const answered = (checkpoint?.answered ?? []).filter((a) => a.answer);
+  const clarifyRound = answered.length;
+  if (clarifyRound < MAX_CLARIFY_ROUNDS) {
+    const judgeSpan = trace.start("clarify", "判断能否回答", {
+      metrics: [
+        { label: "候选表", value: String(ctx.tables.length) },
+        { label: "未命中片段", value: ctx.unmatchedTokens.join("、") || "无" },
+        { label: "已答澄清", value: clarifyRound ? `${clarifyRound} 轮` : "无" },
+      ],
     });
-    if (ambiguity) {
-      const span = trace.start("clarify", "确认使用哪张表");
-      // 存下完整召回结果：第二轮用户选完后直接复用，不再重新检索
-      await saveRecallSnapshot(conversationId!, {
+    const judgment = await judgeAnswerability({
+      question,
+      tables: ctx.tables,
+      unmatched: ctx.unmatchedTokens,
+      answered,
+      round: clarifyRound + 1,
+      maxRounds: MAX_CLARIFY_ROUNDS,
+      llm,
+    });
+    judgeSpan.tokens(judgment.tokens);
+
+    if (!judgment.result.sufficient && judgment.result.questions) {
+      const req = judgment.result.questions;
+      judgeSpan.end(`不够回答：${judgment.result.missing?.join("、") || req.question}`, {
+        metrics: [
+          { label: "判定", value: "sufficient = false", tone: "warn" as const },
+          { label: "轮次", value: `${clarifyRound + 1} / ${MAX_CLARIFY_ROUNDS}` },
+        ],
+        sections: [
+          { label: "缺失成分", value: judgment.result.missing?.join(" | ") || "（模型未说明）", tone: "warn" as const },
+          { label: "澄清问题", value: req.question },
+        ],
+      }, "warn");
+
+      // 存 checkpoint：下一轮作答时据此恢复（不重新召回）
+      await saveCheckpoint(conversationId!, {
         question: rawQuestion,
         datasourceId: dsId!,
         ctx,
+        answered: [...answered, { question: req.question, answer: "" }],
         savedAt: Date.now(),
       });
-      span.end(`候选 ${ambiguity.options?.length ?? 0} 张表待确认`, {
-        sections: [{ label: "澄清问题", value: ambiguity.question, tone: "warn" }],
-      }, "warn");
+
       return finish({
         outcome: {
           status: "clarify",
           payload: {
-            title: "需要你确认用哪张表",
-            explanation: ambiguity.question,
-            clarify: ambiguity,
+            title: "需要补充信息",
+            explanation: req.question,
+            clarify: req,
             context: contextSummary,
             policy: { filters: [], masks: [] },
+            tokens: judgment.tokens,
           },
-          run: { contextUsed: contextSummary },
+          run: { contextUsed: contextSummary, tokens: judgment.tokens },
         },
         ctx: finishCtx(),
       });
     }
+
+    judgeSpan.end(
+      judgment.result.sufficient ? "足够回答，继续生成" : `已达 ${MAX_CLARIFY_ROUNDS} 轮上限，带着当前信息继续`,
+      { metrics: [{ label: "判定", value: judgment.result.sufficient ? "sufficient = true" : "达到上限" }],
+        sections: judgment.result.missing?.length ? [{ label: "仍缺（但继续）", value: judgment.result.missing.join("\n"), tone: "warn" as const }] : undefined },
+      judgment.result.sufficient ? "ok" : "warn",
+    );
+  } else {
+    trace.note("clarify", "已达澄清上限", `已进行 ${clarifyRound} 轮澄清，直接进入生成`, "warn");
   }
 
   // ---- LLM 生成
@@ -1056,10 +1109,12 @@ async function finish(args: {
   // ---- 落 message（带本轮用户提问）
   const { messageId } = await persistAssistant(conversationId, payload, ctx.takeUserText());
 
-  // ---- 成功轮才推进会话上下文与表热度
+  // ---- 成功轮才推进会话上下文与表热度（注意：不碰 clarifyCheckpoint）
   if (outcome.status === "success" && outcome.bump && ctx.conversationTables) {
     await bumpConversation(conversationId, datasourceId, ctx.conversationTables);
     await bumpPopularity(ctx.conversationTables);
+    // 澄清流程已经走完，恢复点用完即弃
+    await clearCheckpoint(conversationId);
   }
 
   return { ...payload, messageId, runId };
@@ -1490,6 +1545,130 @@ type RecallSnapshot = {
   confirmedTable?: string;
   savedAt: number;
 };
+
+/**
+ * 澄清 checkpoints —— 澄清循环的恢复点。
+ *
+ * 与 RecallSnapshot 的区别（这也是设计文档 §5 要修的问题）：
+ *   - RecallSnapshot 存在 `conversations.context.recallSnapshot`，而 `bumpConversation`
+ *     在成功轮结束时把 `context` **整体覆盖**成 `{ tableIds }`，快照随即丢失。
+ *   - checkpoint 存在**独立的列**（`clarify_checkpoint`），成功轮不写它，
+ *     所以澄清后先问了别的问题、再回来作答，恢复点依然有效。
+ *
+ * 内容包含「已问过的问题 + 用户的回答」，否则第二轮会重复问同一件事。
+ */
+type ClarifyCheckpoint = {
+  /** 最初的问题（用户作答是围绕它展开的） */
+  question: string;
+  datasourceId: string;
+  /** 第一轮的召回结果：作答后直接复用，不再重新召回（避免候选集漂移） */
+  ctx: RetrievedContext;
+  /** 已问过的澄清问答：answer 为空串表示「问了但还没答」 */
+  answered: { question: string; answer: string }[];
+  savedAt: number;
+};
+
+/**
+ * 澄清最多几轮。
+ *
+ * 交由模型判断是否继续，但必须有硬上限：模型可以永远说「还不够」，
+ * 用户会被反复追问。到上限后带着当前信息强行生成，并留下「仍缺什么」的提示。
+ */
+const MAX_CLARIFY_ROUNDS = 3;
+
+/** checkpoint 有效期：超过则视为上一轮陈述已过时 */
+const CHECKPOINT_TTL_MS = 30 * 60_000;
+
+/** 判断节点的一次调用：结果 + token */
+async function judgeAnswerability(args: {
+  question: string;
+  tables: RetrievedContext["tables"];
+  unmatched: string[];
+  answered: { question: string; answer: string }[];
+  round: number;
+  maxRounds: number;
+  llm: LlmConfig;
+}): Promise<{ result: Judgment; tokens: number }> {
+  const input: JudgeInput = {
+    question: args.question,
+    // 只给「有意义的列」：每表最多 24 列，命中列在前 —— 防御宽表把 prompt 撑爆
+    tables: args.tables.map((t) => ({
+      name: t.name,
+      displayName: t.displayName,
+      comment: t.comment,
+      certified: t.certified,
+      score: t.score,
+      columns: [...t.columns]
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 24)
+        .map((c) => ({ name: c.name, displayName: c.displayName, hit: c.score > 0 })),
+    })),
+    unmatched: args.unmatched,
+    answered: args.answered.filter((a) => a.answer),
+    round: args.round,
+    maxRounds: args.maxRounds,
+  };
+  const r = await runTask(JUDGE_TASK, input, args.llm);
+  return { result: normalizeJudgment(r.data, "问题中的部分信息无法对应到已有的表，请补充说明。"), tokens: r.usage.total };
+}
+
+/** 判断任务：把输入渲染成 prompt（候选表/列 + 未命中片段 + 已答问答） */
+const JUDGE_TASK: TaskSpec<JudgeInput, unknown> = {
+  name: "judge-answerability",
+  system: (i) => {
+    const last = i.round >= i.maxRounds;
+    return last
+      ? `${JUDGE_SYSTEM}\n\n【重要】这是**最后一次**澄清机会（第 ${i.round}/${i.maxRounds} 轮）。如果信息仍然不足，也请只指出最关键的一个缺口；再不足系统将直接按现有信息生成。`
+      : `${JUDGE_SYSTEM}\n\n（这是第 ${i.round}/${i.maxRounds} 轮判断）`;
+  },
+  messages: (i) => {
+    const tableLines = i.tables
+      .map((t) => {
+        const cols = t.columns.map((c) => `${c.name}${c.displayName && c.displayName !== c.name ? `(${c.displayName})` : ""}${c.hit ? "★" : ""}`).join("、");
+        return `- ${t.name}${t.displayName && t.displayName !== t.name ? `（${t.displayName}）` : ""} 相关度 ${t.score.toFixed(1)}${t.certified ? " ·已认证" : ""}${t.comment ? ` — ${t.comment}` : ""}\n  列：${cols || "（无）"}`;
+      })
+      .join("\n");
+    const parts = [
+      `用户的问题：${i.question}`,
+      ``,
+      `候选表（★ 表示该列与问题直接相关）：`,
+      tableLines || "（无）",
+    ];
+    if (i.unmatched.length) {
+      parts.push(``, `问题里**没有匹配到任何字段**的片段（重点核对这些是否缺字段）：`, i.unmatched.map((u) => `- ${u}`).join("\n"));
+    }
+    if (i.answered.length) {
+      parts.push(``, `此前已经问过、用户已作答的内容（不要再问同样的）：`, i.answered.map((a) => `- 问：${a.question}\n  答：${a.answer}`).join("\n"));
+    }
+    return [{ role: "user", content: parts.join("\n") }];
+  },
+  options: { json: true, timeoutMs: 30_000, maxTokens: 600 },
+};
+
+/**
+ * 写入 checkpoint：存到 `conversations` 的独立列，**不与会话上下文共用字段**。
+ * 成功后立即清空（下一轮不再需要）。
+ */
+async function saveCheckpoint(conversationId: string, cp: ClarifyCheckpoint) {
+  await db
+    .update(conversations)
+    .set({ clarifyCheckpoint: toJson(cp), updatedAt: nowSeconds() })
+    .where(eq(conversations.id, conversationId));
+}
+
+/** 读取 checkpoint（不存在 / 数据源不符 / 过期 → null） */
+function readCheckpoint(raw: string | null | undefined, datasourceId: string): ClarifyCheckpoint | null {
+  const cp = parseJson<ClarifyCheckpoint | null>(raw, null);
+  if (!cp || !cp.ctx || !Array.isArray(cp.ctx.tables)) return null;
+  if (cp.datasourceId !== datasourceId) return null;
+  if (Date.now() - (cp.savedAt ?? 0) > CHECKPOINT_TTL_MS) return null;
+  return cp;
+}
+
+/** 清空 checkpoint */
+async function clearCheckpoint(conversationId: string) {
+  await db.update(conversations).set({ clarifyCheckpoint: "" }).where(eq(conversations.id, conversationId));
+}
 
 /**
  * 澄清时保存召回快照，供第二轮直接复用（跳过重新检索）。

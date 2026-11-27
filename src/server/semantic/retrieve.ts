@@ -13,7 +13,7 @@ import { and, eq, inArray } from "drizzle-orm";
 import { parseJson } from "@/lib/utils";
 import { parseCols } from "@/server/govern/relation-cols";
 import { parseConditions, type RelationCondition } from "@/server/govern/relation-conditions";
-import { buildLexicon, matchLexicon, type LexiconEntry, type LexiconHit } from "./lexicon";
+import { buildLexicon, matchLexicon, unmatchedFragments, type LexiconEntry, type LexiconHit } from "./lexicon";
 import { loadFieldTags } from "@/server/govern/field-assets";
 import type { AccessPlan } from "@/server/policy/access";
 import { tableAllowed } from "@/server/policy/access";
@@ -125,6 +125,13 @@ export type RetrievedContext = {
    * 只看"顶点表与第二名差多少"，是否澄清由模型拿到 DDL 后自己判断。
    */
   confidence: "high" | "medium" | "low";
+  /**
+   * 问题里没有匹配到任何表/列名的语义片段（中文）。
+   *
+   * 判断节点据此识别「缺了什么」—— 例如问了「华东区」但候选表里没有地区字段。
+   * 由代码算出，比让模型逐列核对更可靠。
+   */
+  unmatchedTokens: string[];
   /**
    * 全部候选表的打分明细（含未入选的），**只用于解释性展示**（执行轨迹）。
    * 下游模型只读 `tables`，不会看到这个字段。
@@ -260,6 +267,8 @@ export async function retrieveContext(params: {
 
   // 2) 在问题中查找命中（双向匹配）
   const hits = matchLexicon(question, lexicon);
+  // 未被词典消费的片段：给判断节点判断「能不能回答」用
+  const unmatchedTokens = unmatchedFragments(question, lexicon);
   const colHits = new Map<string, LexiconHit[]>();
   const tableHits = new Map<string, LexiconHit[]>();
   for (const h of hits) {
@@ -568,6 +577,7 @@ export async function retrieveContext(params: {
     tables,
     notes,
     confidence,
+    unmatchedTokens,
     candidates,
   };
 }

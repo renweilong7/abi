@@ -119,95 +119,92 @@ export function withClarifyAnswer(
   return `${question}（${bits.join("；")}）`;
 }
 
-/* ------------------------------------------------------------------ 澄清预判 */
-
-/** 参与判定的表摘要（只依赖召回结果，不碰数据库/模型） */
-export type ClarifyTable = {
-  name: string;
-  displayName: string;
-  comment: string;
-  certified: boolean;
-  score: number;
-  /** 命中的列数（score > 0） */
-  hitColumns: number;
-};
+/* ------------------------------------------------------------------ 判断节点 */
 
 /**
- * 判断「是否需要先向用户确认用哪张表」，以及给出可选项。
+ * 判断节点（subgraph 的「能不能回答」判定）
  *
- * 放在**产出 IR 之前**：召回了多张表且彼此难以区分时，先问清楚，
- * 比生成一份可能在错表上执行的计划更省事 —— 也避免用户在错误的表上看到"正确形状的错误数字"。
+ * 与 `detectTableAmbiguity` 的区别：那是**规则**预判（分数接近 / 名字只差后缀），
+ * 抢在模型之前替它决定；这里把判断交给**模型**，规则只作为兜底移除。
  *
- * 判定原则（宁可少问，不可滥问）：
- *   只在**真正的歧义**下触发，而不是"召回超过 1 张表"就问 —— 那样每个问题都要交互。
- *
- * 触发条件（同时满足才问）：
- *   ① 候选表 ≥ 2
- *   ② 置信度不是 high（high 表示 Top1 明显领先，模型有能力自己选）
- *   ③ 存在「难以区分」的表组：
- *        - 同分/近分（与 Top1 差距 < 15%），或
- *        - 同构表（名称只差后缀，如 xxx 与 xxx_third、ind_yyy 与 da_yyy）
- *   ④ 该表组的命中列有重叠（都在回答同一件事），否则用户一看就知道该选哪个
- *
- * 返回 null 表示不需要澄清，直接往下走。
+ * 判断节点只看「问题 + 候选表/列能否回答」，**不产出 IR**、不做任何承诺。
+ * 单独判断而非与 IR 生成合并，是因为一旦开始写 IR，模型会倾向于「说服自己信息够了」。
  */
-export function detectTableAmbiguity(args: {
+export type Judgment = {
+  /** 信息是否足够回答这个问题 */
+  sufficient: boolean;
+  /** 不足时向用户提出的澄清问题（可带可点选选项） */
+  questions?: ClarifyRequest;
+  /** 哪些语义成分没有着落（用于生成澄清问题，也传给 IR 阶段避免模型编造字段） */
+  missing?: string[];
+};
+
+/** 判断节点输入：候选表与列的摘要 + 未命中的问题片段 + 已答问答 */
+export type JudgeInput = {
   question: string;
-  confidence: "high" | "medium" | "low";
-  tables: ClarifyTable[];
-}): ClarifyRequest | null {
-  const { confidence, tables } = args;
-  if (tables.length < 2) return null;
-  if (confidence === "high") return null;
+  tables: {
+    name: string;
+    displayName: string;
+    comment: string;
+    certified: boolean;
+    score: number;
+    /** 该表参与召回的列名（含命中标注） */
+    columns: { name: string; displayName: string; hit: boolean }[];
+  }[];
+  /** 问题里没匹配到任何列的片段 */
+  unmatched: string[];
+  /** 本轮之前已经问过、用户已答的澄清问答 */
+  answered: { question: string; answer: string }[];
+  /** 是否已是第 N 次提问（末轮要提示模型这是最后一次） */
+  round: number;
+  maxRounds: number;
+};
 
-  // 用户的问题里如果已经点明了某张表（表名/中文名出现），就排除它 —— 不必再问
-  const q = args.question.toLowerCase();
-  const named = (t: ClarifyTable) =>
-    (t.name && q.includes(t.name.toLowerCase())) ||
-    (t.displayName && t.displayName.length >= 2 && q.includes(t.displayName.toLowerCase()));
+export const JUDGE_SYSTEM = `你是企业数据问数系统里的「可回答性判断器」。系统已经根据用户的问题检索出了一批候选表和字段，
+你的任务只有一个：判断**这些表和字段，够不够回答用户的问题**。
 
-  const sorted = [...tables].filter((t) => !named(t)).sort((a, b) => b.score - a.score);
-  if (sorted.length < 2) return null;
-  const top = sorted[0];
-  if (top.score <= 0) return null; // 全零分：不是"选哪张"，而是"没找到"，交给模型澄清
+判断方法（逐项核对，不要跳步）：
+1. 把用户的问题拆成若干**语义成分**：要看的指标/度量、分组维度、时间范围、过滤条件。
+2. 逐个成分去候选表/字段里找对应项：
+   - 指标/度量：有没有可聚合的数值字段（如 amount、price、cnt）
+   - 分组维度：有没有对应的维度字段（如 region、category、node_name）
+   - 时间范围：有没有时间字段（如 info_date、create_time）
+   - 过滤条件：值能否落到某个字段上
+3. 系统会额外给出「问题里没有匹配到任何字段的片段」，这些是**最可能缺失的成分**，重点核对。
 
-  // ---- 近分组：与 Top1 分数接近
-  const nearGroup = sorted.filter((t) => t.score >= top.score * 0.85);
+判定标准（宁可少问，不可乱问）：
+- 只要有任何一个**关键语义成分**在候选表/字段里找不到对应项 → sufficient = false，并说明缺什么
+- 所有成分都有着落（哪怕是不同表里的字段，后续可以由系统关联）→ sufficient = true
+- 字段存在但含义不完全对应时（如 name 字段实际存的是编码），也算「不够」，应要求澄清
 
-  // ---- 同构组：名称只差后缀/前缀（da_x 与 ind_x、x 与 x_third）
-  const stem = (n: string) =>
-    n
-      .toLowerCase()
-      .replace(/^(public|dim|fact|ods|dwd|dws|ads|app)_/, "")
-      .replace(/_(third|third_party|temp|bak|old|new|v\d+)$/, "");
-  const topStem = stem(top.name);
-  const isomorphic = sorted.filter((t) => t !== top && stem(t.name) === topStem);
+澄清问题的要求：
+- 一次只问一件事，问最关键的那个缺口
+- 给出 2~5 个**可以直接点选**的选项，选项必须是具体的表名/字段名/取值，不要问「你想查什么」这种空话
+- 用户可能不了解技术细节，选项 label 要用业务语言
 
-  const group = Array.from(new Set([...nearGroup, ...isomorphic]));
-  if (group.length < 2) return null;
+只输出 JSON：
+{
+  "sufficient": true | false,
+  "missing": ["缺失的语义成分描述"],
+  "questions": null | {
+    "question": "一句话说清缺什么",
+    "options": [{"value": "回填值", "label": "业务语言选项", "hint": "可选说明"}],
+    "multiple": false
+  }
+}`;
 
-  // ---- 目的：这些表是不是在回答同一件事（命中列重叠）
-  // 用"至少两张表都有命中列"作为代理信号；列名不一定能拿到（这里只拿到计数）
-  const withHits = group.filter((t) => t.hitColumns > 0);
-  if (withHits.length < 2) return null;
+/** 把判断节点的原始 JSON 归一化为 Judgment（容忍模型不听话的各种形态） */
+export function normalizeJudgment(raw: unknown, fallbackQuestion: string): Judgment {
+  const o = (raw ?? {}) as Record<string, unknown>;
+  const sufficient = o.sufficient === true;
+  const missing = Array.isArray(o.missing)
+    ? o.missing.filter((x): x is string => typeof x === "string" && x.trim().length > 0).slice(0, 6)
+    : [];
 
-  const options = group.slice(0, 5).map((t) => ({
-    value: t.name,
-    label: t.displayName && t.displayName !== t.name ? `${t.displayName}（${t.name}）` : t.name,
-    hint: t.certified ? "已认证" : undefined,
-  }));
+  // 足够时不带澄清问题，避免模型两边都填造成歧义
+  if (sufficient) return { sufficient: true, missing };
 
-  const why =
-    isomorphic.length > 0 && new Set(isomorphic.map((t) => t.name)).size > 0
-      ? "这几张表结构相近，名字只差一个后缀"
-      : "这几张表的相关度很接近";
-
-  return {
-    question: `${why}，不确定该用哪一张来回答「${args.question}」。请选择，或直接说明用哪张表。`,
-    options,
-    allowfreeText: true,
-    multiple: false,
-    resumeAs: "continue",
-    from: "recall",
-  };
+  const q = o.questions;
+  const questions = q ? normalizeClarify(q, fallbackQuestion, "recall") : normalizeClarify(null, fallbackQuestion, "recall");
+  return { sufficient: false, missing, questions };
 }

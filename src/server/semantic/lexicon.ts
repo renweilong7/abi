@@ -177,6 +177,68 @@ export function matchLexicon(question: string, lexicon: LexiconEntry[]): Lexicon
 }
 
 /**
+ * 问题里**没有**被任何词典项命中的中文片段。
+ *
+ * 用途：判断节点要回答「这些表和列能否回答这个问题」，光有「命中了什么」不够，
+ * 还必须知道「**缺了什么**」—— 例如问了「华东区」但候选表里没有地区字段。
+ * 这个信号由代码算出，比让模型自己逐列核对问题更可靠。
+ *
+ * 做法：复用 matchLexicon 的消费逻辑，把问题里未被覆盖的连续中文片段抽出来。
+ * 只返回长度 ≥ 2 的片段；停用词（的/了/多少/统计…）不计入，否则噪音太多。
+ */
+export function unmatchedFragments(question: string, lexicon: LexiconEntry[]): string[] {
+  const lowerQ = question.toLowerCase();
+  // 重新走一遍整词匹配，标记被命中的位置（与 matchLexicon 的 a) 段同逻辑）
+  const consumed = new Array(lowerQ.length).fill(false);
+  for (const entry of lexicon) {
+    const term = entry.term.toLowerCase();
+    let idx = lowerQ.indexOf(term);
+    while (idx >= 0) {
+      const end = idx + term.length;
+      if (!consumed.slice(idx, end).some(Boolean)) {
+        for (let i = idx; i < end; i++) consumed[i] = true;
+      }
+      idx = lowerQ.indexOf(term, idx + 1);
+    }
+  }
+
+  /**
+   * 把未覆盖的连续片段再按「虚词」切开。
+   *
+   * 不切的话「上个月华东区的」会粘成一个片段，判断节点看不出这里面其实有两件事
+   * （时间 + 地区）；切开后「上个月」「华东区」各自成项，缺哪个一目了然。
+   */
+  const CONNECTIVE = /(的|了|是|在|和|与|或|有多少|多少|哪些|什么|怎么|如何|请问|一下|帮我|给我|看看|查询|统计|按照|按|各个|各|每个|分别|以及|还是|可以|我要|想|看|最近|现在|时候|吗|呢|吧)/g;
+
+  const out: string[] = [];
+  const seen = new Set<string>();
+  // 只在中文连续段上找未覆盖区间：英文/数字通常是指标代号或过滤值，不作为「缺失语义」
+  for (const m of question.matchAll(/[\u4e00-\u9fa5]+/g)) {
+    const run = m[0];
+    const base = m.index ?? 0;
+    let start = -1;
+    const push = (frag: string) => {
+      for (const piece of frag.split(CONNECTIVE)) {
+        const t = piece.trim();
+        if (t.length >= 2 && !STOP.has(t) && !seen.has(t)) {
+          seen.add(t);
+          out.push(t);
+        }
+      }
+    };
+    for (let i = 0; i <= run.length; i++) {
+      const uncovered = i < run.length && !consumed[base + i];
+      if (uncovered && start < 0) start = i;
+      if (!uncovered && start >= 0) {
+        push(run.slice(start, i));
+        start = -1;
+      }
+    }
+  }
+  return out;
+}
+
+/**
  * 把命中按目标聚合。
  *
  * 注意：**同一个词表项被多条片段命中时只取最高强度**——matchLexicon 已经保证每条词表项只产出一条，

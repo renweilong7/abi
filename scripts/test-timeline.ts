@@ -46,13 +46,19 @@ test("persistAssistant 支持带上本轮提问，并在一次 values 里按先�
  * 因此改为断言重构后的**不变量**：出口只有一个、且它必定带上用户提问。
  * 行为层面（提问确实与回答同批写入、时间线顺序正确）由下方 repairTimeline 用例保证。
  */
-test("澄清两条路径都走统一出口（不再各自手写落库）", () => {
-  // 澄清预判 与 模型要求澄清，都以 finish({ status: "clarify" }) 收尾
+test("澄清走统一出口（不再各自手写落库）", () => {
+  /**
+   * 澄清出口的变化：过去有两条（规则预判「确认用哪张表」+ 模型输出 clarify），
+   * 规则预判已删除，澄清改由判断节点产出；模型在 IR 里主动 clarify 的路径保留。
+   */
   const clarifyOutcomes = askSrc.match(/status: "clarify"/g) ?? [];
-  assert.ok(clarifyOutcomes.length >= 2, `应有两处澄清出口，实际 ${clarifyOutcomes.length}`);
-  // 澄清标题仍在（这是卡片上展示的文案）
-  assert.match(askSrc, /需要你确认用哪张表/);
+  assert.ok(clarifyOutcomes.length >= 1, `应有澄清出口，实际 ${clarifyOutcomes.length}`);
+  // 判断节点的澄清卡片文案
+  assert.match(askSrc, /需要补充信息/);
+  // 模型要求澄清的路径仍在
   assert.match(askSrc, /需要澄清/);
+  // 规则预判必须已删除（澄清改由模型判定）
+  assert.ok(!/detectTableAmbiguity/.test(askSrc), "detectTableAmbiguity 应已删除");
 });
 
 test("所有落库路径都会带上待写的提问（统一出口保证）", () => {

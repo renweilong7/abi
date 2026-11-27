@@ -244,6 +244,7 @@ export const DDL: string[] = [
     title TEXT NOT NULL DEFAULT '新的问数',
     datasource_id TEXT,
     context TEXT NOT NULL DEFAULT '{}',
+    clarify_checkpoint TEXT NOT NULL DEFAULT '',
     pinned INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL DEFAULT (unixepoch()),
     updated_at INTEGER NOT NULL DEFAULT (unixepoch())

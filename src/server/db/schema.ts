@@ -397,6 +397,13 @@ export const conversations = sqliteTable(
     datasourceId: text("datasource_id"),
     /** 会话内已命中的上下文（表/指标），用于多轮追问 */
     context: text("context").notNull().default("{}"),
+    /**
+     * 澄清 checkpoint（JSON：ClarifyCheckpoint）。
+     *
+     * 独立于 `context` 存储：`context` 会在每次成功轮被整体覆盖成 `{tableIds}`，
+     * 若把恢复点也放进去，澄清后先问别的问题再回来作答就会丢失。
+     */
+    clarifyCheckpoint: text("clarify_checkpoint").notNull().default(""),
     pinned: integer("pinned").notNull().default(0),
     createdAt: integer("created_at").notNull().default(now),
     updatedAt: integer("updated_at").notNull().default(now),

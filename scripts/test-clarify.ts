@@ -2,7 +2,8 @@
  * HITL 澄清的单元测试：npx tsx scripts/test-clarify.ts
  */
 import assert from "node:assert/strict";
-import { normalizeClarify, withClarifyAnswer, detectTableAmbiguity, type ClarifyTable } from "../src/server/semantic/clarify";
+import { normalizeClarify, withClarifyAnswer, normalizeJudgment } from "../src/server/semantic/clarify";
+import { unmatchedFragments, buildLexicon } from "../src/server/semantic/lexicon";
 
 let passed = 0, failed = 0;
 function test(name: string, fn: () => void) {
@@ -86,108 +87,81 @@ test("作答里的空白被清理", () => {
 });
 
 
-console.log("\n[澄清预判：产出 IR 之前先确认用哪张表]");
+console.log("\n[判断节点：归一化模型判定结果]");
 
-const T2 = (name: string, score: number, hitColumns = 3, certified = false): ClarifyTable => ({
-  name, displayName: "", comment: "", certified, score, hitColumns,
+test("sufficient=true → 不带澄清问题（避免两边都填造成歧义）", () => {
+  const r = normalizeJudgment({ sufficient: true, missing: ["地区"], questions: { question: "随便问问" } }, "兜底");
+  assert.equal(r.sufficient, true);
+  assert.equal(r.questions, undefined);
+  assert.deepEqual(r.missing, ["地区"]);
 });
 
-test("真实场景：同构表对（xxx 与 xxx_third）→ 触发澄清", () => {
-  const r = detectTableAmbiguity({
-    question: "上周的新能源出力和天气数据",
-    confidence: "medium",
-    tables: [T2("public_da_ne_load_forecast", 0.90), T2("public_da_ne_load_forecast_third", 0.88)],
-  });
-  assert.ok(r, "应触发澄清");
-  assert.equal(r!.options?.length, 2);
-  assert.equal(r!.multiple, false);
-  assert.ok(r!.question.includes("后缀") || r!.question.includes("接近"));
+test("sufficient=false 且给了结构化问题 → 原样透传", () => {
+  const r = normalizeJudgment({
+    sufficient: false,
+    missing: ["缺少地区字段"],
+    questions: { question: "要看哪个地区？", options: [{ value: "east", label: "华东" }] },
+  }, "兜底");
+  assert.equal(r.sufficient, false);
+  assert.equal(r.questions!.question, "要看哪个地区？");
+  assert.equal(r.questions!.options![0].value, "east");
+  assert.equal(r.questions!.from, "recall");
 });
 
-test("真实场景：da_ / ind_ 命名对 → 触发澄清", () => {
-  const r = detectTableAmbiguity({
-    question: "昨天的日前出清电量和日前出清电价",
-    confidence: "low",
-    tables: [T2("public_da_ipsg_clear_price_energy", 0.7), T2("public_ind_ipsg_clear_price_energy", 0.68)],
-  });
-  assert.ok(r);
+test("sufficient=false 但没给问题 → 用兜底话术，仍返回可展示的澄清", () => {
+  const r = normalizeJudgment({ sufficient: false }, "请补充缺失的信息");
+  assert.equal(r.sufficient, false);
+  assert.equal(r.questions!.question, "请补充缺失的信息");
 });
 
-test("分数接近的非同构表 → 也触发（相关度难分）", () => {
-  const r = detectTableAmbiguity({
-    question: "看电量和电价",
-    confidence: "medium",
-    tables: [T2("public_da_clear_energy", 0.80), T2("public_da_clear_price", 0.78)],
-  });
-  assert.ok(r);
+test("模型乱说（null / 非对象 / 缺字段）不会崩", () => {
+  for (const raw of [null, undefined, "字符串", 42, {}]) {
+    const r = normalizeJudgment(raw, "兜底");
+    assert.equal(typeof r.sufficient, "boolean");
+  }
 });
 
-test("置信度 high → 不打扰（Top1 明显领先，模型自己能选）", () => {
-  const r = detectTableAmbiguity({
-    question: "出清价",
-    confidence: "high",
-    tables: [T2("public_da_clear_price", 1.5), T2("public_da_clear_energy", 0.2)],
-  });
-  assert.equal(r, null);
+test("sufficient 只认严格的 true，其余一律当不足（宁可多问一句）", () => {
+  assert.equal(normalizeJudgment({ sufficient: "true" }, "x").sufficient, false);
+  assert.equal(normalizeJudgment({ sufficient: 1 }, "x").sufficient, false);
+  assert.equal(normalizeJudgment({}, "x").sufficient, false);
 });
 
-test("Top1 明显领先其他表 → 不打扰", () => {
-  const r = detectTableAmbiguity({
-    question: "销售额",
-    confidence: "medium",
-    tables: [T2("fact_orders", 2.0), T2("dim_customer", 0.4), T2("dim_product", 0.3)],
-  });
-  assert.equal(r, null);
+test("missing 里的非字符串 / 空值被过滤，且限量", () => {
+  const r = normalizeJudgment({ sufficient: true, missing: ["a", "", 3, null, "b", "c", "d", "e", "f", "g", "h"] }, "x");
+  assert.deepEqual(r.missing, ["a", "b", "c", "d", "e", "f"]);
 });
 
-test("只有单表 → 不澄清", () => {
-  assert.equal(detectTableAmbiguity({ question: "q", confidence: "low", tables: [T2("a", 0.5)] }), null);
+console.log("\n[未命中片段：判断节点的关键输入]");
+
+const lex = buildLexicon([
+  { term: "销售额", kind: "displayName", targetId: "c1", targetType: "column", weight: 1 },
+  { term: "订单", kind: "tableName", targetId: "t1", targetType: "table", weight: 1.2 },
+]);
+
+test("命中全部成分 → 无未命中片段", () => {
+  assert.deepEqual(unmatchedFragments("订单的销售额", lex), []);
 });
 
-test("全零分（完全没命中）→ 不在这里问，交给下游澄清", () => {
-  const r = detectTableAmbiguity({
-    question: "今天天气怎么样",
-    confidence: "low",
-    tables: [T2("a", 0), T2("b", 0)],
-  });
-  assert.equal(r, null);
+test("缺地区 → 地区被识别为未命中", () => {
+  assert.deepEqual(unmatchedFragments("华东区的销售额", lex), ["华东区"]);
 });
 
-test("近分但只有一张表有命中列 → 不打扰", () => {
-  const r = detectTableAmbiguity({
-    question: "q",
-    confidence: "medium",
-    tables: [T2("a", 0.9, 3), T2("b", 0.88, 0)],
-  });
-  assert.equal(r, null);
+test("停用词不进入未命中片段", () => {
+  const frags = unmatchedFragments("统计各订单的销售额是多少", lex);
+  assert.ok(!frags.includes("统计"), `不该包含停用词：${frags}`);
+  assert.ok(!frags.includes("是多少"), `不该包含停用词：${frags}`);
 });
 
-test("问题里已点明某张表 → 把它排除，不再问", () => {
-  const r = detectTableAmbiguity({
-    question: "用 public_da_ne_load_forecast 看新能源出力",
-    confidence: "medium",
-    tables: [T2("public_da_ne_load_forecast", 0.90), T2("public_da_ne_load_forecast_third", 0.88)],
-  });
-  // 只剩第三方的表在候选里 → 不足 2 张，不再追问
-  assert.equal(r, null);
+test("完全没命中 → 整句的关键片段都返回", () => {
+  const frags = unmatchedFragments("昨天奉天的电价", lex);
+  assert.ok(frags.length > 0);
+  assert.ok(frags.some((f) => f.includes("电价")));
 });
 
-test("用户回答后（问题带上表名）不会重复追问", () => {
-  const base = "上周的新能源出力";
-  const tables = [T2("public_da_ne_load_forecast", 0.90), T2("public_da_ne_load_forecast_third", 0.88)];
-  assert.ok(detectTableAmbiguity({ question: base, confidence: "medium", tables }), "首次应触发");
-  const answered = withClarifyAnswer(base, { selected: ["public_da_ne_load_forecast"], text: "" });
-  assert.equal(detectTableAmbiguity({ question: answered, confidence: "medium", tables }), null, "回答后不应再问");
+test("单字片段被丢弃（不构成语义成分）", () => {
+  assert.deepEqual(unmatchedFragments("查订单", lex), []);
 });
-
-test("选项数量上限 5，并带上表名作为 value", () => {
-  const tables = Array.from({ length: 8 }, (_, i) => T2(`public_x_${i}`, 0.9 - i * 0.001, 2));
-  const r = detectTableAmbiguity({ question: "q", confidence: "medium", tables });
-  assert.ok(r);
-  assert.ok(r!.options!.length <= 5);
-  assert.equal(r!.options![0].value, "public_x_0");
-});
-
 
 if (failed > 0) process.exit(1);
 
