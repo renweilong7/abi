@@ -191,8 +191,19 @@ export function buildWideSql(input: BuildInput, dialect: Dialect): BuildOutput {
 
   // ---- SELECT：ref 声明的列
   const lookupTables = input.lookupTables ?? new Set<string>();
+  /**
+   * 只有真正进入 FROM/JOIN 的表才能出现在投影里。
+   *
+   * 入参 plan.refs 可能含与 base 不连通的 ref（由上层拆成独立结果集），
+   * 或含没被任何 step 接入的表。一旦给它们生成 `别名.列`，SQL 就自相矛盾：
+   * FROM 里没有该别名，执行时报 Missing columns。这里做最后一道防御。
+   */
+  const joinedTables = new Set<string>([baseRef.table.toLowerCase()]);
+  for (const step of steps) joinedTables.add(step.toTable.toLowerCase());
+
   const wanted: { ref: string; table: string; column: string; lookup?: boolean }[] = [];
   for (const r of plan.refs) {
+    if (!joinedTables.has(r.table.toLowerCase())) continue;
     const isLookup = lookupTables.has(r.table.toLowerCase());
     for (const c of r.columns) wanted.push({ ref: r.ref, table: r.table, column: c, lookup: isLookup });
   }

@@ -166,14 +166,30 @@ export function runWideEngine(args: {
   // ---- 6. 生成 SQL（主结果集：base + 所有能连上的 ref）
   // 退化接进来的表：其列统一用「表名_列名」命名
   const lookupTables = new Set(lookupTriggers.map((t) => t.toTable.toLowerCase()));
-  const built = buildWideSql({ plan: plan2, steps, bridges, schemas: world.schemas, lookupTables }, dialect);
+  /**
+   * 只把**已接入**的 ref 交给 buildWideSql。
+   *
+   * 它按 plan.refs 生成 SELECT 投影，而 `unreachable` 里的 ref 没有 JOIN 进来 ——
+   * 若整份 plan2 都传下去，投影里会出现 `cp.xxx` 而 FROM 里没有 `cp`，
+   * SQL 自相矛盾（ClickHouse 报 Missing columns），整条两阶段链路作废。
+   * 这些 ref 由第 7 步拆成独立结果集，不能混进主结果集的投影。
+   */
+  const connectedTables = new Set<string>([...assembled.plan.refTables.values()]
+    .map((t) => t.toLowerCase())
+    .filter((t) => steps.some((s) => s.toTable.toLowerCase() === t)));
+  connectedTables.add(plan2.refs.find((r) => r.ref === plan2.base)!.table.toLowerCase());
+  const mainPlan: WidePlan = {
+    base: plan2.base,
+    refs: plan2.refs.filter((r) => connectedTables.has(r.table.toLowerCase())),
+  };
+  const built = buildWideSql({ plan: mainPlan, steps, bridges, schemas: world.schemas, lookupTables }, dialect);
   const first: WidePart = {
     base: plan2.base,
     sql: built.sql,
     columns: built.columns,
-    grain: describeGrain(plan2, steps, built.columns),
+    grain: describeGrain(mainPlan, steps, built.columns),
     bridges,
-    involved: describeInvolved(plan2, steps),
+    involved: describeInvolved(mainPlan, steps),
     path: describePath(steps, new Set(bridges.map((b) => b.toLowerCase()))),
   };
 

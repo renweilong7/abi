@@ -742,6 +742,58 @@ test("三表：两表连通 + 一表孤立 → 两个结果集", () => {
   assert.deepEqual(r.parts[1].involved, ["node_price"]);
 });
 
+test("不连通的 ref 不能出现在别的结果集的 SELECT 投影里（线上 Missing columns 事故）", () => {
+  /**
+   * 事故形态（会话 conv_3a585d5abb8d4eb5aacf）：
+   * public_da_node_price 与 public_da_clear_price 之间没有关联边，
+   * 前者只能接上 lookup 展开的 public_node_area_info，后者进 unreachable。
+   *
+   * 旧实现把**完整的 plan.refs**（含 cp）交给 buildWideSql 生成投影，
+   * 于是 part[0] 出现 `cp."price"` 而 FROM 里没有 cp → ClickHouse 报 Missing columns，
+   * 整条两阶段链路作废、降级单阶段。
+   */
+  const r = runWideEngine({
+    rawPlan: {
+      base: "np",
+      refs: [
+        { ref: "np", table: "node_price", columns: ["name", "price"] },
+        { ref: "cp", table: "clear_price", columns: ["area", "price"] },
+      ],
+    },
+    edges: [E("node_price", ["name"], "area_info", ["name"], "many_to_one", { role: "lookup", displayColumns: ["area_code"] })],
+    world: world({ node_price: ["name", "price"], clear_price: ["area", "price"], area_info: ["name", "area_code"] }),
+    dialect: "clickhouse",
+  });
+  assert.equal(r.ok, true, !r.ok ? `${r.code}: ${r.detail}` : "");
+  if (!r.ok) return;
+  assert.equal(r.parts.length, 2, "不连通的两张表应拆成两个结果集");
+
+  // part[0]：只有 node_price（+ lookup 的 area_info），绝不能引用 cp
+  assert.deepEqual(r.parts[0].involved, ["node_price", "area_info"]);
+  assert.doesNotMatch(r.parts[0].sql, /\bcp\./, `part[0] 不能引用 cp 的列：\n${r.parts[0].sql}`);
+  assert.ok(
+    !r.parts[0].columns.some((c) => c.table.toLowerCase() === "clear_price"),
+    `part[0] 的列清单不能含 clear_price：${r.parts[0].columns.map((c) => c.alias)}`,
+  );
+
+  // part[1]：独立的 clear_price
+  assert.deepEqual(r.parts[1].involved, ["clear_price"]);
+  assert.doesNotMatch(r.parts[1].sql, /\bnp\./, `part[1] 不能引用 np 的列：\n${r.parts[1].sql}`);
+
+  /**
+   * 根本保证：每条 SQL 里出现的每个 `别名.列` 前缀，
+   * 都必须在该 SQL 的 FROM / JOIN 里被定义过 —— 否则执行必然失败。
+   */
+  for (const [i, p] of r.parts.entries()) {
+    const defined = new Set<string>();
+    for (const m of p.sql.matchAll(/(?:FROM|JOIN)\s+(\S+)(?:\s+AS)?\s+(\w+)/gi)) defined.add(m[2]);
+    const body = p.sql.slice(p.sql.indexOf("SELECT"));
+    for (const m of body.matchAll(/(\w+)\.\s*"/g)) {
+      assert.ok(defined.has(m[1]), `part[${i}] 引用了未定义的别名 ${m[1]}：\n${p.sql}`);
+    }
+  }
+});
+
 test("兼容字段 sql/columns 等于第一个结果集", () => {
   const r = runWideEngine({
     rawPlan: { base: "o", refs: [{ ref: "o", table: "order", columns: ["id"] }, { ref: "x", table: "region", columns: ["name"] }] },
