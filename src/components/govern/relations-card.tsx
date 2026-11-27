@@ -45,6 +45,13 @@ export type Relation = {
   source: string;
   constraintName: string;
   conditions: RelationCondition[];
+  /**
+   * 维度退化声明：`lookup` 表示已被显式声明，引擎会自动展开并带出 displayColumns。
+   * 普通的 JOIN 关联恒为 `join`。
+   */
+  role?: "join" | "lookup";
+  /** role=lookup 时自动带出的展示列 */
+  displayColumns?: string[];
   description: string;
   createdBy: string;
 };

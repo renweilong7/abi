@@ -33,6 +33,7 @@ import { Modal } from "@/components/ui/modal";
 import { QualityRuleModal, type QualityRule, RULE_TYPES } from "@/components/govern/quality-rule-modal";
 import { SynonymModal } from "@/components/govern/synonym-modal";
 import { RelationsCard } from "@/components/govern/relations-card";
+import { LookupCard } from "@/components/govern/lookup-card";
 import { api, useToast } from "@/components/ui/toast";
 import { cn } from "@/components/ui/cn";
 import { formatBytes, formatNumber } from "@/lib/utils";
@@ -1172,6 +1173,12 @@ function TablePanels({
         canSyncFk={canSyncFk}
         inRecall={table.inSemanticLayer}
       />
+
+      {/*
+        维度退化是与「关联关系」并列的**独立声明**，不是关联上的一个开关：
+        它会让引擎自动改变执行的 SQL，必须是治理人员有意识的配置。
+      */}
+      <LookupCard objectId={table.id} datasourceId={datasource.id} canWrite={canWrite} />
 
       <section className="card">
         <div className="card-header">
