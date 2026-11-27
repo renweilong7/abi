@@ -26,7 +26,8 @@ import { guardSql } from "./guard";
 import { fixChineseIdentifiers } from "./sql-fixup";
 import { buildSchemaIndex, qualifyTableRefs } from "./qualify-tables";
 import { shouldRetryExecution } from "./sql-retry";
-import { chat, extractJson, resolveLlm } from "@/server/llm/client";
+import { extractJson, resolveLlm } from "@/server/llm/client";
+import { runTask, type TaskResult, type TaskSpec } from "@/server/llm/tasks";
 import { createTrace, traceMessages, type Tracer } from "./trace";
 import { normalizeClarify, withClarifyAnswer, detectTableAmbiguity, type ClarifyRequest } from "./clarify";
 import { getRecallSettings } from "@/server/settings";
@@ -399,7 +400,8 @@ export async function ask(params: {
   // ---- LLM 生成
   // ≥2 张候选表时：模型出 IR → 引擎确定性拉宽出宽表 → 宽表即最终结果（不再有阶段 B 计算）；
   // 任何环节失败都回退到单阶段（模型直接写 SQL）。
-  let raw: Awaited<ReturnType<typeof chat>> | null = null;
+  /** 单阶段结果（宽表链路下为 null） */
+  let raw: TaskResult<GenSpec> | null = null;
   let wide: Awaited<ReturnType<typeof planWide>> = null;
   if (ctx.tables.length >= 2) {
     wide = await planWide({ ctx, question, history, llm, dialect, dsId, trace, notice: (m: string) => contextSummary.notes.push(m) }).catch((e: Error) => {
@@ -414,19 +416,16 @@ export async function ask(params: {
   if (!wide) {
     const llmSpan = trace.start("llm", "模型生成 SQL");
     try {
-      raw = await chat(llm, [
-        { role: "system", content: system },
-        ...buildMessageList(question, history),
-      ], { json: true, timeoutMs: 120_000 });
+      raw = await runTask(SINGLE_STAGE_TASK(system), { question, history }, llm);
       llmSpan.tokens(raw.usage.total);
       llmSpan.end(
-        `模型返回 ${raw.content.length} 字符`,
+        `模型返回 ${raw.raw.length} 字符`,
         {
           metrics: [
             { label: "模型", value: raw.model ?? "-" },
             { label: "tokens", value: `${raw.usage.prompt} / ${raw.usage.completion}` },
           ],
-          sections: [{ label: "模型原始输出", value: raw.content, mono: true, collapsed: true }],
+          sections: [{ label: "模型原始输出", value: raw.raw, mono: true, collapsed: true }],
         },
       );
     } catch (e) {
@@ -447,10 +446,10 @@ export async function ask(params: {
     // 这里不能再拼一次 composeFinalSql，否则会出现两个 WITH w AS。
     spec = wide
       ? normalizeSpec(wide.spec)
-      : normalizeSpec(extractJson<GenSpec>(raw!.content));
+      : normalizeSpec(raw!.data);
   } catch (e) {
     const msg = `模型输出无法解析：${(e as Error).message}`;
-    const bad = wide ? JSON.stringify(wide.spec).slice(0, 300) : (raw?.content.slice(0, 300) ?? "");
+    const bad = wide ? JSON.stringify(wide.spec).slice(0, 300) : (raw?.raw.slice(0, 300) ?? "");
     await persistRun({ runId, conversationId, userId: params.user.id, datasourceId: dsId, question, status: "error", error: `${msg}｜原文：${bad}`, durationMs: Date.now() - startedAt, contextUsed: contextSummary, tokens: raw?.usage.total ?? wide?.tokens ?? 0 });
     {
       const payload: AskResult = { status: "error", conversationId: conversationId!, question, error: msg, context: contextSummary, trace: trace.finish(), policy: { filters: [], masks: [] } };
@@ -542,19 +541,11 @@ export async function ask(params: {
       },
     );
     try {
-      // 单阶段 system prompt：候选表 + 完整 DDL（与首次生成完全一致）
-      const retryRaw = await chat(
-        llm!,
-        [
-          { role: "system", content: system },
-          ...buildMessageList(question, history),
-          { role: "user", content: retryFeedback ?? reason },
-        ],
-        { json: true, timeoutMs: 120_000 },
-      );
+      // 与首次生成用同一个任务定义，只多带一条失败反馈
+      const retryRaw = await runTask(SINGLE_STAGE_TASK(system), { question, history, feedback: retryFeedback ?? reason }, llm!);
       retrySpan.tokens(retryRaw.usage.total);
       tokensUsed += retryRaw.usage.total;
-      const next = normalizeSpec(extractJson<GenSpec>(retryRaw.content));
+      const next = normalizeSpec(retryRaw.data);
       if (!next.sql) {
         retrySpan.end("模型重写后仍未给出 SQL", undefined, "error");
         return null;
@@ -871,6 +862,26 @@ type GenSpec = {
   explanation?: string;
   clarify?: string | null;
 };
+
+/**
+ * 单阶段任务：模型直接写 SQL（宽表链路不可用时走这条）。
+ *
+ * system prompt 由调用方按候选表构造后传入（`buildSystemPrompt` 依赖召回上下文与方言，
+ * 属于编排层职责，不搬进任务层）。
+ *
+ * `feedback`：执行失败后重写时，把库报错原文追加成一条 user 消息，让模型据此纠正。
+ */
+function SINGLE_STAGE_TASK(system: string): TaskSpec<{ question: string; history: TurnMessage[]; feedback?: string }, GenSpec> {
+  return {
+    name: "generate-sql",
+    system: () => system,
+    messages: ({ question, history, feedback }) => [
+      ...buildMessageList(question, history),
+      ...(feedback ? [{ role: "user" as const, content: feedback }] : []),
+    ],
+    options: { json: true, timeoutMs: 120_000 },
+  };
+}
 
 /** 校验模型给出的图表配置：字段必须在 SQL 输出列里，否则回退到合理默认值 */
 function normalizeSpec(spec: GenSpec): GenSpec {
@@ -1520,6 +1531,23 @@ async function loadGraphEdges(dsId: string): Promise<GraphEdge[]> {
 }
 
 /**
+ * IR 生成任务。
+ *
+ * system 与 messages 都由 `planWide` 预先构造好（含失败码重试时追加的反馈消息），
+ * 所以输入为空 —— 任务层只负责「发出去、回文本、记账」。
+ * JSON 解析留给调用方：解析失败要走 plan_invalid 重试，不能直接抛。
+ */
+function WIDE_PLAN_TASK(planSystem: string, messages: { role: "system" | "user" | "assistant"; content: string }[]): TaskSpec<null, string> {
+  return {
+    name: "plan-wide-ir",
+    system: () => planSystem,
+    messages: () => messages.slice(1),
+    options: { json: true, timeoutMs: 120_000 },
+    parse: (raw) => raw.content,
+  };
+}
+
+/**
  * 阶段 A：模型产出 IR（只要表 + 列 + 行过滤），引擎确定性拉宽成宽表 w。
  * 阶段 B：模型在 w 上写计算 SQL。
  *
@@ -1602,14 +1630,16 @@ async function planWide(args: {
     if (attempt > 0) {
       planSpan.input(traceMessages(messages));
     }
-    const planRaw = await chat(llm, messages, { json: true, timeoutMs: 120_000 });
+    // IR 解析失败不抛异常，而是转成 plan_invalid 失败码走重试 —— 所以任务层保留原始文本，
+    // 由这里做 JSON 解析（不能用 runTask 的默认 parse，那会把可重试的错误直接抛到上层）
+    const planRaw = await runTask(WIDE_PLAN_TASK(planSystem, messages), null, llm);
     planSpan.tokens(planRaw.usage.total);
     tokensUsed += planRaw.usage.total;
     modelName = planRaw.model;
 
     let planJson: unknown;
     try {
-      planJson = extractJson<unknown>(planRaw.content);
+      planJson = extractJson<unknown>(planRaw.raw);
     } catch (e) {
       lastFail = { code: "plan_invalid", detail: `输出不是合法 JSON：${(e as Error).message}` };
       attempts.push([attempt + 1, "plan_invalid", "输出不是合法 JSON", planRaw.usage.total]);

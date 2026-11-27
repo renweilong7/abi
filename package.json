@@ -12,7 +12,7 @@
     "db:seed": "tsx scripts/seed.ts",
     "db:reset": "tsx scripts/reset.ts",
     "typecheck": "tsc --noEmit",
-    "test": "tsx scripts/test.ts && tsx scripts/test-wide-plan.ts && tsx scripts/test-clarify.ts && tsx scripts/test-qualify.ts && tsx scripts/test-settings.ts && tsx scripts/test-retry.ts && tsx scripts/test-timeline.ts"
+    "test": "tsx scripts/test.ts && tsx scripts/test-wide-plan.ts && tsx scripts/test-clarify.ts && tsx scripts/test-qualify.ts && tsx scripts/test-settings.ts && tsx scripts/test-retry.ts && tsx scripts/test-timeline.ts && tsx scripts/test-tasks.ts"
   },
   "dependencies": {
     "@clickhouse/client": "^1.25.0",

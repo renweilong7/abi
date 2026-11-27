@@ -16,8 +16,9 @@
 import { db } from "@/server/db";
 import { datasources, glossary, metrics, objects, semanticTables } from "@/server/db/schema";
 import { and, eq } from "drizzle-orm";
-import { chat, extractJson, type LlmConfig } from "@/server/llm/client";
-import { buildMessageList as messageList, type TurnMessage } from "./prompt";
+import type { ChatMessage, LlmConfig } from "@/server/llm/client";
+import { runTask, type TaskSpec } from "@/server/llm/tasks";
+import { buildMessageList, type TurnMessage } from "./prompt";
 import { tableAllowed, type AccessPlan } from "@/server/policy/access";
 
 export type Intent = "data" | "chitchat" | "meta";
@@ -64,6 +65,17 @@ const CLASSIFY_SYSTEM = `你是企业智能问数助手的意图分类器。用�
 只输出 JSON：
 {"intent":"data"|"chitchat"|"meta","reason":"≤30 字的中文判断依据"}`;
 
+/** 分类任务的输入：事实清单 + 调用方已按策略截好的历史 */
+type ClassifyInput = { facts: string; recent: ChatMessage[] };
+
+const CLASSIFY_TASK: TaskSpec<ClassifyInput, { intent?: string; reason?: string }> = {
+  name: "intent-classify",
+  // 事实清单（可见表 / 指标）拼在 system 末尾，帮助模型区分「数据问题」和「闲聊」
+  system: ({ facts }) => (facts ? `${CLASSIFY_SYSTEM}\n\n${facts}` : CLASSIFY_SYSTEM),
+  messages: ({ recent }) => recent,
+  options: { json: true, timeoutMs: 15_000, maxTokens: 200 },
+};
+
 export async function classifyQuestion(args: {
   question: string;
   history: TurnMessage[];
@@ -82,8 +94,12 @@ export async function classifyQuestion(args: {
     };
   }
 
-  // 只带最近几条，分类不需要长上下文；每条截断到 120 字，避免闲聊拖着长解释
-  const recent = messageList(
+  /**
+   * 历史策略属于**调用方**的决定：分类不需要长上下文，
+   * 只带最近 4 条、每条截 120 字，避免闲聊拖着长解释把问题淹没。
+   * 渲染（TurnMessage → 文本）仍复用 prompt.ts，格式转换交给任务层。
+   */
+  const recent = buildMessageList(
     question,
     history.slice(-4).map((h) => ({ ...h, content: h.content.slice(0, 120) })),
   );
@@ -95,23 +111,16 @@ export async function classifyQuestion(args: {
     .join("\n");
 
   try {
-    const raw = await chat(
-      llm,
-      [
-        { role: "system", content: facts ? `${CLASSIFY_SYSTEM}\n\n${facts}` : CLASSIFY_SYSTEM },
-        ...recent,
-      ],
-      { json: true, timeoutMs: 15_000, maxTokens: 200 },
-    );
-    const parsed = extractJson<{ intent?: string; reason?: string }>(raw.content);
-    const intent = normalizeIntent(parsed.intent);
-    if (!intent) throw new Error(`未知意图：${parsed.intent ?? ""}`);
+    const r = await runTask(CLASSIFY_TASK, { facts, recent }, llm);
+    const intent = normalizeIntent(r.data.intent);
+    // 模型给了无法识别的意图值 → 视同分类失败，走下方兜底
+    if (!intent) throw new Error(`未知意图：${r.data.intent ?? ""}`);
     return {
       intent,
-      reason: (parsed.reason ?? "").slice(0, 60),
+      reason: (r.data.reason ?? "").slice(0, 60),
       by: "model",
-      model: raw.model,
-      tokens: raw.usage.total,
+      model: r.model,
+      tokens: r.usage.total,
     };
   } catch (e) {
     // 分类失败不能挡路：按寒暄词兜底，其余一律走问数
@@ -145,6 +154,24 @@ const CHITCHAT_SYSTEM = `你是企业数据治理与智能问数平台 ABI 里�
 - 不确定的事就说不确定
 - 不要使用 Markdown 标题和列表，直接说话`;
 
+/** 闲聊任务的输入：已按策略择取的最近对话文本 + 本轮问题 */
+type ChitchatInput = { recent: string; question: string };
+
+const CHITCHAT_TASK: TaskSpec<ChitchatInput, string> = {
+  name: "reply-chitchat",
+  system: () => CHITCHAT_SYSTEM,
+  messages: ({ recent, question }) => [
+    { role: "user", content: `${recent ? `最近对话：\n${recent}\n\n` : ""}${question}` },
+  ],
+  options: { timeoutMs: 30_000, maxTokens: 300 },
+  // 去掉模型偶尔包上的 markdown 围栏；空回复视为失败，由调用方兜底
+  parse: (raw) => {
+    const text = raw.content.trim().replace(/^```[\s\S]*?```$/g, "").trim();
+    if (!text) throw new Error("模型返回空内容");
+    return text;
+  },
+};
+
 export async function replyChitchat(args: {
   question: string;
   history: TurnMessage[];
@@ -152,21 +179,13 @@ export async function replyChitchat(args: {
   datasourceName: string;
 }): Promise<{ text: string; model?: string; tokens: number }> {
   const { question, history, llm } = args;
+  // 闲聊只需最近 6 条对话、每条截 200 字 —— 策略在调用方，格式在任务层
   const recent = history
     .slice(-6)
     .map((h) => `${h.role === "user" ? "用户" : "助手"}：${h.content.slice(0, 200)}`)
     .join("\n");
-  const raw = await chat(
-    llm,
-    [
-      { role: "system", content: CHITCHAT_SYSTEM },
-      { role: "user", content: `${recent ? `最近对话：\n${recent}\n\n` : ""}${question}` },
-    ],
-    { timeoutMs: 30_000, maxTokens: 300 },
-  );
-  const text = raw.content.trim().replace(/^```[\s\S]*?```$/g, "").trim();
-  if (!text) throw new Error("模型返回空内容");
-  return { text, model: raw.model, tokens: raw.usage.total };
+  const r = await runTask(CHITCHAT_TASK, { recent, question }, llm);
+  return { text: r.data, model: r.model, tokens: r.usage.total };
 }
 
 /* ------------------------------------------------------------------ 平台问题 */
@@ -237,6 +256,23 @@ const META_SYSTEM = `你是企业数据治理与智能问数平台 ABI 里的助
   会按已认证的指标口径和业务术语理解你的问题；每次问数都会展示生成的 SQL 与权限说明
 - 长度控制在 150 字以内，不用 Markdown 标题或列表`;
 
+/** 平台问答任务的输入：已整理好的事实清单文本 + 本轮问题 */
+type MetaInput = { factLines: string; question: string };
+
+const META_TASK: TaskSpec<MetaInput, string> = {
+  name: "reply-meta",
+  system: () => META_SYSTEM,
+  messages: ({ factLines, question }) => [
+    { role: "user", content: `平台事实：\n${factLines}\n\n用户的问题：${question}` },
+  ],
+  options: { timeoutMs: 30_000, maxTokens: 500 },
+  parse: (raw) => {
+    const text = raw.content.trim();
+    if (!text) throw new Error("模型返回空内容");
+    return text;
+  },
+};
+
 export async function replyMeta(args: {
   question: string;
   facts: PlatformFacts;
@@ -255,17 +291,8 @@ export async function replyMeta(args: {
     `业务术语：${facts.terms} 条`,
     facts.unrestricted ? "数据范围：不限（管理员）" : `数据范围：${facts.scopes.join("、") || "无"}`,
   ];
-  const raw = await chat(
-    llm,
-    [
-      { role: "system", content: META_SYSTEM },
-      { role: "user", content: `平台事实：\n${factLines.join("\n")}\n\n用户的问题：${question}` },
-    ],
-    { timeoutMs: 30_000, maxTokens: 500 },
-  );
-  const text = raw.content.trim();
-  if (!text) throw new Error("模型返回空内容");
-  return { text, model: raw.model, tokens: raw.usage.total };
+  const r = await runTask(META_TASK, { factLines: factLines.join("\n"), question }, llm);
+  return { text: r.data, model: r.model, tokens: r.usage.total };
 }
 
 /* ------------------------------------------------------------------ 纯代码兜底 */
