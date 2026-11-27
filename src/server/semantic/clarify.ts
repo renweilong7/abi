@@ -155,9 +155,8 @@ export type JudgeInput = {
   unmatched: string[];
   /** 本轮之前已经问过、用户已答的澄清问答 */
   answered: { question: string; answer: string }[];
-  /** 是否已是第 N 次提问（末轮要提示模型这是最后一次） */
+  /** 第几次追问（只用于 prompt 里的措辞，不参与控制） */
   round: number;
-  maxRounds: number;
 };
 
 export const JUDGE_SYSTEM = `你是企业数据问数系统里的「可回答性判断器」。系统已经根据用户的问题检索出了一批候选表和字段，

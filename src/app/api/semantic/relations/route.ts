@@ -47,7 +47,7 @@ type RelBody = {
   enabled?: boolean;
   description?: string;
   datasourceId?: string;
-  /** discover：要发现的表 */
+  /** discover：要发现的表；declare_lookup：当前正在操作的是哪张表（用于方向校验） */
   tableId?: string;
 };
 
@@ -248,6 +248,21 @@ export async function POST(req: NextRequest) {
       const [cur] = await db.select().from(semanticRelations).where(eq(semanticRelations.id, body.id)).limit(1);
       if (!cur) return fail(404, "关联关系不存在");
       if (cur.enabled === 0) return fail(400, "请先启用这条关联关系，再声明维度退化");
+
+      /**
+       * 只允许从「多」端表发起声明。
+       *
+       * 退化永远是「多端表.连接列 → 一端表」，displayColumns 取自**右表**（多端表）。
+       * 若从一端的表详情页发起，前端会把「一」端当成多端、取另一侧的列去存，
+       * 引擎随后按右表(一端)的列集合校验必然失败，整条问数直接报 column_not_found。
+       * 前端已隐藏入口，这里再兜一道，防止直接调 API 写坏配置。
+       */
+      if (body.tableId && cur.leftTableId !== body.tableId) {
+        return fail(
+          400,
+          "只能在「多」端表上声明维度退化。请到关联左侧那张表的详情页操作。",
+        );
+      }
 
       // 方向必须「多→一」，否则 JOIN 会放大行数、影响聚合结果
       if (cur.cardinality !== "many_to_one" && cur.cardinality !== "one_to_one") {

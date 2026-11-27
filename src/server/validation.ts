@@ -145,7 +145,11 @@ export const modelInput = z.object({
   model: z.string().min(1, "请填写模型名称"),
   apiKey: z.string().default(""),
   temperature: z.coerce.number().min(0).max(2).default(0),
-  maxTokens: z.coerce.number().int().min(256).max(32000).default(2048),
+  /**
+   * 输出 token 上限。0 = 不限制（不发送 max_tokens，交给服务端默认值）。
+   * 默认 0：推理型模型在小上限下常在推理阶段耗尽预算，返回空正文。
+   */
+  maxTokens: z.coerce.number().int().min(0).max(32000).default(0),
   isDefault: z.coerce.boolean().default(false),
 });
 

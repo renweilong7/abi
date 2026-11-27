@@ -76,17 +76,35 @@ export function LookupCard({
 
   useEffect(() => { void load(); }, [load]);
 
-  /** 已声明的退化（引擎会自动展开的那些） */
-  const declared = relations.filter((r) => r.role === "lookup");
-  /** 还可以声明为退化的：未声明、方向正确、已启用 */
-  const candidates = relations.filter((r) => r.role !== "lookup" && r.enabled && lookbackable(r));
+  /**
+   * 已声明的退化（引擎会自动展开的那些），按当前表在边上的位置拆开：
+   *
+   *   - leftTableId === 当前表：当前表是「多」端 —— 引擎读的是 `leftTableId.leftColumns`，
+   *                             只有这条才真正由本页的配置驱动，可撤销
+   *   - leftTableId !== 当前表：当前表是「一」端 —— 声明是**对端**做的，本页只做只读展示
+   *
+   * 不拆开的后果（实测）：B 端会把「A.x → B」当作 B 自己的退化来渲染，
+   * 文案变成「B 带出 A 的列」，看起来像本页配错了方向。
+   */
+  const declared = relations.filter((r) => r.role === "lookup" && r.leftTableId === objectId);
+  const declaredIncoming = relations.filter((r) => r.role === "lookup" && r.leftTableId !== objectId);
+  /**
+   * 还可以声明为退化的：未声明、方向正确、已启用，且**当前表是「多」端**。
+   *
+   * 最后一条是硬条件：退化的方向由关联本身的 left/right 决定，不看当前页是哪张表。
+   * 少了它，站在 B 页也能对「A.x → B」这条边走声明流程（取列取的是 A 的列），
+   * 写回的却是「A.x → B 带出 A 的列」，必然被引擎判为列不存在。
+   */
+  const candidates = relations.filter(
+    (r) => r.role !== "lookup" && r.enabled && lookbackable(r) && r.leftTableId === objectId,
+  );
 
   async function openDeclare(rel: Relation) {
     setBusy(rel.id);
     setPicked([]);
     try {
-      // 拉右表的列供选择（只列启用的）
-      // 只列「已启用」的列：禁用列不会被引擎采用，列出来只会误导
+      // 展示列永远来自退化的「一」端，也就是 edge 的右表 —— 不管当前打开的是哪张表的页面。
+      // 只列「已启用」的列：禁用列不会被引擎采用，列出来只会误导。
       const r = await api<{ columns: { name: string; displayName: string; dataType: string; enabled: boolean }[] }>(
         `/api/catalog/${rel.rightTableId}`,
       );
@@ -113,12 +131,13 @@ export function LookupCard({
     try {
       await api("/api/semantic/relations", {
         method: "POST",
-        body: JSON.stringify({ action: "declare_lookup", id: modal.rel.id, displayColumns: picked }),
+        // tableId 让后端校验「确实是从多端表发起的声明」
+        body: JSON.stringify({ action: "declare_lookup", id: modal.rel.id, tableId: objectId, displayColumns: picked }),
       });
       toast.push({
         kind: "success",
         title: "已声明维度退化",
-        description: `查询用到 ${nameOf(modal.rel.leftTableId)}.${modal.rel.leftColumns[0]} 时，会自动带出 ${picked.join("、")}`,
+        description: `查询用到 ${nameOf(modal.rel.leftTableId)}.${formatCols(modal.rel.leftColumns)} 时，会自动带出 ${picked.join("、")}`,
       });
       setModal(null);
       await load();
@@ -153,6 +172,9 @@ export function LookupCard({
             <Sparkles className="h-3.5 w-3.5 text-violet-500" />
             维度退化
             {declared.length > 0 && <span className="badge-violet">{declared.length} 条已声明</span>}
+            {declared.length === 0 && declaredIncoming.length > 0 && (
+              <span className="badge-slate">{declaredIncoming.length} 条被引用</span>
+            )}
           </h3>
           <p className="mt-1 text-[11.5px] leading-relaxed text-slate-500">
             把「编码列」翻译成可读名称。声明后，查询用到该列时引擎会<b>自动</b>关联目标表并带出你选的列。
@@ -205,6 +227,36 @@ export function LookupCard({
             </div>
           )}
 
+          {/* ---- 被别的表引为维度退化（本表是「一」端，只读） ---- */}
+          {declaredIncoming.length > 0 && (
+            <div className="mb-4 space-y-2">
+              {declaredIncoming.map((r) => (
+                <div key={r.id} className="rounded-lg border border-slate-200 bg-slate-50/60 p-2.5">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[12px]">
+                    <span className="rounded bg-slate-500 px-1.5 py-0.5 text-[10px] font-medium text-white">被引用</span>
+                    <span className="font-mono text-slate-700">{nameOf(r.leftTableId)}.{formatCols(r.leftColumns)}</span>
+                    <ArrowRight className="h-3 w-3 text-slate-400" />
+                    <span className="font-mono text-slate-700">{nameOf(r.rightTableId)}.{formatCols(r.rightColumns)}</span>
+                    {!r.enabled && <span className="badge-slate">已停用（不生效）</span>}
+                  </div>
+                  <div className="mt-1.5 text-[11.5px] text-slate-600">
+                    {nameOf(r.leftTableId)} 用到上面这列时会自动 JOIN 本表，带出：
+                    {(r.displayColumns ?? []).length
+                      ? (r.displayColumns ?? []).map((c) => (
+                          <code key={c} className="mr-1 rounded bg-white px-1 py-0.5 font-mono text-[11px]">
+                            {c}
+                          </code>
+                        ))
+                      : "—"}
+                  </div>
+                  <p className="mt-1 text-[11px] text-slate-400">
+                    声明由「{nameOf(r.leftTableId)}」维护，请到那张表的「维度退化」里撤销或修改。
+                  </p>
+                </div>
+              ))}
+            </div>
+          )}
+
           {/* ---- 可声明的候选 ---- */}
           {candidates.length > 0 ? (
             <div>
@@ -231,14 +283,15 @@ export function LookupCard({
               </div>
             </div>
           ) : (
-            declared.length === 0 && (
+            declared.length === 0 &&
+            declaredIncoming.length === 0 && (
               <p className="rounded bg-slate-50 px-2.5 py-2 text-[11.5px] text-slate-500">
                 还没有可声明的关联。请先在「关联关系」里建好「多 → 一」方向的关联，再回到这里声明退化。
               </p>
             )
           )}
 
-          {relations.some((r) => r.enabled && !lookbackable(r) && r.role !== "lookup") && (
+          {relations.some((r) => r.enabled && !lookbackable(r) && r.role !== "lookup" && r.leftTableId === objectId) && (
             <p className="mt-2 flex items-start gap-1 text-[11px] text-amber-700">
               <Info className="mt-0.5 h-3 w-3 shrink-0" />
               部分关联因方向为「一 → 多」而不可声明：退化必须走「多 → 一」，否则会放大查询行数。
@@ -266,15 +319,16 @@ export function LookupCard({
           <div className="space-y-3">
             <div className="rounded bg-slate-50 px-2.5 py-2 text-[12px]">
               <div className="font-mono text-slate-700">
-                {nameOf(modal.rel.leftTableId)}.{formatCols(modal.rel.leftColumns)}
+                <span className="font-semibold">{nameOf(modal.rel.leftTableId)}</span>.{formatCols(modal.rel.leftColumns)}
                 <ArrowRight className="mx-1 inline h-3 w-3 text-slate-400" />
                 {nameOf(modal.rel.rightTableId)}.{formatCols(modal.rel.rightColumns)}
               </div>
+              <p className="mt-1 text-[11px] text-slate-500">左侧为「多」端，是这条退化的触发方</p>
             </div>
 
             <Field
               label="要自动带出的展示列"
-              hint={`从「${nameOf(modal.rel.rightTableId)}」中选择。声明后，查询用到左侧连接列时会自动 JOIN 该表并带出这些列。`}
+              hint={`从「${nameOf(modal.rel.rightTableId)}」中选择。声明后，任何查询用到 ${nameOf(modal.rel.leftTableId)} 上的 ${formatCols(modal.rel.leftColumns)} 列时，会自动 JOIN「${nameOf(modal.rel.rightTableId)}」并带出这些列。`}
             >
               <MultiSelect
                 value={picked}

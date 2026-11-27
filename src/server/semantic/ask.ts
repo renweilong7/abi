@@ -418,12 +418,14 @@ export async function ask(params: {
    *   - `unmatched`：问题里没匹配到任何字段的片段（代码算出，指出「可能缺什么」）
    *   - `answered`：本轮之前已答的澄清问答（否则每轮都会重复问同一个问题）
    *
-   * 澄清是有上限的：到 MAX_CLARIFY_ROUNDS 就必须往下走，避免用户被反复追问。
+   * 是否继续澄清**完全由模型决定**，不设轮次上限：
+   * 模型说「不够」就再问一轮（用户也可以不答、直接换个问法），
+   * 说「够了」就往下生成。轮次只用于轨迹展示，不参与控制。
    */
   // 已答问答来自 checkpoint（本轮作答已在上面补进去）；没有 checkpoint 时为空
   const answered = (checkpoint?.answered ?? []).filter((a) => a.answer);
   const clarifyRound = answered.length;
-  if (clarifyRound < MAX_CLARIFY_ROUNDS) {
+  {
     const judgeSpan = trace.start("clarify", "判断能否回答", {
       metrics: [
         { label: "候选表", value: String(ctx.tables.length) },
@@ -431,23 +433,33 @@ export async function ask(params: {
         { label: "已答澄清", value: clarifyRound ? `${clarifyRound} 轮` : "无" },
       ],
     });
-    const judgment = await judgeAnswerability({
-      question,
-      tables: ctx.tables,
-      unmatched: ctx.unmatchedTokens,
-      answered,
-      round: clarifyRound + 1,
-      maxRounds: MAX_CLARIFY_ROUNDS,
-      llm,
-    });
-    judgeSpan.tokens(judgment.tokens);
+    /**
+     * 判断器是**辅助**环节：模型输出不可靠（空正文、非 JSON、超时）时不能拖垮整轮问数。
+     * 失败一律当作「判定不了 → 放行继续生成」，由后续阶段自己的澄清/兜底负责。
+     * 过去这里裸调用，空响应会直接抛穿 ask()，连 run/message 都不落库。
+     */
+    let judgment: { result: Judgment; tokens: number } | null = null;
+    try {
+      judgment = await judgeAnswerability({
+        question,
+        tables: ctx.tables,
+        unmatched: ctx.unmatchedTokens,
+        answered,
+        round: clarifyRound + 1,
+        llm,
+      });
+    } catch (e) {
+      judgeSpan.end(`判断失败，按足够处理：${(e as Error).message}`, undefined, "warn");
+      contextSummary.notes.push(`可回答性判断失败，已跳过澄清：${(e as Error).message}`);
+    }
+    if (judgment) judgeSpan.tokens(judgment.tokens);
 
-    if (!judgment.result.sufficient && judgment.result.questions) {
+    if (judgment && !judgment.result.sufficient && judgment.result.questions) {
       const req = judgment.result.questions;
       judgeSpan.end(`不够回答：${judgment.result.missing?.join("、") || req.question}`, {
         metrics: [
           { label: "判定", value: "sufficient = false", tone: "warn" as const },
-          { label: "轮次", value: `${clarifyRound + 1} / ${MAX_CLARIFY_ROUNDS}` },
+          { label: "轮次", value: `第 ${clarifyRound + 1} 次追问` },
         ],
         sections: [
           { label: "缺失成分", value: judgment.result.missing?.join(" | ") || "（模型未说明）", tone: "warn" as const },
@@ -481,14 +493,15 @@ export async function ask(params: {
       });
     }
 
-    judgeSpan.end(
-      judgment.result.sufficient ? "足够回答，继续生成" : `已达 ${MAX_CLARIFY_ROUNDS} 轮上限，带着当前信息继续`,
-      { metrics: [{ label: "判定", value: judgment.result.sufficient ? "sufficient = true" : "达到上限" }],
-        sections: judgment.result.missing?.length ? [{ label: "仍缺（但继续）", value: judgment.result.missing.join("\n"), tone: "warn" as const }] : undefined },
-      judgment.result.sufficient ? "ok" : "warn",
-    );
-  } else {
-    trace.note("clarify", "已达澄清上限", `已进行 ${clarifyRound} 轮澄清，直接进入生成`, "warn");
+    // 判断失败时 span 已在 catch 里以 warn 收尾，这里不再重复 end
+    if (judgment) {
+      judgeSpan.end(
+        judgment.result.sufficient ? "足够回答，继续生成" : "判定不足但未给出澄清问题，继续生成",
+        { metrics: [{ label: "判定", value: judgment.result.sufficient ? "sufficient = true" : "sufficient = false（无问题）" }],
+          sections: judgment.result.missing?.length ? [{ label: "仍缺", value: judgment.result.missing.join(" | "), tone: "warn" as const }] : undefined },
+        judgment.result.sufficient ? "ok" : "warn",
+      );
+    }
   }
 
   // ---- LLM 生成
@@ -1671,14 +1684,6 @@ type ClarifyCheckpoint = {
   savedAt: number;
 };
 
-/**
- * 澄清最多几轮。
- *
- * 交由模型判断是否继续，但必须有硬上限：模型可以永远说「还不够」，
- * 用户会被反复追问。到上限后带着当前信息强行生成，并留下「仍缺什么」的提示。
- */
-const MAX_CLARIFY_ROUNDS = 3;
-
 /** checkpoint 有效期：超过则视为上一轮陈述已过时 */
 const CHECKPOINT_TTL_MS = 30 * 60_000;
 
@@ -1688,8 +1693,8 @@ async function judgeAnswerability(args: {
   tables: RetrievedContext["tables"];
   unmatched: string[];
   answered: { question: string; answer: string }[];
+  /** 第几次追问（仅用于 prompt 里的措辞，不参与控制） */
   round: number;
-  maxRounds: number;
   llm: LlmConfig;
 }): Promise<{ result: Judgment; tokens: number }> {
   const input: JudgeInput = {
@@ -1709,7 +1714,6 @@ async function judgeAnswerability(args: {
     unmatched: args.unmatched,
     answered: args.answered.filter((a) => a.answer),
     round: args.round,
-    maxRounds: args.maxRounds,
   };
   const r = await runTask(JUDGE_TASK, input, args.llm);
   return { result: normalizeJudgment(r.data, "问题中的部分信息无法对应到已有的表，请补充说明。"), tokens: r.usage.total };
@@ -1718,11 +1722,19 @@ async function judgeAnswerability(args: {
 /** 判断任务：把输入渲染成 prompt（候选表/列 + 未命中片段 + 已答问答） */
 const JUDGE_TASK: TaskSpec<JudgeInput, unknown> = {
   name: "judge-answerability",
+  /**
+   * 不设轮次上限，但要在 prompt 里提醒模型「什么时候该停」——
+   * 否则它可能为越来越细的细节（排序、小数位、含不含税）无限追问。
+   * 这不是硬约束，只是判断依据；最终仍由模型自己决定。
+   */
   system: (i) => {
-    const last = i.round >= i.maxRounds;
-    return last
-      ? `${JUDGE_SYSTEM}\n\n【重要】这是**最后一次**澄清机会（第 ${i.round}/${i.maxRounds} 轮）。如果信息仍然不足，也请只指出最关键的一个缺口；再不足系统将直接按现有信息生成。`
-      : `${JUDGE_SYSTEM}\n\n（这是第 ${i.round}/${i.maxRounds} 轮判断）`;
+    const roundHint =
+      i.round <= 1
+        ? ""
+        : `\n\n（这是第 ${i.round} 次判断）如果此前已经问过几轮，请确认新的缺口是否**真的会改变答案**：\n` +
+          `只有当缺失的信息会让结果完全不同（选错表、口径相反、时间范围不同）时才继续追问；\n` +
+          `像排序方式、小数精度、是否包含某类明细这类**细节不影响主要结论**，请直接判定 sufficient = true 继续生成。`;
+    return `${JUDGE_SYSTEM}${roundHint}`;
   },
   messages: (i) => {
     const tableLines = i.tables
@@ -1745,7 +1757,10 @@ const JUDGE_TASK: TaskSpec<JudgeInput, unknown> = {
     }
     return [{ role: "user", content: parts.join("\n") }];
   },
-  options: { json: true, timeoutMs: 30_000, maxTokens: 600 },
+  // 不限制 maxTokens：推理型模型会先花大量 token 内部推理再输出，
+  // 写死小上限（曾为 600）会在推理阶段就把预算耗尽，导致 content 为空、JSON 解析失败。
+  // 上限统一由「系统设置 → 模型管理」的 maxTokens 决定。
+  options: { json: true, timeoutMs: 30_000 },
 };
 
 /**

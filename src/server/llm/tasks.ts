@@ -47,8 +47,6 @@ export type TaskOptions = {
   json?: boolean;
   /** 超时毫秒 */
   timeoutMs?: number;
-  /** 覆盖模型配置里的 maxTokens */
-  maxTokens?: number;
 };
 
 /** 任务的执行结果：结构化产物 + 计量信息 */
@@ -81,7 +79,7 @@ export async function runTask<I, O>(
   const raw = await chat(
     llm,
     [{ role: "system", content: spec.system(input) }, ...spec.messages(input)],
-    { json: opts.json, timeoutMs: opts.timeoutMs, maxTokens: opts.maxTokens },
+    { json: opts.json, timeoutMs: opts.timeoutMs },
   );
   const data = spec.parse ? spec.parse(raw) : (extractJson<O>(raw.content) as O);
   return { data, model: raw.model, usage: raw.usage, raw: raw.content };

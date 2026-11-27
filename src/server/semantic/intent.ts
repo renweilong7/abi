@@ -73,7 +73,7 @@ const CLASSIFY_TASK: TaskSpec<ClassifyInput, { intent?: string; reason?: string 
   // 事实清单（可见表 / 指标）拼在 system 末尾，帮助模型区分「数据问题」和「闲聊」
   system: ({ facts }) => (facts ? `${CLASSIFY_SYSTEM}\n\n${facts}` : CLASSIFY_SYSTEM),
   messages: ({ recent }) => recent,
-  options: { json: true, timeoutMs: 15_000, maxTokens: 200 },
+  options: { json: true, timeoutMs: 15_000 },
 };
 
 export async function classifyQuestion(args: {
@@ -163,7 +163,7 @@ const CHITCHAT_TASK: TaskSpec<ChitchatInput, string> = {
   messages: ({ recent, question }) => [
     { role: "user", content: `${recent ? `最近对话：\n${recent}\n\n` : ""}${question}` },
   ],
-  options: { timeoutMs: 30_000, maxTokens: 300 },
+  options: { timeoutMs: 30_000 },
   // 去掉模型偶尔包上的 markdown 围栏；空回复视为失败，由调用方兜底
   parse: (raw) => {
     const text = raw.content.trim().replace(/^```[\s\S]*?```$/g, "").trim();
@@ -265,7 +265,7 @@ const META_TASK: TaskSpec<MetaInput, string> = {
   messages: ({ factLines, question }) => [
     { role: "user", content: `平台事实：\n${factLines}\n\n用户的问题：${question}` },
   ],
-  options: { timeoutMs: 30_000, maxTokens: 500 },
+  options: { timeoutMs: 30_000 },
   parse: (raw) => {
     const text = raw.content.trim();
     if (!text) throw new Error("模型返回空内容");

@@ -12,7 +12,14 @@ export type LlmConfig = {
   model: string;
   apiKey: string;
   temperature: number;
-  maxTokens: number;
+  /**
+   * 输出 token 上限。
+   *
+   * `null` = 不发送 max_tokens，由服务端决定上限（推荐）。
+   * 注意：推理型模型会先消耗 token 做内部推理，再输出正文；设得太小会让预算
+   * 在推理阶段就耗尽，返回 finish_reason=length 且 content 为空串。
+   */
+  maxTokens: number | null;
 };
 
 export type ChatResult = { content: string; usage: { prompt: number; completion: number; total: number }; model: string };
@@ -30,7 +37,7 @@ function envConfig(): LlmConfig | null {
     model,
     apiKey,
     temperature: 0,
-    maxTokens: Number(process.env.ABI_LLM_MAX_TOKENS ?? 2048),
+    maxTokens: process.env.ABI_LLM_MAX_TOKENS ? Number(process.env.ABI_LLM_MAX_TOKENS) : null,
   };
 }
 
@@ -42,7 +49,8 @@ function hydrate(row: typeof modelConfigs.$inferSelect): LlmConfig {
     model: row.model,
     apiKey: decrypt(row.apiKey),
     temperature: row.temperature,
-    maxTokens: row.maxTokens,
+    // 库里存 0 表示「不限制」；历史默认值 2048 保留为显式上限
+    maxTokens: row.maxTokens > 0 ? row.maxTokens : null,
   };
 }
 
@@ -100,7 +108,9 @@ export async function chat(
         model: cfg.model,
         messages,
         temperature: cfg.temperature,
-        max_tokens: opts.maxTokens ?? cfg.maxTokens,
+        // 上限为空时**不带这个字段**，把输出长度交给服务端默认值决定。
+        // 传一个小值会截断推理型模型的推理过程，导致 content 为空。
+        ...(opts.maxTokens ?? cfg.maxTokens ? { max_tokens: opts.maxTokens ?? cfg.maxTokens } : {}),
         ...(opts.json ? { response_format: { type: "json_object" } } : {}),
       }),
       signal: controller.signal,
@@ -117,6 +127,16 @@ export async function chat(
     };
     if (data.error) throw new Error(data.error.message ?? "模型接口返回错误");
     const content = data.choices?.[0]?.message?.content ?? "";
+    /**
+     * finish_reason=length 且正文为空：模型把预算全花在内部推理上，没输出任何内容。
+     *
+     * 不在这里报「模型未返回 JSON」——那个错误会把人引向解析器的方向，
+     * 而真因是输出预算（或服务端生成被截断）。给出可操作的提示。
+     */
+    const finish = data.choices?.[0]?.finish_reason;
+    if (!content.trim() && finish === "length") {
+      throw new Error("模型输出被截断（推理过程耗尽了输出预算），请重试或调大模型的最大输出 token");
+    }
     return {
       content,
       model: data.model ?? cfg.model,
