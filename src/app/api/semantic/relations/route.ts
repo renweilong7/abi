@@ -38,6 +38,10 @@ type RelBody = {
   conditions?: RelationCondition[];
   joinType?: "left" | "inner";
   cardinality?: "many_to_one" | "one_to_one" | "one_to_many" | "many_to_many";
+  /** join=纯连接；lookup=维度退化（引擎自动展开，带出 displayColumns） */
+  role?: "join" | "lookup";
+  /** lookup 时自动带出的展示列（右表上的列名） */
+  displayColumns?: string[];
   enabled?: boolean;
   description?: string;
   datasourceId?: string;
@@ -192,6 +196,19 @@ export async function POST(req: NextRequest) {
         return fail(409, `${rightLabel} 与 ${leftLabel} 之间已经配置过关联关系`);
       }
 
+      /**
+       * 维度退化的配置校验（设计文档 §6.3）：
+       * 展示列若直接拼进宽表，必须是右表上真实存在的列。
+       */
+      const role = body.role === "lookup" ? "lookup" : "join";
+      const displayColumns = role === "lookup" ? Array.from(new Set(body.displayColumns ?? [])).filter(Boolean) : [];
+      if (role === "lookup") {
+        if (displayColumns.length === 0) return fail(400, "维度退化需要至少指定一个展示列");
+        const rightCols = await db.select({ name: columns.name }).from(columns).where(eq(columns.objectId, rightTableId));
+        const have = new Set(rightCols.map((c) => c.name));
+        const missing = displayColumns.filter((c) => !have.has(c));
+        if (missing.length) return fail(400, `右表没有这些列：${missing.join("、")}`);
+      }
       const id = newId("rel");
       await db.insert(semanticRelations).values({
         id,
@@ -201,7 +218,15 @@ export async function POST(req: NextRequest) {
         rightTableId,
         rightColumn: serializeCols(rightCols),
         joinType: body.joinType === "inner" ? "inner" : "left",
-        cardinality: body.cardinality && CARDINALITY.has(body.cardinality) ? body.cardinality : "many_to_one",
+        // lookup 强制「多→一」：方向反了会放大行数、影响聚合结果
+        cardinality:
+          role === "lookup"
+            ? "many_to_one"
+            : body.cardinality && CARDINALITY.has(body.cardinality)
+              ? body.cardinality
+              : "many_to_one",
+        role,
+        displayColumns: JSON.stringify(displayColumns),
         enabled: 1,
         source: "manual",
         constraintName: "",

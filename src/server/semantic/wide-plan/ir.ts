@@ -89,6 +89,13 @@ export type GraphEdge = {
   conditions: RelationCondition[];
   joinType: "left" | "inner";
   cardinality: "many_to_one" | "one_to_one" | "one_to_many" | "many_to_many";
+  /**
+   * 维度退化：`lookup` 的边在 IR 用到多端连接列时被**自动展开**，
+   * 把一端表接进来并带出 `displayColumns`（设计文档 §6.3）。
+   */
+  role?: "join" | "lookup";
+  /** lookup 时自动带出的展示列（一端表上的列名） */
+  displayColumns?: string[];
 };
 
 /** 引擎能看到的表世界：物理表名 → 可用列 / 所属库 */

@@ -754,5 +754,106 @@ test("兼容字段 sql/columns 等于第一个结果集", () => {
   assert.deepEqual(r.columns, r.parts[0].columns);
 });
 
+/* ================================================================ 维度退化 */
+
+console.log("\n[维度退化 lookup：自动展开]");
+
+const LK = (o: { left: string; lcols: string[]; right: string; rcols: string[]; display: string[] }): GraphEdge => ({
+  id: `lk-${o.left}-${o.right}`,
+  leftTable: o.left,
+  leftColumns: o.lcols,
+  rightTable: o.right,
+  rightColumns: o.rcols,
+  conditions: [],
+  joinType: "left",
+  cardinality: "many_to_one",
+  role: "lookup",
+  displayColumns: o.display,
+});
+
+test("配了 lookup，IR 未声明目标表 → 自动 JOIN 并带出展示列", () => {
+  const r = runWideEngine({
+    rawPlan: { base: "o", refs: [{ ref: "o", table: "orders", columns: ["id", "user_id", "amount"] }] },
+    edges: [LK({ left: "orders", lcols: ["user_id"], right: "users", rcols: ["id"], display: ["user_name"] })],
+    world: world({ orders: ["id", "user_id", "amount"], users: ["id", "user_name"] }),
+    dialect: "mysql",
+  });
+  assert.equal(r.ok, true);
+  if (!r.ok) return;
+  assert.deepEqual(r.parts[0].involved, ["orders", "users"]);
+  assert.ok(r.parts[0].columns.some((c) => c.alias === "users_user_name"), "应带出 users_user_name");
+  assert.equal(r.lookupTriggers.length, 1);
+  assert.equal(r.lookupTriggers[0].fromColumn, "user_id");
+  assert.match(r.parts[0].sql, /LEFT JOIN/i);
+});
+
+test("展示列命名统一为「表名_列名」，两张 lookup 表同名列不冲突", () => {
+  const r = runWideEngine({
+    rawPlan: { base: "o", refs: [{ ref: "o", table: "orders", columns: ["id", "user_id", "node_code"] }] },
+    edges: [
+      LK({ left: "orders", lcols: ["user_id"], right: "users", rcols: ["id"], display: ["name"] }),
+      LK({ left: "orders", lcols: ["node_code"], right: "nodes", rcols: ["code"], display: ["name"] }),
+    ],
+    world: world({ orders: ["id", "user_id", "node_code"], users: ["id", "name"], nodes: ["code", "name"] }),
+    dialect: "mysql",
+  });
+  assert.equal(r.ok, true);
+  if (!r.ok) return;
+  const aliases = r.parts[0].columns.map((c) => c.alias).sort();
+  assert.deepEqual(aliases.filter((a) => a.endsWith("name")), ["nodes_name", "users_name"]);
+});
+
+test("role=join（非 lookup）→ 不自动展开", () => {
+  const r = runWideEngine({
+    rawPlan: { base: "o", refs: [{ ref: "o", table: "orders", columns: ["id", "user_id"] }] },
+    edges: [E("orders", ["user_id"], "users", ["id"])],
+    world: world({ orders: ["id", "user_id"], users: ["id", "user_name"] }),
+    dialect: "mysql",
+  });
+  assert.equal(r.ok, true);
+  if (!r.ok) return;
+  assert.deepEqual(r.parts[0].involved, ["orders"]);
+  assert.equal(r.lookupTriggers.length, 0);
+});
+
+test("IR 没用连接列 → 不展开（按需触发）", () => {
+  const r = runWideEngine({
+    rawPlan: { base: "o", refs: [{ ref: "o", table: "orders", columns: ["id", "amount"] }] },
+    edges: [LK({ left: "orders", lcols: ["user_id"], right: "users", rcols: ["id"], display: ["user_name"] })],
+    world: world({ orders: ["id", "amount", "user_id"], users: ["id", "user_name"] }),
+    dialect: "mysql",
+  });
+  assert.equal(r.ok, true);
+  if (!r.ok) return;
+  assert.equal(r.lookupTriggers.length, 0);
+});
+
+test("展示列不存在 → 报 column_not_found，不静默忽略", () => {
+  const r = runWideEngine({
+    rawPlan: { base: "o", refs: [{ ref: "o", table: "orders", columns: ["id", "user_id"] }] },
+    edges: [LK({ left: "orders", lcols: ["user_id"], right: "users", rcols: ["id"], display: ["nope"] })],
+    world: world({ orders: ["id", "user_id"], users: ["id", "user_name"] }),
+    dialect: "mysql",
+  });
+  assert.equal(r.ok, false);
+  assert.equal(!r.ok && r.code, "column_not_found");
+});
+
+test("只展开 1 层：被接进来的表不再触发的它的 lookup", () => {
+  const r = runWideEngine({
+    rawPlan: { base: "o", refs: [{ ref: "o", table: "orders", columns: ["id", "user_id"] }] },
+    edges: [
+      LK({ left: "orders", lcols: ["user_id"], right: "users", rcols: ["id"], display: ["user_name", "region_id"] }),
+      // users.region_id → regions：若不限层会继续展开
+      LK({ left: "users", lcols: ["region_id"], right: "regions", rcols: ["id"], display: ["region_name"] }),
+    ],
+    world: world({ orders: ["id", "user_id"], users: ["id", "user_name", "region_id"], regions: ["id", "region_name"] }),
+    dialect: "mysql",
+  });
+  assert.equal(r.ok, true);
+  if (!r.ok) return;
+  assert.deepEqual(r.parts[0].involved, ["orders", "users"], "不应递归展开到 regions");
+});
+
 console.log(`\n全部${failed === 0 ? "通过" : "结束"}：${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);

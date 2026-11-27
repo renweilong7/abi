@@ -196,6 +196,8 @@ export const DDL: string[] = [
     source TEXT NOT NULL DEFAULT 'manual',
     constraint_name TEXT NOT NULL DEFAULT '',
     conditions TEXT NOT NULL DEFAULT '[]',
+    role TEXT NOT NULL DEFAULT 'join',
+    display_columns TEXT NOT NULL DEFAULT '[]',
     description TEXT NOT NULL DEFAULT '',
     created_by TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL DEFAULT (unixepoch()),

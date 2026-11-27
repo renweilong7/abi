@@ -29,6 +29,9 @@ const COLUMNS: { table: string; column: string; ddl: string }[] = [
   { table: "semantic_relations", column: "source", ddl: "ALTER TABLE semantic_relations ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'" },
   { table: "semantic_relations", column: "constraint_name", ddl: "ALTER TABLE semantic_relations ADD COLUMN constraint_name TEXT NOT NULL DEFAULT ''" },
   { table: "semantic_relations", column: "conditions", ddl: "ALTER TABLE semantic_relations ADD COLUMN conditions TEXT NOT NULL DEFAULT '[]'" },
+  // 维度退化：role=lookup 的关系会被引擎自动展开，display_columns 是带出的展示列
+  { table: "semantic_relations", column: "role", ddl: "ALTER TABLE semantic_relations ADD COLUMN role TEXT NOT NULL DEFAULT 'join'" },
+  { table: "semantic_relations", column: "display_columns", ddl: "ALTER TABLE semantic_relations ADD COLUMN display_columns TEXT NOT NULL DEFAULT '[]'" },
   { table: "semantic_relations", column: "description", ddl: "ALTER TABLE semantic_relations ADD COLUMN description TEXT NOT NULL DEFAULT ''" },
   { table: "semantic_relations", column: "created_by", ddl: "ALTER TABLE semantic_relations ADD COLUMN created_by TEXT NOT NULL DEFAULT ''" },
   { table: "semantic_relations", column: "created_at", ddl: "ALTER TABLE semantic_relations ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0" },

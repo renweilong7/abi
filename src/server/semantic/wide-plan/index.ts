@@ -17,6 +17,7 @@ import {
   type WidePlan,
 } from "./ir";
 import { assemble, detectFanout, type PathStep } from "./graph";
+import { planLookups, type LookupTrigger } from "./lookup";
 import { buildWideSql, type WideColumn } from "./sql";
 
 export type WideGrain = {
@@ -51,6 +52,11 @@ export type WideSuccess = {
    * 每一步是怎么找到的、用了哪条边、ON 上加了什么条件。
    */
   path: WidePathStep[];
+  /**
+   * 维度退化的展开记录：哪些列触发了展开、接进了哪张表、带出了哪些列。
+   * 轨迹里据此标注「这列是自动带出来的」，排查「这列哪来的」时用。
+   */
+  lookupTriggers: LookupTrigger[];
 };
 
 
@@ -122,8 +128,15 @@ export function runWideEngine(args: {
   if (!against.ok) return against;
   const plan: WidePlan = against.plan;
 
+  // ---- 2.5 维度退化：IR 用到了 lookup 连接列 → 自动把一端表接进来并带出展示列
+  const { plan: expandedPlan, triggers: lookupTriggers, error: lookupError } = expandLookups(plan, edges, world);
+  if (lookupError) {
+    return { ok: false, code: "column_not_found", detail: lookupError };
+  }
+  const plan2 = expandedPlan;
+
   // ---- 3. 图上寻路（自动补桥接表）
-  const assembled = assemble(plan, edges);
+  const assembled = assemble(plan2, edges);
   if (!assembled.ok) return assembled;
   const { steps, bridges } = assembled.plan;
 
@@ -138,7 +151,7 @@ export function runWideEngine(args: {
   }
 
   // ---- 5. 扇出检测：≥2 个多端事实表共享维度 → 拒绝
-  const fan = detectFanout(plan, steps);
+  const fan = detectFanout(plan2, steps);
   if (fan.fanout) {
     return {
       ok: false,
@@ -151,14 +164,16 @@ export function runWideEngine(args: {
   }
 
   // ---- 6. 生成 SQL（主结果集：base + 所有能连上的 ref）
-  const built = buildWideSql({ plan, steps, bridges, schemas: world.schemas }, dialect);
+  // 退化接进来的表：其列统一用「表名_列名」命名
+  const lookupTables = new Set(lookupTriggers.map((t) => t.toTable.toLowerCase()));
+  const built = buildWideSql({ plan: plan2, steps, bridges, schemas: world.schemas, lookupTables }, dialect);
   const first: WidePart = {
-    base: plan.base,
+    base: plan2.base,
     sql: built.sql,
     columns: built.columns,
-    grain: describeGrain(plan, steps, built.columns),
+    grain: describeGrain(plan2, steps, built.columns),
     bridges,
-    involved: describeInvolved(plan, steps),
+    involved: describeInvolved(plan2, steps),
     path: describePath(steps, new Set(bridges.map((b) => b.toLowerCase()))),
   };
 
@@ -200,7 +215,59 @@ export function runWideEngine(args: {
     involved: first.involved,
     path: first.path,
     parts,
+    lookupTriggers,
   };
+}
+
+/**
+ * 把 IR 按维度退化展开：为每个命中的 lookup 边追加一个 ref，
+ * 并把展示列并入该 ref 的 columns（引擎随后正常 JOIN 它们）。
+ */
+function expandLookups(
+  plan: WidePlan,
+  edges: GraphEdge[],
+  world: TableWorld,
+): { plan: WidePlan; triggers: LookupTrigger[]; error?: string } {
+  const lookups = edges
+    .filter((e) => e.role === "lookup" && (e.displayColumns?.length ?? 0) > 0)
+    .map((e) => ({
+      fromTable: e.leftTable,
+      fromColumns: e.leftColumns,
+      toTable: e.rightTable,
+      toColumns: e.rightColumns,
+      displayColumns: e.displayColumns ?? [],
+      conditions: e.conditions.map((c) => ({ column: c.column, op: c.op, values: c.values, side: c.side })),
+    }));
+  if (lookups.length === 0) return { plan, triggers: [] };
+
+  const { triggers, error } = planLookups({
+    refs: plan.refs.map((r) => ({ table: r.table, columns: r.columns })),
+    lookups,
+    world: world.columns,
+  });
+  if (error) return { plan, triggers: [], error };
+  if (triggers.length === 0) return { plan, triggers: [] };
+
+  /** 追加 ref：同一张目标表只加一次，展示列合并进去 */
+  const refs = plan.refs.map((r) => ({ ...r, columns: [...r.columns] }));
+  const byTable = new Map(refs.map((r) => [r.table.toLowerCase(), r]));
+  for (const t of triggers) {
+    const key = t.toTable.toLowerCase();
+    let ref = byTable.get(key);
+    if (!ref) {
+      // ref 名用表名（小写），避免与 IR 里的 ref 重名
+      let name = key;
+      let n = 1;
+      while (refs.some((r) => r.ref === name)) name = `${key}${++n}`;
+      ref = { ref: name, table: t.toTable, columns: [] };
+      refs.push(ref);
+      byTable.set(key, ref);
+    }
+    for (const c of t.columns) {
+      if (!ref.columns.includes(c.column)) ref.columns.push(c.column);
+    }
+  }
+  return { plan: { base: plan.base, refs }, triggers };
 }
 
 /** 把寻路结果翻译成可读的 JOIN 步骤（方向已按 from → to 归一） */

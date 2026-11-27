@@ -305,6 +305,21 @@ export const semanticRelations = sqliteTable(
      * 只允许「列 op 字面量」的结构化条件，不接受自由 SQL，见 govern/relation-conditions.ts
      */
     conditions: text("conditions").notNull().default("[]"),
+    /**
+     * 关系用途：
+     *   - join   ：纯连接。只有 IR 显式声明了两端表时才会被用来 JOIN
+     *   - lookup ：**维度退化**。IR 用到「多端」的那个连接列时，引擎**自动**把一端表
+     *              接进来，并带出 displayColumns 里的列（如 order.user_id → user.user_name）
+     *
+     * lookup 强制 many_to_one（配置阶段校验）：否则会放大行数、影响聚合结果。
+     * 退化只展开 1 层，不递归。
+     */
+    role: text("role").notNull().default("join"), // join | lookup
+    /**
+     * lookup 时可自动带出的展示列（JSON string[]），必须是 rightColumn 所在表上的列，
+     * 且真实存在、已启用。展开后的列名统一为「表名_列名」，避免多张 lookup 表同名冲突。
+     */
+    displayColumns: text("display_columns").notNull().default("[]"),
     description: text("description").notNull().default(""),
     createdBy: text("created_by").notNull().default(""),
     createdAt: integer("created_at").notNull().default(now),

@@ -1897,6 +1897,9 @@ async function loadGraphEdges(dsId: string): Promise<GraphEdge[]> {
       conditions: parseConditions(r.conditions),
       joinType: r.joinType === "inner" ? "inner" : "left",
       cardinality: r.cardinality as GraphEdge["cardinality"],
+      // 维度退化：lookup 边由引擎自动展开（设计文档 §6.3）
+      role: r.role === "lookup" ? "lookup" : "join",
+      displayColumns: parseJson<string[]>(r.displayColumns, []),
     });
   }
   return out;
@@ -2161,6 +2164,19 @@ async function planWide(args: {
           columns: ["别名", "来源", "原列"],
           rows: wide.columns.map((c) => [c.alias, c.table, c.column]),
         },
+        // 维度退化：这一列是怎么自动带出来的（排查「这列哪来的」）
+        ...(wide.lookupTriggers.length
+          ? [{
+              label: "维度退化（自动展开）",
+              columns: ["触发列", "接进表", "带出的列"],
+              rows: wide.lookupTriggers.map((t) => [
+                `${t.fromTable}.${t.fromColumn}`,
+                t.toTable,
+                t.columns.map((c) => c.alias).join("、"),
+              ]),
+              note: "这些列由治理配置的 lookup 关系自动带出，不在 IR 的声明里",
+            }]
+          : []),
         // 多结果集：让用户看出「为什么会拆开」
         ...(wide.parts.length > 1
           ? [{
@@ -2189,7 +2205,10 @@ async function planWide(args: {
       ],
     },
   );
-  args.notice(`宽表：${wide.involved.join(" + ")}`);
+  args.notice(
+    `宽表：${wide.involved.join(" + ")}` +
+      (wide.lookupTriggers.length ? `（退化展开 ${wide.lookupTriggers.map((t) => `${t.fromTable}.${t.fromColumn}→${t.toTable}`).join("、")}）` : ""),
+  );
 
   /**
    * 拉宽完成即终点。
@@ -2200,7 +2219,10 @@ async function planWide(args: {
    * 宽表 CTE 的包装从 `WITH w AS (...)` 改为「w 作为内联子查询」难以保证可读性，
    * 因此这里保留 CTE 形式，并把主体查询固定为 `SELECT * FROM w`。
    */
-  args.notice(`宽表：${wide.involved.join(" + ")}`);
+  args.notice(
+    `宽表：${wide.involved.join(" + ")}` +
+      (wide.lookupTriggers.length ? `（退化展开 ${wide.lookupTriggers.map((t) => `${t.fromTable}.${t.fromColumn}→${t.toTable}`).join("、")}）` : ""),
+  );
 
   /**
    * 多结果集：引擎按连通性拆出了多组，每组各自成一条完整 SQL。

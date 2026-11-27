@@ -38,6 +38,11 @@ export type BuildInput = {
   bridges: string[];
   /** 物理表名(小写) → 所属库；缺省则用裸表名 */
   schemas?: Map<string, string>;
+  /**
+   * 由维度退化（lookup）自动接进来的表（物理表名小写）。
+   * 来自这些表的列统一用「表名_列名」命名，便于辨识（设计文档 §6.3）。
+   */
+  lookupTables?: Set<string>;
 };
 
 export type BuildOutput = {
@@ -111,7 +116,9 @@ function tableSource(ref: Ref, alias: string, dialect: Dialect, schema = ""): st
  * 宽表列名：同名列冲突时加 ref 前缀。
  * 例：买家/卖家都是 user，都取 id → buyer_id / seller_id
  */
-export function nameColumns(cols: { ref: string; table: string; column: string }[]): WideColumn[] {
+export function nameColumns(
+  cols: { ref: string; table: string; column: string; lookup?: boolean }[],
+): WideColumn[] {
   const counts = new Map<string, number>();
   for (const c of cols) counts.set(c.column, (counts.get(c.column) ?? 0) + 1);
 
@@ -121,7 +128,16 @@ export function nameColumns(cols: { ref: string; table: string; column: string }
 
   const used = new Set<string>();
   return cols.map((c) => {
-    const base = counts.get(c.column)! > 1 ? `${prefixOf(c)}_${c.column}` : c.column;
+    /**
+     * 维度退化带出的列**统一**用「表名_列名」，不看是否冲突：
+     * 这些列是自动加进来的，用户需要一眼看出它来自哪张 lookup 表
+     * （设计文档 §6.3）。普通列仍沿用「冲突才加前缀」的旧规则。
+     */
+    const base = c.lookup
+      ? `${c.table.toLowerCase()}_${c.column}`.replace(/[^\w\u4e00-\u9fa5]/g, "_")
+      : counts.get(c.column)! > 1
+        ? `${prefixOf(c)}_${c.column}`
+        : c.column;
     let final = base;
     let n = 1;
     while (used.has(final)) final = `${base}_${++n}`;
@@ -174,9 +190,11 @@ export function buildWideSql(input: BuildInput, dialect: Dialect): BuildOutput {
   };
 
   // ---- SELECT：ref 声明的列
-  const wanted: { ref: string; table: string; column: string }[] = [];
+  const lookupTables = input.lookupTables ?? new Set<string>();
+  const wanted: { ref: string; table: string; column: string; lookup?: boolean }[] = [];
   for (const r of plan.refs) {
-    for (const c of r.columns) wanted.push({ ref: r.ref, table: r.table, column: c });
+    const isLookup = lookupTables.has(r.table.toLowerCase());
+    for (const c of r.columns) wanted.push({ ref: r.ref, table: r.table, column: c, lookup: isLookup });
   }
 
   /**
