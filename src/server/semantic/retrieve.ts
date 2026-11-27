@@ -33,7 +33,9 @@ export type MatchReason =
   | { kind: "sample"; text: string; token: string; strength: number }
   | { kind: "comment"; text: string; token: string; strength: number }
   | { kind: "tag"; text: string; token: string; strength: number; domain: string }
-  | { kind: "tableName"; text: string; token: string; strength: number };
+  | { kind: "tableName"; text: string; token: string; strength: number }
+  /** 用户已确认使用此表（来自澄清作答，不是检索命中） */
+  | { kind: "confirmed"; text: string; token: string; strength: number };
 
 export type ColumnContext = {
   name: string;
@@ -66,6 +68,15 @@ export type TableContext = {
   score: number;
   /** 该表为什么被召回 */
   matchedBy: MatchReason[];
+  /** 用户在澄清里明确选择了这张表（会加分，并在 prompt 里标注为「★用户已确认」） */
+  confirmed?: boolean;
+  /**
+   * 列级权限处理结果（只用于解释性展示）：
+   *   masked  — 允许查询但会被遮蔽
+   *   denied  — 直接被移除，不进入下游任何环节
+   */
+  maskedColumns?: string[];
+  deniedColumns?: string[];
 };
 
 export type MetricContext = {
@@ -114,6 +125,32 @@ export type RetrievedContext = {
    * 只看"顶点表与第二名差多少"，是否澄清由模型拿到 DDL 后自己判断。
    */
   confidence: "high" | "medium" | "low";
+  /**
+   * 全部候选表的打分明细（含未入选的），**只用于解释性展示**（执行轨迹）。
+   * 下游模型只读 `tables`，不会看到这个字段。
+   */
+  candidates?: TableCandidate[];
+};
+
+/** 候选表打分快照：解释"为什么这张表被召回/落选" */
+export type TableCandidate = {
+  id: string;
+  name: string;
+  displayName: string;
+  score: number;
+  /** 命中列数 / 启用列数 */
+  hitColumns: number;
+  totalColumns: number;
+  certified: boolean;
+  /** 分数构成：一眼看出这 3.4 分是"列命中"还是"会话沿用"挣来的 */
+  parts: { columnHits: number; tableName: number; domain: number; certified: number; pinned: number; popularity: number };
+  matchedBy: MatchReason[];
+};
+
+/** 检索过程的统计信息，只喂给轨迹，不参与召回计算 */
+export type RecallStats = {
+  /** 沿用给轨迹的键值对（表数、词典规模、命中数 …） */
+  metrics: { label: string; value: string; tone?: "default" | "muted" | "warn" | "error" | "success" }[];
 };
 
 /**
@@ -130,6 +167,8 @@ export async function retrieveContext(params: {
   maxTables?: number;
   /** 会话已有上下文，多轮追问时沿用上一轮的表 */
   pinned?: { tableIds?: string[]; metricIds?: string[] };
+  /** 可选的统计回调：用来在执行轨迹里展示检索的输入与规模 */
+  stats?: (s: RecallStats) => void;
 }): Promise<RetrievedContext> {
   const { question, datasourceId, plan } = params;
   const maxTables = params.maxTables ?? 6;
@@ -290,12 +329,16 @@ export async function retrieveContext(params: {
   const TOP_FIELD_HITS = 4;
   const tableScores = new Map<string, number>();
   const tableReasons = new Map<string, MatchReason[]>();
+  /** 分数构成（只供解释性展示） */
+  const tableParts = new Map<string, TableCandidate["parts"]>();
   for (const o of eligible) {
     const reasons: MatchReason[] = [];
+    const parts: TableCandidate["parts"] = { columnHits: 0, tableName: 0, domain: 0, certified: 0, pinned: 0, popularity: 0 };
     let score = 0;
 
     for (const h of tableHits.get(o.id) ?? []) {
       score += h.entry.weight * h.strength;
+      parts.tableName += h.entry.weight * h.strength;
       reasons.push({ kind: "tableName", text: h.entry.term, token: h.token, strength: h.strength });
     }
 
@@ -306,6 +349,7 @@ export async function retrieveContext(params: {
       .slice(0, TOP_FIELD_HITS);
     for (const x of objColScores) {
       score += x.score;
+      parts.columnHits += x.score;
       reasons.push(...(columnReasons.get(x.id) ?? []));
     }
 
@@ -322,15 +366,27 @@ export async function retrieveContext(params: {
     const hitDomains = Array.from(objDomains).filter((d) => question.toLowerCase().includes(d.toLowerCase()));
     if (hitDomains.length > 0) {
       score += TABLE_DOMAIN_BONUS;
+      parts.domain = TABLE_DOMAIN_BONUS;
       for (const d of hitDomains) reasons.push({ kind: "tag", text: d, token: d, strength: 1, domain: d });
     }
 
-    if (o.certified) score += 0.5;
-    if (pinnedTableIds.has(o.id)) score += 2.5;
-    if (o.popularity) score += Math.min(o.popularity / 50, 0.6);
+    if (o.certified) {
+      score += 0.5;
+      parts.certified = 0.5;
+    }
+    if (pinnedTableIds.has(o.id)) {
+      score += 2.5;
+      parts.pinned = 2.5;
+    }
+    if (o.popularity) {
+      const pop = Math.min(o.popularity / 50, 0.6);
+      score += pop;
+      parts.popularity = pop;
+    }
 
     tableScores.set(o.id, score);
     tableReasons.set(o.id, reasons);
+    tableParts.set(o.id, parts);
   }
 
   /* ---------------------------------------------------------------- TopN 筛选 */
@@ -350,6 +406,18 @@ export async function retrieveContext(params: {
   const ranked = eligible
     .map((o) => ({ o, s: tableScores.get(o.id) ?? 0 }))
     .sort((a, b) => b.s - a.s);
+
+  // 检索过程的规模统计：只给轨迹用（治理人员据此判断"是词典不够还是打分不正"）
+  params.stats?.({
+    metrics: [
+      { label: "可见表", value: `${visible.length} / ${allObjects.length} 张` },
+      { label: "纳入问数", value: `${eligible.length} 张${excluded > 0 ? `（排除 ${excluded} 张）` : ""}` },
+      { label: "参与词条", value: `${lexicon.length} 条` },
+      { label: "问题命中", value: `${hits.length} 次（整词 ${hits.filter((h) => h.match === "exact").length} / 部分 ${hits.filter((h) => h.match === "partial").length}）` },
+      { label: "命中列", value: `${Array.from(columnScores.values()).filter((s) => s > 0).length} 列` },
+      { label: "TopN", value: `${maxTables} 张` },
+    ],
+  });
 
   // 有分的表先取，然后补上指标表；总量受 TopN 约束
   const selectedMap = new Map<string, typeof eligible[number]>();
@@ -480,6 +548,19 @@ export async function retrieveContext(params: {
     metricTableId.set(m.id, st ? tables.find((t) => t.id === st.objectId)?.id ?? null : null);
   }
 
+  // 全部候选的打分快照（含落选的），供轨迹解释"为什么是这几张表"
+  const candidates: TableCandidate[] = ranked.map(({ o, s }) => ({
+    id: o.id,
+    name: o.name,
+    displayName: o.displayName,
+    score: s,
+    hitColumns: allObjCols(o.id).filter((c) => (columnScores.get(c.id) ?? 0) > 0).length,
+    totalColumns: allObjCols(o.id).length,
+    certified: o.certified === 1,
+    parts: tableParts.get(o.id) ?? { columnHits: 0, tableName: 0, domain: 0, certified: 0, pinned: 0, popularity: 0 },
+    matchedBy: tableReasons.get(o.id) ?? [],
+  }));
+
   return {
     datasourceId,
     datasourceName: params.datasourceName,
@@ -487,6 +568,7 @@ export async function retrieveContext(params: {
     tables,
     notes,
     confidence,
+    candidates,
   };
 }
 

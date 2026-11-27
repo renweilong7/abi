@@ -413,9 +413,19 @@ export const messages = sqliteTable(
     content: text("content").notNull(),
     /** assistant 消息附带的问数结果（JSON AskResult） */
     payload: text("payload").notNull().default("{}"),
+    /**
+     * 展示用的秒级时间戳。
+     * 注意：一次问数里 user / assistant 可能在同一秒写入，
+     * 所以**排序必须再带 seq**，不能只按 createdAt。
+     */
     createdAt: integer("created_at").notNull().default(now),
+    /**
+     * 会话内的写入序号（单调递增）。
+     * 用于同一秒内多条消息的稳定排序 —— 老数据为 0，排序时回落 createdAt + 插入顺序。
+     */
+    seq: integer("seq").notNull().default(0),
   },
-  (t) => [index("msg_conv_idx").on(t.conversationId, t.createdAt)],
+  (t) => [index("msg_conv_idx").on(t.conversationId, t.seq, t.createdAt)],
 );
 
 /** 每一次问数的运行记录，用于审计、回放和“热门问题” */
@@ -471,6 +481,24 @@ export type ColumnRule = {
   column: string;
   action: "mask" | "deny";
 };
+
+/* ------------------------------------------------------------------ 系统配置 */
+
+/**
+ * 平台级键值配置（结构化 JSON 值）。
+ *
+ * 用于「运行期可调、无需改代码」的开关与阈值，例如检索 TopN。
+ * 读路径带进程内缓存，写路径负责失效。
+ */
+export const appSettings = sqliteTable("app_settings", {
+  key: text("key").primaryKey(),
+  /** JSON 值 */
+  value: text("value").notNull(),
+  updatedBy: text("updated_by").notNull().default(""),
+  updatedAt: integer("updated_at").notNull().default(now),
+});
+
+export type AppSetting = typeof appSettings.$inferSelect;
 
 export type User = typeof users.$inferSelect;
 export type Datasource = typeof datasources.$inferSelect;

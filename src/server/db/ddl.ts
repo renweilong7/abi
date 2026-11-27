@@ -255,9 +255,10 @@ export const DDL: string[] = [
     role TEXT NOT NULL,
     content TEXT NOT NULL,
     payload TEXT NOT NULL DEFAULT '{}',
-    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    seq INTEGER NOT NULL DEFAULT 0
   )`,
-  `CREATE INDEX IF NOT EXISTS msg_conv_idx ON messages(conversation_id, created_at)`,
+  `CREATE INDEX IF NOT EXISTS msg_conv_idx ON messages(conversation_id, seq, created_at)`,
   `CREATE TABLE IF NOT EXISTS query_runs (
     id TEXT PRIMARY KEY,
     conversation_id TEXT,
@@ -287,6 +288,12 @@ export const DDL: string[] = [
     created_at INTEGER NOT NULL DEFAULT (unixepoch())
   )`,
   `CREATE INDEX IF NOT EXISTS audit_time_idx ON audit_logs(created_at)`,
+  `CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL DEFAULT '{}',
+    updated_by TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+  )`,
 ];
 
 export async function ensureSchema(run: (sql: string) => Promise<unknown>) {

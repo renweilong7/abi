@@ -49,14 +49,48 @@ import { Select } from "@/components/ui/select";
 import { cn } from "@/components/ui/cn";
 import { formatNumber } from "@/lib/utils";
 import { TracePanel } from "./trace-panel";
+import { ClarifyCard } from "./clarify-card";
 import { SessionTrace, type Turn } from "./session-trace";
 import type { AskResult, SourceItem as Source, PolicyPanel, Conversation } from "./types";
 
 type ChatItem =
   | { kind: "user"; id: string; text: string }
-  | { kind: "assistant"; id: string; result: AskResult };
+  | {
+      kind: "assistant";
+      id: string;
+      result: AskResult;
+      /** HITL：用户在这张澄清卡片上的作答（已回答则卡片只读） */
+      clarifyAnswer?: { selected: string[]; text: string } | null;
+      /** 历史回放：澄清卡片只读 */
+      clarifyReadonly?: boolean;
+    };
 
 /* ------------------------------------------------------------------ 主组件 */
+
+/**
+ * 读序修复：一条回答（尤其是澄清卡片）必须挂在它对应的**提问下面**。
+ *
+ * 历史库里可能存在「回答先落库、提问后落库」的旧轮次 —— 澄清常在 1 秒内返回，
+ * 而用户消息当时由 API 先行落库，于是 assistant 的 seq 反而更小。按 seq 读出来
+ * 就是「澄清卡片 → 用户提问」，读起来像「还没问就先来问你用哪张表」。
+ *
+ * 旧数据不重写（无法准确判断归属），只在渲染前把这类回答下移一位，
+ * 落到紧随其后的提问之后；没有对应提问的回答原样保留。
+ */
+function repairTimeline(items: ChatItem[]): ChatItem[] {
+  const out = items.slice();
+  for (let i = 0; i < out.length - 1; i++) {
+    const cur = out[i];
+    const next = out[i + 1];
+    if (cur.kind !== "assistant" || next.kind !== "user") continue;
+    const asksSame = Boolean(cur.result.question) && next.text.startsWith(cur.result.question.trim());
+    if (asksSame) {
+      out[i] = next;
+      out[i + 1] = cur;
+    }
+  }
+  return out;
+}
 
 /** 召回置信度文案：仅作提示，不代表结果对错 */
 const CONFIDENCE_LABEL: Record<string, string> = { high: "高", medium: "中", low: "低" };
@@ -123,7 +157,17 @@ export function AskWorkspace({
   }, []);
 
 
-  async function submit(question: string) {
+  /**
+   * 提交问题。
+   *
+   * clarifyAnswer 非空 = 在澄清卡片上作答：原问题已在时间线上，默认不再追加提问气泡；
+   * appendQuestion 可覆盖这个判断（卡片上方没有提问时要把问题补回去）。
+   */
+  async function submit(
+    question: string,
+    clarifyAnswer?: { selected: string[]; text: string } | null,
+    opts?: { appendQuestion?: boolean },
+  ) {
     const text = question.trim();
     if (!text || loading) return;
     if (!dsId) {
@@ -132,15 +176,36 @@ export function AskWorkspace({
     }
     setInput("");
     const userId = `u_${Date.now()}`;
-    setItems((prev) => [...prev, { kind: "user", id: userId, text }]);
+    const appendQuestion = opts?.appendQuestion ?? !clarifyAnswer;
+    /**
+     * 提问与「分析中」在同一次更新里进时间线，回答到达时只 append 一条助手消息 ——
+     * 中间不会出现「回答已经渲染、提问还没渲染」的瞬间。
+     */
+    if (appendQuestion) {
+      setItems((prev) => [...prev, { kind: "user", id: userId, text }]);
+    }
     setLoading(true);
     try {
       const res = await api<AskResult>("/api/ask", {
         method: "POST",
-        body: JSON.stringify({ question: text, conversationId, datasourceId: dsId }),
+        body: JSON.stringify({
+          question: text,
+          conversationId,
+          datasourceId: dsId,
+          clarifyAnswer: clarifyAnswer ?? null,
+        }),
       });
       setConversationId(res.conversationId);
-      setItems((prev) => [...prev, { kind: "assistant", id: `a_${Date.now()}`, result: res }]);
+      /**
+       * 回答必须紧跟在提问之后。正常轮次的提问气泡在 setLoading 前就已 append；
+       * 若没 append（例如在只读的历史澄清卡片上提交），就在这里补一条，
+       * 否则回答会直接吊在上一轮上面，读起来像「还没问就先回答了」。
+       */
+      setItems((prev) => [
+        ...prev,
+        ...(appendQuestion ? [] : [{ kind: "user" as const, id: userId, text }]),
+        { kind: "assistant", id: `a_${Date.now()}`, result: res },
+      ]);
       void loadConversations();
       // status=reply 是闲聊 / 平台问题的直接回答，不是查询结果，不弹任何提示
       if (res.status === "error") {
@@ -152,6 +217,7 @@ export function AskWorkspace({
       const msg = (e as Error).message;
       setItems((prev) => [
         ...prev,
+        ...(appendQuestion ? [] : [{ kind: "user" as const, id: userId, text }]),
         {
           kind: "assistant",
           id: `a_${Date.now()}`,
@@ -165,21 +231,48 @@ export function AskWorkspace({
     }
   }
 
+  /**
+   * HITL：用户在澄清卡片上作答。
+   *
+   * 原问题还在这张卡片**上面**，只是被补充了口径 —— 所以不新增重复的用户气泡。
+   * 若卡片之上已经没有提问（历史还原的只读卡片、或数据被改过），提交时会把问题补回去，
+   * 否则新回答会直接吊在卡片下面，看起来像「没问就答」。
+   * 卡片转为只读（记录答案），随后追加一条新的助手结果。
+   */
+  async function answerClarify(
+    itemId: string,
+    result: AskResult,
+    ans: { selected: string[]; text: string },
+  ) {
+    if (loading) return;
+    // 先把卡片置为已回答，避免重复提交
+    setItems((prev) => prev.map((it) => (it.id === itemId ? { ...it, clarifyAnswer: ans } : it)));
+    const idx = items.findIndex((it) => it.id === itemId);
+    const precededByQuestion = idx > 0 && items[idx - 1]?.kind === "user";
+    await submit(result.question, ans, { appendQuestion: !precededByQuestion });
+  }
+
   async function openConversation(id: string) {
     try {
       const msgs = await api<{ id: string; role: string; content: string; payload: AskResult; createdAt: number }[]>(
         `/api/ask?what=messages&conversationId=${id}`,
       );
       const conv = conversations.find((c) => c.id === id);
-      setItems(
-        msgs
-          .filter((m) => m.role === "user" || (m.role === "assistant" && m.payload && "status" in m.payload))
-          .map((m) =>
-            m.role === "user"
-              ? ({ kind: "user", id: m.id, text: m.content } as ChatItem)
-              : ({ kind: "assistant", id: m.id, result: m.payload } as ChatItem),
-          ),
-      );
+      const chats: ChatItem[] = msgs
+        .filter((m) => m.role === "user" || (m.role === "assistant" && m.payload && "status" in m.payload))
+        .map((m) =>
+          m.role === "user"
+            ? ({ kind: "user", id: m.id, text: m.content } as ChatItem)
+            : ({
+                kind: "assistant",
+                id: m.id,
+                result: m.payload,
+                // 历史里的澄清卡片一律只读：继续在同一张旧卡片上作答会和后续轮次错位，
+                // 用户若要补充，直接在输入框里追问即可。
+                clarifyReadonly: m.payload?.status === "clarify",
+              } as ChatItem),
+        );
+      setItems(repairTimeline(chats));
       setConversationId(id);
       if (conv?.datasourceId) setDsId(conv.datasourceId);
     } catch (e) {
@@ -339,7 +432,15 @@ export function AskWorkspace({
                       </div>
                     </div>
                   ) : (
-                    <AssistantCard key={it.id} result={it.result} sources={sources} onRetry={(q) => submit(q)} />
+                    <AssistantCard
+                      key={it.id}
+                      result={it.result}
+                      sources={sources}
+                      onRetry={(q) => submit(q)}
+                      clarifyAnswer={it.clarifyAnswer}
+                      onClarify={(ans) => answerClarify(it.id, it.result, ans)}
+                      clarifyReadonly={it.clarifyReadonly}
+                    />
                   ),
                 )}
                 {loading && <ThinkingSteps />}
@@ -581,7 +682,7 @@ function TraceToggle({ trace }: { trace: NonNullable<AskResult["trace"]> }) {
       </button>
       {open && (
         <div className="mt-1.5">
-          <TracePanel trace={trace} />
+          <TracePanel trace={trace} layout="stack" />
         </div>
       )}
     </div>
@@ -634,7 +735,21 @@ function ReplyBubble({ result }: { result: AskResult }) {
 
 /* ------------------------------------------------------------------ 回答卡片 */
 
-function AssistantCard({ result, sources, onRetry }: { result: AskResult; sources: Source[]; onRetry: (q: string) => void }) {
+function AssistantCard({
+  result,
+  sources,
+  onRetry,
+  clarifyAnswer,
+  clarifyReadonly,
+  onClarify,
+}: {
+  result: AskResult;
+  sources: Source[];
+  onRetry: (q: string) => void;
+  clarifyAnswer?: { selected: string[]; text: string } | null;
+  clarifyReadonly?: boolean;
+  onClarify?: (ans: { selected: string[]; text: string }) => void;
+}) {
   const [tab, setTab] = useState<"chart" | "table" | "sql">("chart");
   const [showContext, setShowContext] = useState(false);
   const src = sources.find((s) => s.id === result.context?.datasourceId);
@@ -645,18 +760,14 @@ function AssistantCard({ result, sources, onRetry }: { result: AskResult; source
 
   if (result.status === "clarify") {
     return (
-      <div className="flex gap-2.5">
-        <Avatar />
-        <div className="min-w-0 flex-1">
-          <div className="rounded-xl border border-amber-200 bg-amber-50/60 px-3.5 py-3">
-            <p className="flex items-center gap-1.5 text-[13px] font-medium text-amber-900">
-              <Info className="h-3.5 w-3.5" />
-              {result.title || "需要更多信息"}
-            </p>
-            <p className="mt-1 text-[13px] leading-relaxed text-amber-900/90">{result.explanation}</p>
-          </div>
-          {result.trace && <TraceToggle trace={result.trace} />}
-        </div>
+      <div className="flex flex-col">
+        <ClarifyCard
+          result={result}
+          answered={clarifyAnswer ?? null}
+          readonly={clarifyReadonly}
+          onSubmit={(ans) => onClarify?.(ans)}
+        />
+        {result.trace && <TraceToggle trace={result.trace} />}
       </div>
     );
   }

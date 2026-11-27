@@ -17,6 +17,7 @@ import { FIELD_TAG_SEEDS } from "./schema";
 const COLUMNS: { table: string; column: string; ddl: string }[] = [
   { table: "objects", column: "synced_comment", ddl: "ALTER TABLE objects ADD COLUMN synced_comment TEXT NOT NULL DEFAULT ''" },
   { table: "objects", column: "time_dimension", ddl: "ALTER TABLE objects ADD COLUMN time_dimension TEXT NOT NULL DEFAULT ''" },
+  { table: "messages", column: "seq", ddl: "ALTER TABLE messages ADD COLUMN seq INTEGER NOT NULL DEFAULT 0" },
   { table: "columns", column: "role", ddl: "ALTER TABLE columns ADD COLUMN role TEXT NOT NULL DEFAULT 'none'" },
   { table: "columns", column: "enabled", ddl: "ALTER TABLE columns ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1" },
   // 字段级召回资产：别名 / 关键词 / 标签。三者语义不同，见 schema.ts 注释与 docs/field-recall-assets-v2-concept.md

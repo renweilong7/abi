@@ -32,14 +32,20 @@ import {
   Wrench,
   ArrowDown,
   MessageSquare,
+  HelpCircle,
+  Database,
 } from "lucide-react";
 import { cn } from "@/components/ui/cn";
-import { TRACE_KIND_META, type Trace, type TraceKind, type TraceSpan } from "./trace-types";
+import { SpanIO } from "./span-io";
+import { spanHasIO, TRACE_KIND_META, type Trace, type TraceKind, type TraceSpan } from "./trace-types";
 
 const KIND_ICON: Record<TraceKind, React.ComponentType<{ className?: string }>> = {
   auth: ShieldCheck,
   recall: Search,
   intent: ArrowDown,
+  clarify: HelpCircle,
+  qualify: Database,
+  retry: RotateCcw,
   reply: MessageSquare,
   prompt: FileText,
   llm: Cpu,
@@ -73,7 +79,7 @@ function ms(v: number): string {
   return `${(v / 1000).toFixed(1)}s`;
 }
 
-export function TracePanel({ trace }: { trace: Trace }) {
+export function TracePanel({ trace, layout = "split" }: { trace: Trace; layout?: "split" | "stack" }) {
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const spans = trace.spans;
   const total = Math.max(trace.totalMs, 1);
@@ -155,7 +161,14 @@ export function TracePanel({ trace }: { trace: Trace }) {
       {/* 明细列表 */}
       <ol className="divide-y divide-slate-100">
         {spans.map((s) => (
-          <TraceRow key={s.id} span={s} open={expanded.has(s.id)} onToggle={() => toggle(s.id)} total={total} />
+          <TraceRow
+            key={s.id}
+            span={s}
+            open={expanded.has(s.id)}
+            onToggle={() => toggle(s.id)}
+            total={total}
+            layout={layout}
+          />
         ))}
       </ol>
     </div>
@@ -167,15 +180,17 @@ function TraceRow({
   open,
   onToggle,
   total,
+  layout,
 }: {
   span: TraceSpan;
   open: boolean;
   onToggle: () => void;
   total: number;
+  layout: "split" | "stack";
 }) {
   const Icon = KIND_ICON[span.kind] ?? FileText;
   const StatusIcon = STATUS_ICON[span.status];
-  const hasDetail = Boolean(span.detail?.length);
+  const hasDetail = spanHasIO(span);
 
   return (
     <li>
@@ -226,24 +241,15 @@ function TraceRow({
           </span>
         </span>
 
-        <StatusIcon className={cn("mt-0.5 h-3.5 w-3.5 shrink-0", STATUS_STYLE[span.status])} aria-label={span.status} />
+        <span className="mt-0.5 flex shrink-0 items-center gap-1.5">
+          {hasDetail && !open && <span className="hidden text-[10.5px] text-slate-400 sm:inline">输入 / 输出</span>}
+          <StatusIcon className={cn("h-3.5 w-3.5", STATUS_STYLE[span.status])} aria-label={span.status} />
+        </span>
       </button>
 
       {open && hasDetail && (
-        <div className="ml-[3.25rem] mr-4 mb-2.5 space-y-1.5 rounded-lg bg-slate-50 px-3 py-2">
-          {span.detail!.map((d, i) => (
-            <div key={i} className="flex gap-2 text-[11.5px]">
-              <span className="w-20 shrink-0 text-slate-500">{d.label}</span>
-              <pre
-                className={cn(
-                  "min-w-0 flex-1 whitespace-pre-wrap break-all",
-                  d.mono ? "font-mono text-[11px] text-slate-700" : "text-slate-700",
-                )}
-              >
-                {d.value}
-              </pre>
-            </div>
-          ))}
+        <div className="ml-[3.25rem] mr-4 mb-2.5">
+          <SpanIO span={span} layout={layout} />
         </div>
       )}
     </li>

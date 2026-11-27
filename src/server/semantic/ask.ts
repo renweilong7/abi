@@ -12,21 +12,25 @@ import { conversations, datasources, messages, objects, queryRuns, semanticTerms
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { newId, nowSeconds, parseJson, toJson } from "@/lib/utils";
 import type { SessionUser } from "@/server/auth";
-import { accessPlanFor, loadScopeRows, buildAccessPlan, loadGrantsFor } from "@/server/policy/access";
+import { accessPlanFor, loadScopeRows, buildAccessPlan, loadGrantsFor, tableAllowed } from "@/server/policy/access";
 import { applyRowRules } from "@/server/policy/scope";
 import { getDriver } from "@/server/connectors/pool";
 import { qualify, withTimeout, type Dialect } from "@/server/connectors";
-import { retrieveContext, type RetrievedContext } from "./retrieve";
-import { buildSystemPrompt, buildMessageList, buildWidePlanPrompt, buildWideCalcPrompt, turnRecordFromPayload, type TurnMessage } from "./prompt";
-import { deriveBase, type RelationEdge, type TableRef } from "./wide-plan";
-import { resolvePlan } from "./wide-plan-resolve";
-import { buildWideSql, WIDE_ALIAS } from "./wide-sql";
-import { checkStage2Sql, composeFinalSql, wideSchemaText } from "./stage2";
+import { retrieveContext, type MatchReason, type RetrievedContext } from "./retrieve";
+import { buildSystemPrompt, buildMessageList, buildWidePlanPrompt, turnRecordFromPayload, type TurnMessage } from "./prompt";
+import { runWideEngine, renderWhereSafe, WIDE_ALIAS, type GraphEdge, type TableWorld, type WidePlan } from "./wide-plan";
+import { parseCols } from "@/server/govern/relation-cols";
+import { parseConditions } from "@/server/govern/relation-conditions";
+import { composeFinalSql } from "./stage2";
 import { guardSql } from "./guard";
 import { fixChineseIdentifiers } from "./sql-fixup";
+import { buildSchemaIndex, qualifyTableRefs } from "./qualify-tables";
+import { shouldRetryExecution } from "./sql-retry";
 import { chat, extractJson, resolveLlm } from "@/server/llm/client";
-import { createTrace, type Tracer } from "./trace";
-import type { Trace } from "@/app/(console)/ask/trace-types";
+import { createTrace, traceMessages, type Tracer } from "./trace";
+import { normalizeClarify, withClarifyAnswer, detectTableAmbiguity, type ClarifyRequest } from "./clarify";
+import { getRecallSettings } from "@/server/settings";
+import type { Trace, TraceOutput, TraceTable } from "@/app/(console)/ask/trace-types";
 import {
   classifyQuestion,
   collectPlatformFacts,
@@ -77,6 +81,8 @@ export type AskResult = {
   reply?: string;
   /** 本轮分流结论：chitchat / meta 为直接回答，data 走了完整问数链路 */
   intent?: "data" | "chitchat" | "meta";
+  /** 结构化澄清请求（status = "clarify" 时）：前端据此渲染可点选的卡片 */
+  clarify?: ClarifyRequest;
   /** 执行轨迹（前端「轨迹」页展示） */
   trace?: Trace;
 };
@@ -86,9 +92,47 @@ export async function ask(params: {
   question: string;
   conversationId?: string | null;
   datasourceId?: string | null;
+  /** HITL：上一轮澄清卡片的作答，拼进本轮问题后继续 */
+  clarifyAnswer?: { selected?: string[]; text?: string } | null;
+  /**
+   * 落进 messages 的用户原文（由 API 算好，含澄清作答的括号补充）。
+   * 省略时由 ask 自己按 params.question + clarifyAnswer 拼。
+   */
+  storedQuestion?: string;
 }): Promise<AskResult> {
-  const question = params.question.trim();
-  if (!question) throw new Error("问题不能为空");
+  const rawQuestion = params.question.trim();
+  if (!rawQuestion) throw new Error("问题不能为空");
+  /**
+   * 澄清作答如何进入本轮问题。
+   *
+   * - **自由文本补充**（如「只要华东」）：属于对问题本身的细化，拼进问题是对的
+   * - **选项选择**（表名 / 口径）：不进问题文本。
+   *   表名一旦出现在问题里，会命中「表名」词表项（权重 1.20）把该表分数虚抬高
+   *   （实测 1.84 → 3.62），且会与真正的语义匹配混在一起。
+   *   选择改由 `applyConfirmedTable` 以「确认加分 + 注释」的形式传给下游。
+   */
+  const answerText = params.clarifyAnswer?.text?.trim();
+  const question = answerText ? withClarifyAnswer(rawQuestion, { selected: [], text: answerText }) : rawQuestion;
+  /**
+   * ---- 本轮用户提问何时落库
+   *
+   * 必须和「本轮回答」在同一次插入里按先后写入，否则刷新后时间线会错位：
+   * 澄清轮在召回阶段就能返回（不调模型，通常 < 1 秒），如果由 API 先落用户消息、
+   * 再跑 ask，助手消息反而更早拿到 seq，历史里就变成「澄清卡片 → 用户提问」。
+   *
+   * 所以正常流程到这里还没写用户消息：第一个落库的回答（成功 / 失败 / 拦截 / 直接回答 /
+   * 澄清）把它一起写下去；澄清续问时原问题已在时间线上，写的是本次的作答，
+   * 这样历史里能直接看出用户选了什么。
+   */
+  let userTextPending: string | null =
+    params.storedQuestion?.trim() ||
+    (params.clarifyAnswer ? withClarifyAnswer(rawQuestion, params.clarifyAnswer) : rawQuestion);
+  /** 首次落库时取走待写的用户提问（取走后清空，保证同一轮只写一次） */
+  const userTextFor = (_conversationId: string): string | undefined => {
+    const t = userTextPending;
+    userTextPending = null;
+    return t ?? undefined;
+  };
 
   // ---- 会话
   let conversationId = params.conversationId ?? null;
@@ -120,15 +164,21 @@ export async function ask(params: {
   const trace = createTrace(startedAt);
 
   // ---- 权限 & 上下文
-  const authSpan = trace.start("auth", "数据授权");
+  const authSpan = trace.start("auth", "数据授权", {
+    metrics: [
+      { label: "用户", value: params.user.name },
+      { label: "数据源", value: ds.name },
+    ],
+  });
   const plan = await accessPlanFor(params.user, dsId, { datasourceDefaultScopeId: ds.defaultScopeId });
   authSpan.end(
     plan.unrestricted ? "全量可见" : `授权模式：${plan.scope.scopes.length} 个数据范围生效`,
-    [
-      { label: "数据源", value: ds.name },
-      { label: "授权范围", value: plan.unrestricted ? "不限（管理员）" : `${plan.allowPatterns.length} 条 allow / ${plan.denyPatterns.length} 条 deny` },
-      { label: "数据范围", value: plan.scope.scopes.map((x) => x.name).join("、") || "无" },
-    ],
+    {
+      metrics: [
+        { label: "授权范围", value: plan.unrestricted ? "不限（管理员）" : `${plan.allowPatterns.length} 条 allow / ${plan.denyPatterns.length} 条 deny` },
+        { label: "数据范围", value: plan.scope.scopes.map((x) => x.name).join("、") || "无" },
+      ],
+    },
   );
   // 完整会话历史：不限制条数（模型上下文足够大），用户消息原样保留。
   // 助手轮带上 payload 里的查询产物（SQL / 表 / 口径 / 错误），
@@ -140,41 +190,77 @@ export async function ask(params: {
     const msg =
       "尚未配置大模型。请在「系统设置 → 模型管理」中新增一个 OpenAI 兼容模型，或设置环境变量 ABI_LLM_BASE_URL / ABI_LLM_API_KEY / ABI_LLM_MODEL。";
     await persistRun({ runId, conversationId, userId: params.user.id, datasourceId: dsId, question, status: "error", error: msg, durationMs: Date.now() - startedAt });
-    return {
-      status: "error",
-      conversationId: conversationId!,
-      question,
-      error: msg,
-    };
+    {
+      const payload: AskResult = { status: "error", conversationId: conversationId!, question, error: msg };
+      const { messageId } = await persistFailure(conversationId!, payload as AskResult & { status: "error" }, userTextFor(conversationId!));
+      return { ...payload, messageId, runId };
+    }
   }
 
-  const recallSpan = trace.start("recall", "召回治理上下文");
-  const ctx = await retrieveContext({
-    question,
-    datasourceId: dsId,
-    datasourceName: ds.name,
-    dialect: ds.type,
-    plan,
-    pinned: convCtx,
-  });
-  // 表按分数列出，命中列带上"为什么命中"——这是治理人员判断"该补哪类资产"的依据
-  const tableDetail = ctx.tables.map((t) => {
-    const hits = t.columns.filter((c) => c.score > 0);
-    const why = t.matchedBy
-      .slice(0, 3)
-      .map((m) => (m.kind === "tableName" ? `表名「${m.token}」` : m.kind === "tag" ? `标签「${m.text}」` : `${m.kind}「${m.token}」`))
-      .join("+");
-    return `${t.name}(${t.score.toFixed(1)}${hits.length ? `, ${hits.length}/${t.columns.length} 列命中` : ""}${why ? `, ${why}` : ""})`;
-  });
-  recallSpan.end(
-    `召回 ${ctx.tables.length} 张表（置信度 ${ctx.confidence}）`,
-    [
-      { label: "表", value: tableDetail.join("；") || "无", mono: true },
-      { label: "置信度", value: ctx.confidence },
-      ...(ctx.notes.length ? [{ label: "说明", value: ctx.notes.join("；") }] : []),
+  // ---- 治理上下文检索：输入是「问题 + 授权范围 + 会话 pinned 表」，输出是「候选表 + 列 + 命中原因」
+  const recallSpan = trace.start("recall", "召回治理上下文", {
+    metrics: [
+      { label: "问题", value: question },
+      { label: "数据源", value: ds.name },
+      { label: "已授权表", value: plan.unrestricted ? "全部可见（管理员）" : `${plan.allowPatterns.length} 条 allow / ${plan.denyPatterns.length} 条 deny` },
+      { label: "数据范围", value: plan.scope.scopes.map((x) => x.name).join("、") || "无" },
+      { label: "会话沿用", value: convCtx.tableIds?.length ? `上一轮命中的 ${convCtx.tableIds.length} 张表（+2.5 分）` : "无（首轮）" },
     ],
-    ctx.confidence === "low" ? "warn" : "ok",
-  );
+    sections: [
+      {
+        label: "检索规则",
+        value: [
+          "实体提取：问题 ↔ 治理词典双向匹配（列名 / 中文名 / 别名 / 关键词 / 标签 / 注释 / 表名），长词优先、已消费片段不重复计分",
+          "列级打分：命中词权重 × 强度（整词 1.0，部分命中 0.45~0.9 按覆盖率衰减）；标签类合计封顶 0.6；样例值命中 +0.8",
+          "表级打分：命中列取 Top-4 求和 + 表名命中 + 业务域命中 0.5 + 认证 0.5 + 会话沿用 2.5 + 热度（上限 0.6）",
+          "筛选：按分数取 Top-6；指标所在表强制入选；零命中时给出最高分候选并置为低置信",
+          "置信度：只看顶点表与第二名的分差（≥30% 高 / ≥12% 中 / 其余低），仅作提示",
+        ].join("\n"),
+        collapsed: true,
+        tone: "muted",
+      },
+    ],
+  });
+  /**
+   * 澄清续问：复用第一轮的召回结果，**跳过重新检索**。
+   *
+   * 用户点卡片时针对的是第一轮那批候选表；重新召回会因问题文本变化而漂移
+   * （实测同一张表分数 1.84 → 3.62），甚至把用户选过的表挤出 TopN。
+   * 这里直接把快照拿回来用，并给用户确认过的表打上标记。
+   */
+  const confirmedFromAnswer = (params.clarifyAnswer?.selected ?? []).filter(Boolean);
+  const snapshot = params.clarifyAnswer ? readRecallSnapshot(conversation?.context, dsId) : null;
+
+  let ctx: RetrievedContext;
+  if (snapshot) {
+    ctx = applyConfirmedTable(snapshot.ctx, snapshot.confirmedTable ?? confirmedFromAnswer[0]);
+    recallSpan.end(
+      `复用上一轮召回：${ctx.tables.length} 张表（跳过重新检索）`,
+      {
+        metrics: [
+          { label: "来源", value: "上一轮快照", tone: "warn" },
+          { label: "候选表", value: String(ctx.tables.length) },
+          { label: "用户确认", value: snapshot.confirmedTable ?? confirmedFromAnswer[0] ?? "—", tone: "success" },
+        ],
+      },
+      "ok",
+    );
+  } else {
+    // TopN 由「系统设置」配置，默认 6；非法值在 settings 层已 clamp
+    const { maxTables } = await getRecallSettings();
+    ctx = await retrieveContext({
+      question,
+      datasourceId: dsId,
+      datasourceName: ds.name,
+      dialect: ds.type,
+      plan,
+      maxTables,
+      pinned: convCtx,
+      /** 统计信息只给轨迹用，不影响召回结果 */
+      stats: (s) => recallSpan.input({ metrics: s.metrics }),
+    });
+    recallSpan.end(...recallTraceOutput(ctx), ctx.confidence === "low" ? "warn" : "ok");
+  }
 
   // ---- 分流：闲聊 / 平台问题 / 数据问题
   // 放在召回之后：分类模型需要知道「当前数据源有哪些表和指标」，才能区分
@@ -189,10 +275,13 @@ export async function ask(params: {
   intentSpan.tokens(classified.tokens);
   intentSpan.end(
     `${INTENT_LABEL[classified.intent]}${classified.reason ? `：${classified.reason}` : ""}`,
-    [
-      { label: "判定方式", value: classified.by === "model" ? "模型分类" : "规则兜底" },
-      { label: "意图", value: classified.intent },
-    ],
+    {
+      metrics: [
+        { label: "判定方式", value: classified.by === "model" ? "模型分类" : "规则兜底", tone: classified.by === "model" ? "default" : "warn" },
+        { label: "意图", value: classified.intent },
+        ...(classified.reason ? [{ label: "理由", value: classified.reason }] : []),
+      ],
+    },
     classified.by === "model" ? "ok" : "warn",
   );
 
@@ -210,22 +299,106 @@ export async function ask(params: {
       userId: params.user.id,
       startedAt,
       tokensSoFar: classified.tokens,
+      userTextFor,
     });
   }
 
   if (ctx.tables.length === 0) {
     const msg = "当前账号没有可访问的表。请联系管理员在「权限中心 → 数据集授权」中为你的角色授予数据范围。";
     await persistRun({ runId, conversationId, userId: params.user.id, datasourceId: dsId, question, status: "blocked", error: msg, durationMs: Date.now() - startedAt, contextUsed: { notes: ctx.notes } });
-    return { status: "blocked", conversationId: conversationId!, question, error: msg, context: summarizeContext(ctx), trace: trace.finish(), policy: { filters: [], masks: [] } };
+    {
+      const payload: AskResult = { status: "blocked", conversationId: conversationId!, question, error: msg, context: summarizeContext(ctx), trace: trace.finish(), policy: { filters: [], masks: [] } };
+      const { messageId } = await persistFailure(conversationId!, payload as AskResult & { status: "blocked" }, userTextFor(conversationId!));
+      return { ...payload, messageId, runId };
+    }
   }
 
   const dialect = ds.type as Dialect;
 
   const contextSummary = summarizeContext(ctx);
 
+  /**
+   * 用户有权访问的全部表（用于 SQL 闸门的白名单）。
+   *
+   * 与召回无关：只要 accessPlan 允许，模型或引擎引用它就是合法的。
+   * 单独查一次目录，避免把「未召回」误报成「未授权」。
+   */
+  const visibleTables = await (async () => {
+    const rows = await db
+      .select({ name: objects.name, schemaName: objects.schemaName })
+      .from(objects)
+      .where(and(eq(objects.datasourceId, dsId!), eq(objects.missing, 0)));
+    return rows
+      .filter((o) => tableAllowed(plan, `${o.schemaName}.${o.name}`, o.name))
+      .map((o) => ({ schema: o.schemaName, name: o.name }));
+  })();
+
+  /**
+   * ---- 澄清预判：在产出 IR **之前**先确认用哪张表
+   *
+   * 放在这里而不是等模型出完计划再问：
+   *   - 省掉一次（或多次）注定要作废的模型调用
+   *   - 澄清的问题更贴切：「用哪张表」是召回阶段就存在的歧义，
+   *     模型生成完计划后能问的往往只剩「口径」这类下游问题
+   *
+   * 用户已有明确作答（clarifyAnswer）时跳过，避免反复追问同一件事。
+   */
+  if (!params.clarifyAnswer) {
+    const ambiguity = detectTableAmbiguity({
+      question,
+      confidence: ctx.confidence,
+      tables: ctx.tables.map((t) => ({
+        name: t.name,
+        displayName: t.displayName,
+        comment: t.comment,
+        certified: t.certified,
+        score: t.score,
+        hitColumns: t.columns.filter((c) => c.score > 0).length,
+      })),
+    });
+    if (ambiguity) {
+      const span = trace.start("clarify", "确认使用哪张表");
+      const { messageId: msgId } = await persistAssistant(conversationId!, {
+        status: "clarify",
+        question,
+        title: "需要你确认用哪张表",
+        explanation: ambiguity.question,
+        context: contextSummary,
+        clarify: ambiguity,
+      }, userTextFor(conversationId!));
+      span.end(`候选 ${ambiguity.options?.length ?? 0} 张表待确认`, {
+        sections: [{ label: "澄清问题", value: ambiguity.question, tone: "warn" }],
+      }, "warn");
+      // 存下完整召回结果：第二轮用户选完后直接复用，不再重新检索
+      await saveRecallSnapshot(conversationId!, {
+        question: rawQuestion,
+        datasourceId: dsId!,
+        ctx,
+        savedAt: Date.now(),
+      });
+      await persistRun({
+        runId, conversationId, userId: params.user.id, datasourceId: dsId, question,
+        status: "clarify", error: ambiguity.question, durationMs: Date.now() - startedAt,
+        contextUsed: contextSummary,
+      });
+      return {
+        status: "clarify",
+        conversationId: conversationId!,
+        messageId: msgId,
+        question,
+        title: "需要你确认用哪张表",
+        explanation: ambiguity.question,
+        clarify: ambiguity,
+        context: contextSummary,
+        policy: { filters: [], masks: [] },
+        trace: trace.finish(),
+      };
+    }
+  }
+
   // ---- LLM 生成
-  // 两阶段：≥2 张候选表时，先让模型出「宽表计划」由系统确定性拉宽，
-  // 再让模型在宽表 w 上做计算；任何环节失败都回退到单阶段。
+  // ≥2 张候选表时：模型出 IR → 引擎确定性拉宽出宽表 → 宽表即最终结果（不再有阶段 B 计算）；
+  // 任何环节失败都回退到单阶段（模型直接写 SQL）。
   let raw: Awaited<ReturnType<typeof chat>> | null = null;
   let wide: Awaited<ReturnType<typeof planWide>> = null;
   if (ctx.tables.length >= 2) {
@@ -248,59 +421,76 @@ export async function ask(params: {
       llmSpan.tokens(raw.usage.total);
       llmSpan.end(
         `模型返回 ${raw.content.length} 字符`,
-        [
-          { label: "模型", value: raw.model ?? "-" },
-          { label: "prompt", value: `${system.length} 字符` },
-          { label: "tokens", value: `${raw.usage.prompt} / ${raw.usage.completion}` },
-        ],
+        {
+          metrics: [
+            { label: "模型", value: raw.model ?? "-" },
+            { label: "tokens", value: `${raw.usage.prompt} / ${raw.usage.completion}` },
+          ],
+          sections: [{ label: "模型原始输出", value: raw.content, mono: true, collapsed: true }],
+        },
       );
     } catch (e) {
       llmSpan.end((e as Error).message, undefined, "error");
       const msg = `模型调用失败：${(e as Error).message}`;
       await persistRun({ runId, conversationId, userId: params.user.id, datasourceId: dsId, question, status: "error", error: msg, durationMs: Date.now() - startedAt, contextUsed: contextSummary });
-      return { status: "error", conversationId: conversationId!, question, error: msg, context: contextSummary, policy: { filters: [], masks: [] }, trace: trace.finish() };
+      {
+        const payload: AskResult = { status: "error", conversationId: conversationId!, question, error: msg, context: contextSummary, policy: { filters: [], masks: [] }, trace: trace.finish() };
+        const { messageId } = await persistFailure(conversationId!, payload as AskResult & { status: "error" }, userTextFor(conversationId!));
+        return { ...payload, messageId, runId };
+      }
     }
   }
 
   let spec: GenSpec;
   try {
+    // 宽表链路：planWide 返回的 spec.sql 已经是完整语句（宽表 CTE + 主体查询），
+    // 这里不能再拼一次 composeFinalSql，否则会出现两个 WITH w AS。
     spec = wide
       ? normalizeSpec(wide.spec)
       : normalizeSpec(extractJson<GenSpec>(raw!.content));
-    // 两阶段：把宽表 CTE 拼到模型 SQL 前面，后面闸门/改写/执行全部复用
-    if (wide) spec.sql = composeFinalSql(wide.wideSql, spec.sql ?? "");
   } catch (e) {
     const msg = `模型输出无法解析：${(e as Error).message}`;
     const bad = wide ? JSON.stringify(wide.spec).slice(0, 300) : (raw?.content.slice(0, 300) ?? "");
     await persistRun({ runId, conversationId, userId: params.user.id, datasourceId: dsId, question, status: "error", error: `${msg}｜原文：${bad}`, durationMs: Date.now() - startedAt, contextUsed: contextSummary, tokens: raw?.usage.total ?? wide?.tokens ?? 0 });
-    return { status: "error", conversationId: conversationId!, question, error: msg, context: contextSummary, trace: trace.finish(), policy: { filters: [], masks: [] } };
+    {
+      const payload: AskResult = { status: "error", conversationId: conversationId!, question, error: msg, context: contextSummary, trace: trace.finish(), policy: { filters: [], masks: [] } };
+      const { messageId } = await persistFailure(conversationId!, payload as AskResult & { status: "error" }, userTextFor(conversationId!));
+      return { ...payload, messageId, runId };
+    }
   }
 
-  // 两阶段里模型在阶段 A 就要求澄清的情况
-  if (wide?.clarify && !wide.spec.sql) {
-    spec.clarify = wide.clarify;
-  }
+  // 两阶段里模型在阶段 A 就要求澄清的情况（结构化对象原样透传）
+  // 宽表链路里模型要求澄清（结构化的对象原样透传）
+  const planClarify = wide?.clarify ?? null;
 
   // 模型名与 token 用量：两阶段是两次调用，token 相加
   const modelName = wide ? wide.model : raw?.model;
-  const tokensUsed = (raw?.usage.total ?? 0) + (wide?.tokens ?? 0);
+  let tokensUsed = (raw?.usage.total ?? 0) + (wide?.tokens ?? 0);
   if (spec.clarify || !spec.sql) {
-    const clarify = spec.clarify || "问题中没有可以定位的表或指标，请补充业务口径（例如：按月份统计销售额）。";
-    const msgId = await persistAssistant(conversationId!, {
+    const req =
+      planClarify ??
+      normalizeClarify(
+        spec.clarify,
+        "问题中没有可以定位的表或指标，请补充业务口径（例如：按月份统计销售额）。",
+        "sql",
+      );
+    const { messageId: msgId } = await persistAssistant(conversationId!, {
       status: "clarify",
       question,
       title: "需要澄清",
-      explanation: clarify,
+      explanation: req.question,
       context: contextSummary,
-    });
-    await persistRun({ runId, conversationId, userId: params.user.id, datasourceId: dsId, question, status: "error", error: clarify, durationMs: Date.now() - startedAt, contextUsed: contextSummary, tokens: tokensUsed });
+      clarify: req,
+    }, userTextFor(conversationId!));
+    await persistRun({ runId, conversationId, userId: params.user.id, datasourceId: dsId, question, status: "clarify", error: req.question, durationMs: Date.now() - startedAt, contextUsed: contextSummary, tokens: tokensUsed });
     return {
       status: "clarify",
       conversationId: conversationId!,
       messageId: msgId,
       question,
       title: "需要澄清",
-      explanation: clarify,
+      explanation: req.question,
+      clarify: req,
       context: contextSummary,
       policy: { filters: [], masks: [] },
       model: modelName,
@@ -309,169 +499,365 @@ export async function ask(params: {
     };
   }
 
-  // ---- 标识符修复：中文别名必须加引号，否则 ClickHouse/MySQL 直接语法报错
-  // 模型经常忘记，这里在进闸门之前统一兜住，闸门校验的就是最终会执行的 SQL
-  const fixSpan = trace.start("fixup", "标识符修复");
-  const fixup = fixChineseIdentifiers(spec.sql ?? "", dialect);
-  if (fixup.fixed.length > 0) {
-    spec.sql = fixup.sql;
-    fixSpan.end(
-      `为 ${fixup.fixed.length} 个中文标识符加引号`,
-      [{ label: "修复的标识符", value: fixup.fixed.join("、"), mono: true }, { label: "SQL", value: fixup.sql, mono: true }],
+  /**
+   * 执行失败重试。
+   *
+   * 结构：把「后处理（库名/中文标识符/闸门/权限）+ 执行」包进循环，
+   * 失败且错误可修复时，只重跑**生成**部分（模型重写 / IR 重拉），再走一遍后处理。
+   *
+   * 为什么重跑整段而不是打补丁：SQL 被改过（补库名、加引号、注入行级过滤），
+   * 在原 SQL 上做局部替换很容易改出新错；重新生成 + 重新校验，结果确定得多。
+   */
+  const MAX_ATTEMPTS = 2;
+  /** 上一轮失败的错误信息，用于拼重试提示词 */
+  let retryFeedback: string | null = null;
+  let attempt = 1;
+
+  /**
+   * 重新生成 SQL。
+   *
+   * 两条路径统一为「模型直接写 SQL」：
+   *   - 单阶段：本来就是模型写的，把数据库错误丢回去让它改
+   *   - 宽表链路：**降级到单阶段**，让模型绕过引擎直接写 SQL
+   *
+   * 为什么宽表链路也降级而不是重跑 IR：
+   *   宽表 SQL 是引擎按 IR 确定性生成的，模型只能控制「要哪些列」。
+   *   如果失败原因是 SQL 写法（类型不匹配、方言函数、表达式），
+   *   重跑 IR 只会生成一模一样的 SQL，再失败一次，白烧一轮。
+   *   降级后模型拿得到完整候选表和错误原文，能绕过引擎的固有写法。
+   *
+   * 代价：SQL 不再由引擎保证 JOIN 正确性 —— 但闸门、库名补全、权限改写仍然全覆盖，
+   * 安全性不受影响，只是关联逻辑回到「模型自己拼」。
+   */
+  async function regenerate(reason: string): Promise<{ sql: string; downgraded: boolean } | null> {
+    const downgraded = Boolean(wide);
+    const retrySpan = trace.start(
+      "retry",
+      downgraded ? `第 ${attempt - 1} 次失败，降级为单阶段重试` : `第 ${attempt - 1} 次失败，重试生成`,
+      {
+        metrics: [
+          { label: "失败原因", value: reason.slice(0, 200), tone: "error" },
+          ...(downgraded ? [{ label: "策略", value: "宽表 SQL 由引擎生成，写法问题重跑 IR 无用，改为模型直写", tone: "warn" as const }] : []),
+        ],
+      },
     );
-  } else {
-    fixSpan.end("无需修复", undefined, "skipped");
+    try {
+      // 单阶段 system prompt：候选表 + 完整 DDL（与首次生成完全一致）
+      const retryRaw = await chat(
+        llm!,
+        [
+          { role: "system", content: system },
+          ...buildMessageList(question, history),
+          { role: "user", content: retryFeedback ?? reason },
+        ],
+        { json: true, timeoutMs: 120_000 },
+      );
+      retrySpan.tokens(retryRaw.usage.total);
+      tokensUsed += retryRaw.usage.total;
+      const next = normalizeSpec(extractJson<GenSpec>(retryRaw.content));
+      if (!next.sql) {
+        retrySpan.end("模型重写后仍未给出 SQL", undefined, "error");
+        return null;
+      }
+      retrySpan.end(downgraded ? "已降级为由模型直写 SQL" : "模型已重写", {
+        metrics: [{ label: "模型", value: retryRaw.model ?? "-" }],
+        sections: [{ label: "新 SQL", value: next.sql, mono: true }],
+      });
+
+      // 降级后，后续轮次都按「模型写 SQL」处理：
+      // 清掉 wide 标记，避免下一轮 regenerate 又走宽表判断；
+      // title/chart 等元信息也改用模型给的。
+      if (downgraded) {
+        wide = null;
+        trace.note("retry", "已降级到单阶段", "宽表链路执行失败，改由模型直接编写 SQL", "warn");
+        spec = next;
+      }
+      return { sql: next.sql, downgraded };
+    } catch (e) {
+      retrySpan.end(`重试生成异常：${(e as Error).message}`, undefined, "error");
+      return null;
+    }
   }
 
-  // ---- SQL 闸门
-  const allowedTables = ctx.tables.map((t) => ({ schema: t.schema, name: t.name }));
-  // 已勾选表里被取消勾选的字段，作为黑名单交给闸门
-  const disabledColumns = await db
-    .select({ name: columns.name, objectId: columns.objectId })
-    .from(columns)
-    .where(and(inArray(columns.objectId, ctx.tables.map((t) => t.id)), eq(columns.enabled, 0)));
-  const guardSpan = trace.start("guard", "SQL 安全闸门");
-  const guarded = guardSql(
-    spec.sql ?? "",
-    dialect,
-    { allowedTables, blockedColumns: Array.from(new Set(disabledColumns.map((c) => c.name))) },
-    1000,
-  );
-  if (guarded.ok) {
+  /**
+   * 后处理：库名 → 中文标识符 → 闸门 → 权限。
+   *
+   * 抽成函数的原因：重试时要对**新生成的 SQL** 再走一遍完全相同的处理，
+   * 保证「校验的就是最终执行的」这一约束在每一轮都成立。
+   *
+   * 返回 kind 区分三种结果：
+   *   ok      通过，可以直接执行
+   *   blocked 闸门拦截（SQL 不合规，不去打数据库）
+   *   denied  权限拦截（引用了被禁止的列）
+   */
+  type Rewrite = ReturnType<typeof applyRowRules>;
+  async function postProcess(rawSql: string): Promise<
+    | { ok: true; rewrites: Rewrite; warnings: string[] }
+    | { ok: false; kind: "blocked" | "denied"; message: string; filters: Rewrite["filters"]; masks: Rewrite["masks"]; guardedSql: string }
+  > {
+    let sql = rawSql;
+
+    // ---- 表名库限定
+    const qualSpan = trace.start("qualify", "表名库限定");
+    const index = buildSchemaIndex(ctx.tables.map((t) => ({ name: t.name, schema: t.schema })));
+    const q = qualifyTableRefs(sql, dialect, index);
+    if (q.added.length > 0) {
+      sql = q.sql;
+      qualSpan.end(`补全 ${q.added.length} 张表的库名`, {
+        metrics: [{ label: "补全数", value: String(q.added.length) }],
+        sections: [
+          { label: "补全的表", value: q.added.map((a) => `${a.schema}.${a.table}`).join("、"), mono: true },
+          { label: "SQL", value: q.sql, mono: true },
+        ],
+      });
+    } else {
+      qualSpan.end("无需补全", undefined, "skipped");
+    }
+
+    // ---- 标识符修复
+    const fixSpan = trace.start("fixup", "标识符修复");
+    const fixup = fixChineseIdentifiers(sql, dialect);
+    if (fixup.fixed.length > 0) {
+      sql = fixup.sql;
+      fixSpan.end(`为 ${fixup.fixed.length} 个中文标识符加引号`, {
+        metrics: [{ label: "修复数", value: String(fixup.fixed.length), tone: "warn" }],
+        sections: [
+          { label: "修复的标识符", value: fixup.fixed.join("、"), mono: true },
+          { label: "修复后 SQL", value: fixup.sql, mono: true },
+        ],
+      });
+    } else {
+      fixSpan.end("无需修复", undefined, "skipped");
+    }
+
+    // ---- SQL 闸门
+    /**
+     * 闸门白名单 = **用户有权访问的全部表**，而不是召回出来的 TopN。
+     *
+     * 为什么不能只用召回表：
+     *   宽表引擎在**全量关联图**上寻路，会把桥接表补进 SQL（如 sys_dict_info_time）。
+     *   这些表授权是合法的，但相关度排不进 TopN、不在 ctx.tables 里，
+     *   于是被闸门误判成「引用了未授权的表」。
+     *
+     * 授权的真正来源是 accessPlan（tableAllowed），闸门只负责确认「这张表用户本来就有权访问」，
+     * 不应额外收紧到召回子集 —— 那会把「未召回」错报成「未授权」。
+     */
+    const allowedTables = visibleTables;
+    const disabledColumns = await db
+      .select({ name: columns.name, objectId: columns.objectId })
+      .from(columns)
+      .where(and(inArray(columns.objectId, ctx.tables.map((t) => t.id)), eq(columns.enabled, 0)));
+    const guardSpan = trace.start("guard", "SQL 安全闸门");
+    const guarded = guardSql(sql, dialect, { allowedTables, blockedColumns: Array.from(new Set(disabledColumns.map((c) => c.name))) }, 1000);
+    if (!guarded.ok) {
+      guardSpan.end(`拦截：${guarded.reason}`, {
+        metrics: [{ label: "拦截原因", value: guarded.reason, tone: "error" }],
+        sections: [{ label: "SQL", value: sql, mono: true }],
+      }, "error");
+      return { ok: false, kind: "blocked", message: `SQL 安全检查未通过：${guarded.reason}`, filters: [], masks: [], guardedSql: "" };
+    }
     guardSpan.end(
       guarded.warnings.length ? `通过（${guarded.warnings.join("；")}）` : "通过",
-      [
-        { label: "允许的表", value: allowedTables.map((t) => t.name).join("、") || "无" },
-        { label: "SQL", value: guarded.sql, mono: true },
-      ],
+      {
+        metrics: [{ label: "允许的表", value: String(allowedTables.length) }, ...(guarded.warnings.length ? [{ label: "告警", value: guarded.warnings.join("；"), tone: "warn" as const }] : [])],
+        sections: [
+          { label: "允许的表", value: allowedTables.map((t) => t.name).join("、") || "无", mono: true },
+          { label: "闸门放行的 SQL", value: guarded.sql, mono: true },
+        ],
+      },
       guarded.warnings.length ? "warn" : "ok",
     );
-  } else {
-    guardSpan.end(`拦截：${guarded.reason}`, [{ label: "SQL", value: spec.sql ?? "", mono: true }], "error");
-  }
-  if (!guarded.ok) {
-    const msg = `SQL 安全检查未通过：${guarded.reason}`;
-    await persistRun({ runId, conversationId, userId: params.user.id, datasourceId: dsId, question, status: "blocked", sql: spec.sql, error: msg, durationMs: Date.now() - startedAt, contextUsed: contextSummary, tokens: tokensUsed });
-    return {
-      status: "blocked",
-      conversationId: conversationId!,
-      question,
-      sql: spec.sql,
-      error: msg,
-      title: spec.title,
-      explanation: spec.explanation,
-      context: contextSummary,
-      policy: { filters: [], masks: [] },
-      model: modelName,
-      tokens: tokensUsed,
-      trace: trace.finish(),
-    };
-  }
 
-  // ---- 行级 / 列级
-  const policySpan = trace.start("policy", "行级过滤 / 列级遮蔽");
-  const rewritten = applyRowRules(dialect, guarded.sql, plan.scope, dsId);
-  policySpan.end(
-    rewritten.filters.length || rewritten.masks.length
-      ? `${rewritten.filters.length} 条行级过滤，${rewritten.masks.length} 个列级遮蔽`
-      : "未命中任何数据范围",
-    [
-      { label: "行级过滤", value: rewritten.filters.map((f) => `${f.column} ${f.operator} (${f.values.join(",")})`).join("；") || "无", mono: true },
-      { label: "列级遮蔽", value: rewritten.masks.map((m) => `${m.column}:${m.action}`).join("；") || "无", mono: true },
-      { label: "最终 SQL", value: rewritten.sql, mono: true },
-    ],
-    rewritten.blocked.length ? "error" : "ok",
-  );
-  if (rewritten.blocked.length > 0) {
-    const msg = `字段 ${rewritten.blocked.join("、")} 受数据范围保护，不允许查询`;
-    await persistRun({ runId, conversationId, userId: params.user.id, datasourceId: dsId, question, status: "blocked", sql: spec.sql, guardedSql: guarded.sql, error: msg, durationMs: Date.now() - startedAt, contextUsed: contextSummary, tokens: tokensUsed });
-    return {
-      status: "blocked",
-      conversationId: conversationId!,
-      question,
-      sql: spec.sql,
-      error: msg,
-      context: contextSummary,
-      policy: { filters: rewritten.filters, masks: rewritten.masks },
-      model: modelName,
-      trace: trace.finish(),
-    };
-  }
-
-  // ---- 执行
-  const src = await getDriver(dsId);
-  const execSpan = trace.start("execute", "执行查询");
-  try {
-    const result = await withTimeout(src.driver.execute(rewritten.sql, { timeoutMs: 60_000, maxRows: 1000 }), 65_000, "查询超时");
-    execSpan.end(
-      `${result.rows.length} 行 × ${result.columns.length} 列`,
-      [{ label: "耗时", value: `${result.durationMs} ms` }],
+    // ---- 行级 / 列级
+    const policySpan = trace.start("policy", "行级过滤 / 列级遮蔽");
+    const rewritten = applyRowRules(dialect, guarded.sql, plan.scope, dsId!);
+    policySpan.end(
+      rewritten.filters.length || rewritten.masks.length
+        ? `${rewritten.filters.length} 条行级过滤，${rewritten.masks.length} 个列级遮蔽`
+        : "未命中任何数据范围",
+      {
+        metrics: [
+          { label: "行级过滤", value: String(rewritten.filters.length) },
+          { label: "列级遮蔽", value: String(rewritten.masks.length) },
+          ...(rewritten.blocked.length ? [{ label: "被拦截字段", value: rewritten.blocked.join("、"), tone: "error" as const }] : []),
+        ],
+        sections: [
+          { label: "行级过滤", value: rewritten.filters.map((f) => `${f.column} ${f.operator} (${f.values.join(",")})`).join("；") || "无", mono: true },
+          { label: "列级遮蔽", value: rewritten.masks.map((m) => `${m.column}:${m.action}`).join("；") || "无", mono: true },
+          { label: "改写后 SQL（实际执行）", value: rewritten.sql, mono: true },
+        ],
+      },
+      rewritten.blocked.length ? "error" : "ok",
     );
-    const rows = result.rows;
-    const durationMs = Date.now() - startedAt;
-    const warnings = [...guarded.warnings];
-    if (rows.length >= 1000) warnings.push("结果超过 1000 行，已截断");
+    if (rewritten.blocked.length > 0) {
+      return {
+        ok: false,
+        kind: "denied",
+        message: `字段 ${rewritten.blocked.join("、")} 受数据范围保护，不允许查询`,
+        filters: rewritten.filters,
+        masks: rewritten.masks,
+        guardedSql: guarded.sql,
+      };
+    }
 
-    const payload: Partial<AskResult> = {
-      status: "success",
-      question,
-      sql: spec.sql,
-      guardedSql: rewritten.sql,
-      title: spec.title,
-      thought: spec.thought,
-      explanation: spec.explanation,
-      chart: spec.chart,
-      xField: spec.xField,
-      yFields: spec.yFields,
-      columns: result.columns,
-      rows,
-      rowCount: rows.length,
-      durationMs,
-      context: contextSummary,
-      policy: { filters: rewritten.filters, masks: rewritten.masks },
-      warnings,
-      model: modelName,
-      tokens: tokensUsed,
-      trace: trace.finish(),
-    };
+    return { ok: true, rewrites: rewritten, warnings: guarded.warnings };
+  }
 
-    const msgId = await persistAssistant(conversationId!, payload as AskResult);
-    await persistRun({
-      runId,
-      conversationId,
-      userId: params.user.id,
-      datasourceId: dsId,
-      question,
-      status: "success",
-      sql: spec.sql,
-      guardedSql: rewritten.sql,
-      rowCount: rows.length,
-      durationMs,
-      tokens: tokensUsed,
-      contextUsed: contextSummary,
-    });
-    await bumpConversation(conversationId!, dsId, ctx);
-    await bumpPopularity(ctx);
-    return { ...(payload as AskResult), conversationId: conversationId!, messageId: msgId, runId };
-  } catch (e) {
-    const err = (e as Error).message;
-    const msg = `执行失败：${err}`;
-    await persistRun({ runId, conversationId, userId: params.user.id, datasourceId: dsId, question, status: "error", sql: spec.sql, guardedSql: rewritten.sql, error: msg, durationMs: Date.now() - startedAt, contextUsed: contextSummary, tokens: tokensUsed });
-    return {
+  // ---- 执行（含失败重试）
+  const src = await getDriver(dsId);
+  /** 执行 + 重试：失败且可修复时重新生成 SQL，再走一遍后处理与执行 */
+  let lastError: string | null = null;
+  for (let round = 1; round <= MAX_ATTEMPTS; round++) {
+    attempt = round;
+
+    // ---- 后处理：库名 / 中文标识符 / 闸门 / 权限
+    const pipeline = await postProcess(spec.sql ?? "");
+    if (!pipeline.ok) {
+      // 后处理被拦截（闸门 / 权限）：重试没有意义，错误性质与执行失败不同
+      if (pipeline.kind === "blocked") {
+        const payload: AskResult = {
+          status: "blocked",
+          conversationId: conversationId!,
+          question,
+          sql: spec.sql,
+          error: pipeline.message,
+          title: spec.title,
+          explanation: spec.explanation,
+          context: contextSummary,
+          policy: { filters: [], masks: [] },
+          model: modelName,
+          tokens: tokensUsed,
+          trace: trace.finish(),
+        };
+        await persistRun({ runId, conversationId, userId: params.user.id, datasourceId: dsId, question, status: "blocked", sql: spec.sql, error: pipeline.message, durationMs: Date.now() - startedAt, contextUsed: contextSummary, tokens: tokensUsed });
+        const { messageId } = await persistFailure(conversationId!, payload as AskResult & { status: "blocked" }, userTextFor(conversationId!));
+        return { ...payload, messageId, runId };
+      }
+      // 权限拦截
+      const payload: AskResult = {
+        status: "blocked",
+        conversationId: conversationId!,
+        question,
+        sql: spec.sql,
+        error: pipeline.message,
+        context: contextSummary,
+        policy: { filters: pipeline.filters, masks: pipeline.masks },
+        model: modelName,
+        trace: trace.finish(),
+      };
+      await persistRun({ runId, conversationId, userId: params.user.id, datasourceId: dsId, question, status: "blocked", sql: spec.sql, guardedSql: pipeline.guardedSql, error: pipeline.message, durationMs: Date.now() - startedAt, contextUsed: contextSummary, tokens: tokensUsed });
+      const { messageId } = await persistFailure(conversationId!, payload as AskResult & { status: "blocked" }, userTextFor(conversationId!));
+      return { ...payload, messageId, runId };
+    }
+
+    const { rewrites, warnings: guardWarnings } = pipeline;
+    const execSpan = trace.start(
+      "execute",
+      round === 1 ? "执行查询" : `执行查询（第 ${round} 次）`,
+      { sections: [{ label: "执行的 SQL", value: rewrites.sql, mono: true }] },
+    );
+    try {
+      const result = await withTimeout(src.driver.execute(rewrites.sql, { timeoutMs: 60_000, maxRows: 1000 }), 65_000, "查询超时");
+      execSpan.end(`${result.rows.length} 行 × ${result.columns.length} 列`, {
+        metrics: [
+          { label: "行数", value: String(result.rows.length) },
+          { label: "列数", value: String(result.columns.length) },
+          { label: "耗时", value: `${result.durationMs} ms` },
+        ],
+        tables: [{ label: "结果列", columns: ["列名", "类型"], rows: result.columns.map((c) => [c.name, c.type]) }],
+        sections: [{ label: "执行的 SQL", value: rewrites.sql, mono: true }],
+      });
+
+      const rows = result.rows;
+      const durationMs = Date.now() - startedAt;
+      const warnings = [...guardWarnings];
+      if (rows.length >= 1000) warnings.push("结果超过 1000 行，已截断");
+
+      const payload: Partial<AskResult> = {
+        status: "success",
+        question,
+        sql: spec.sql,
+        guardedSql: rewrites.sql,
+        title: spec.title,
+        thought: spec.thought,
+        explanation: spec.explanation,
+        chart: spec.chart,
+        xField: spec.xField,
+        yFields: spec.yFields,
+        columns: result.columns,
+        rows,
+        rowCount: rows.length,
+        durationMs,
+        context: contextSummary,
+        policy: { filters: rewrites.filters, masks: rewrites.masks },
+        warnings,
+        model: modelName,
+        tokens: tokensUsed,
+        trace: trace.finish(),
+      };
+
+      const { messageId: msgId } = await persistAssistant(conversationId!, payload as AskResult, userTextFor(conversationId!));
+      await persistRun({
+        runId, conversationId, userId: params.user.id, datasourceId: dsId, question,
+        status: "success", sql: spec.sql, guardedSql: rewrites.sql, rowCount: rows.length,
+        // 用户消息与助手消息是同一次插入（seq 相邻），轮次耗时不能把它们算进去
+        durationMs, tokens: tokensUsed, contextUsed: contextSummary, startedAt,
+      });
+      await bumpConversation(conversationId!, dsId!, ctx);
+      await bumpPopularity(ctx);
+      return { ...(payload as AskResult), conversationId: conversationId!, messageId: msgId, runId };
+    } catch (e) {
+      lastError = (e as Error).message;
+      execSpan.end(`执行失败：${lastError.slice(0, 160)}`, {
+        sections: [
+          { label: "错误", value: lastError, tone: "error" },
+          { label: "SQL", value: rewrites.sql, mono: true },
+        ],
+      }, "error");
+
+      // ---- 判定是否重试
+      const verdict = shouldRetryExecution(lastError, round, MAX_ATTEMPTS);
+      if (!verdict.retry) {
+        trace.note("retry", "不再重试", `${verdict.reason}：${lastError.slice(0, 120)}`, "warn");
+        break;
+      }
+      trace.note("retry", `将重试（第 ${round + 1} 次）`, verdict.reason, "warn");
+
+      retryFeedback = verdict.hint ?? null;
+      const regen = await regenerate(lastError);
+      if (!regen || !regen.sql) {
+        trace.note("retry", "放弃重试", "重新生成未产出可用 SQL", "error");
+        break;
+      }
+      // 降级场景下 regenerate 已整体替换 spec（含 title/chart），这里只补 sql；
+      // 非降级场景也要覆盖 sql，因为模型可能同时改了图表配置。
+      spec.clarify = null;
+      if (!regen.downgraded) {
+        spec.sql = regen.sql;
+      }
+    }
+  }
+
+  // ---- 所有尝试都失败
+  const msg = `执行失败：${lastError ?? "未知错误"}${attempt > 1 ? `（已尝试 ${attempt} 次）` : ""}`;
+  await persistRun({ runId, conversationId, userId: params.user.id, datasourceId: dsId, question, status: "error", sql: spec.sql, error: msg, durationMs: Date.now() - startedAt, contextUsed: contextSummary, tokens: tokensUsed });
+  {
+    const payload: AskResult = {
       status: "error",
       conversationId: conversationId!,
       question,
       sql: spec.sql,
-      guardedSql: rewritten.sql,
       title: spec.title,
       explanation: spec.explanation,
       error: msg,
       context: contextSummary,
-      policy: { filters: rewritten.filters, masks: rewritten.masks },
+      policy: { filters: [], masks: [] },
       model: modelName,
       tokens: tokensUsed,
       trace: trace.finish(),
     };
+    const { messageId } = await persistFailure(conversationId!, payload as AskResult & { status: "error" }, userTextFor(conversationId!));
+    return { ...payload, messageId, runId };
   }
 }
 
@@ -550,6 +936,146 @@ function summarizeContext(ctx: RetrievedContext): NonNullable<AskResult["context
   };
 }
 
+/** 一句话概括 system prompt 的结构（章节标题），展开后看全文 */
+function promptDigest(system: string): string {
+  const heads = Array.from(system.matchAll(/^#{2,3}\s+(.+)$/gm)).map((m) => m[1].trim());
+  return heads.length ? `${system.length} 字符 · ${heads.length} 个章节：${heads.join(" / ")}` : `${system.length} 字符`;
+}
+
+/** IR 生成（含失败重试）的尝试记录 */
+function attemptsTable(rows: (string | number)[][]): TraceOutput["tables"] {
+  if (rows.length === 0) return undefined;
+  return [
+    {
+      label: "IR 生成尝试",
+      columns: ["次", "结果码", "说明", "tokens"],
+      rows,
+      tones: Object.fromEntries(rows.map((r, i) => [`${i}:1`, r[1] === "ok" ? "success" : "error" as const])),
+    },
+  ];
+}
+
+/** 命中原因 → 一句人能读的短语（与列级/表级 matchedBy 的 kind 一一对应） */
+const MATCH_LABEL: Record<MatchReason["kind"], string> = {
+  name: "列名",
+  displayName: "中文名",
+  alias: "别名",
+  keyword: "关键词",
+  sample: "样例值",
+  comment: "注释",
+  confirmed: "用户确认",
+  tag: "标签",
+  tableName: "表名",
+};
+
+function whyMatched(reasons: MatchReason[], max = 4): string {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const r of reasons) {
+    const text = `${MATCH_LABEL[r.kind] ?? r.kind}「${r.text}」`;
+    if (seen.has(text)) continue;
+    seen.add(text);
+    out.push(text);
+    if (out.length >= max) break;
+  }
+  return out.join(" + ");
+}
+
+/**
+ * 检索阶段的输出：候选表排行表 + 表内命中列 + 被排除/被遮蔽的列。
+ *
+ * 治理人员最关心的是「为什么是这几张表」以及「哪张表差一点没被召回」，
+ * 所以这里把全部候选（而不只是入选的）按分数排序后都列出来。
+ */
+function recallTraceOutput(ctx: RetrievedContext): [string, TraceOutput] {
+  const cands = [...(ctx.candidates ?? [])];
+  const maxScore = Math.max(0, ...cands.map((c) => c.score));
+  const selected = new Set(ctx.tables.map((t) => t.name));
+
+  /** 分数构成：把加分项写成 `列命中 4.20 + 沿用 2.50`，一眼看出高分是谁贡献的 */
+  const partsText = (c: (typeof cands)[number]): string => {
+    const p = c.parts;
+    const items: [string, number][] = [
+      ["列命中", p.columnHits],
+      ["表名", p.tableName],
+      ["业务域", p.domain],
+      ["认证", p.certified],
+      ["会话沿用", p.pinned],
+      ["热度", p.popularity],
+    ];
+    const shown = items.filter(([, v]) => v > 0).map(([k, v]) => `${k} ${v.toFixed(2)}`);
+    return shown.length ? shown.join(" + ") : "无加分";
+  };
+
+  const rank: TraceTable = {
+    label: "表级打分（全部候选，按分数降序）",
+    columns: ["#", "表", "分数", "状态", "命中列", "分数构成", "为什么命中"],
+    rows: cands.map((c, i) => [
+      i + 1,
+      c.displayName && c.displayName !== c.name ? `${c.name}（${c.displayName}）` : c.name,
+      c.score.toFixed(2),
+      selected.has(c.name) ? "入选" : "落选",
+      `${c.hitColumns}/${c.totalColumns}`,
+      partsText(c),
+      whyMatched(c.matchedBy) || "—",
+    ]),
+    // 只有真正被选中的行才高亮（指标表强制入选时排名可能在 TopN 之外）
+    highlight: cands.flatMap((c, i) => (selected.has(c.name) ? [i] : [])),
+    tones: Object.fromEntries(
+      cands.flatMap((c, i) => [
+        [`${i}:2`, c.score >= maxScore * 0.999 && c.score > 0 ? "success" : c.score > 0 ? "default" : "muted"],
+        [`${i}:3`, selected.has(c.name) ? "success" : "muted"],
+      ]),
+    ),
+    note:
+      cands.length > ctx.tables.length
+        ? `共 ${cands.length} 张候选，取前 ${ctx.tables.length} 张入选（指标所在表强制入选、会话沿用的表 +2.5 分）`
+        : `共 ${cands.length} 张候选，全部入选`,
+  };
+
+  const tables: TraceTable[] = [rank];
+  for (const t of ctx.tables) {
+    const hits = t.columns.filter((c) => c.score > 0);
+    const masked = t.maskedColumns ?? [];
+    const denied = t.deniedColumns ?? [];
+    tables.push({
+      label: `${t.name} · 命中列（${hits.length}/${t.columns.length}）`,
+      columns: ["列", "分数", "命中原因", "类型"],
+      rows: (hits.length ? hits : t.columns.slice(0, 8)).map((c) => [
+        c.displayName && c.displayName !== c.name ? `${c.name}（${c.displayName}）` : c.name,
+        c.score > 0 ? c.score.toFixed(2) : "—",
+        whyMatched(c.matchedBy) || "未命中（按语义类型排在前列）",
+        c.semanticType || c.dataType,
+      ]),
+      note: [
+        hits.length ? `${hits.length} 列命中；其余 ${t.columns.length - hits.length} 列作为未命中列一并交给下游（拉宽需要时间和关联键）` : "无命中列",
+        masked.length ? `列级遮蔽：${masked.join("、")}` : "",
+        denied.length ? `列级禁用（未输出）：${denied.join("、")}` : "",
+      ]
+        .filter(Boolean)
+        .join("；"),
+    });
+  }
+
+  const sections: NonNullable<TraceOutput["sections"]> = [];
+  if (ctx.notes.length) sections.push({ label: "提示", value: ctx.notes.join("\n"), tone: "warn" });
+
+  const summary = `召回 ${ctx.tables.length} 张表（${ctx.tables.map((t) => t.name).join("、") || "无"}），置信度 ${ctx.confidence}`;
+  return [
+    summary,
+    {
+      summary,
+      metrics: [
+        { label: "入选表", value: String(ctx.tables.length) },
+        { label: "候选表", value: String(cands.length), tone: "muted" },
+        { label: "置信度", value: ctx.confidence, tone: ctx.confidence === "low" ? "warn" : ctx.confidence === "high" ? "success" : "default" },
+      ],
+      tables,
+      sections: sections.length ? sections : undefined,
+    },
+  ];
+}
+
 const INTENT_LABEL = { data: "数据问题，走问数链路", chitchat: "闲聊，直接回复", meta: "平台问题，按元数据回答" } as const;
 
 /**
@@ -571,8 +1097,10 @@ async function answerDirectly(args: {
   userId: string;
   startedAt: number;
   tokensSoFar: number;
+  /** 首次落库时取走本轮用户提问（与助手回答同一次写入） */
+  userTextFor: (conversationId: string) => string | undefined;
 }): Promise<AskResult> {
-  const { kind, question, history, dsId, plan, llm, trace, runId, conversationId, userId, startedAt } = args;
+  const { kind, question, history, dsId, plan, llm, trace, runId, conversationId, userId, startedAt, userTextFor } = args;
 
   const replySpan = trace.start("reply", kind === "chitchat" ? "生成闲聊回复" : "按平台元数据回答");
   let text = "";
@@ -599,11 +1127,17 @@ async function answerDirectly(args: {
       }
       replySpan.end(
         `${facts.visibleTables}/${facts.totalTables} 张可见表，${facts.metrics.length} 个指标`,
-        [
-          { label: "可见表", value: facts.tables.map((t) => t.name).join("、") || "无", mono: true },
-          { label: "指标", value: facts.metrics.map((m) => m.name).join("、") || "无" },
-          { label: "数据范围", value: facts.unrestricted ? "不限" : facts.scopes.join("、") || "无" },
-        ],
+        {
+          metrics: [
+            { label: "可见表", value: `${facts.visibleTables}/${facts.totalTables}` },
+            { label: "指标", value: String(facts.metrics.length) },
+            { label: "数据范围", value: facts.unrestricted ? "不限" : facts.scopes.join("、") || "无" },
+          ],
+          sections: [
+            { label: "可见表", value: facts.tables.map((t) => t.name).join("、") || "无", mono: true },
+            { label: "指标", value: facts.metrics.map((m) => m.name).join("、") || "无" },
+          ],
+        },
       );
     }
   } catch (e) {
@@ -637,7 +1171,7 @@ async function answerDirectly(args: {
     trace: trace.finish(),
   };
 
-  const msgId = await persistAssistant(conversationId, payload);
+  const { messageId: msgId } = await persistAssistant(conversationId, payload, userTextFor(conversationId!));
   await persistRun({
     runId,
     conversationId,
@@ -648,26 +1182,99 @@ async function answerDirectly(args: {
     durationMs,
     tokens,
     contextUsed: { intent: kind, skipped: "直接回答，未检索数据" },
+    startedAt,
   });
   return { ...payload, messageId: msgId, runId };
 }
 
-async function persistAssistant(conversationId: string, payload: Partial<AskResult>): Promise<string> {
-  const id = newId("msg");
-  await db.insert(messages).values({
-    id,
-    conversationId,
-    role: "assistant",
-    content: payload.explanation || payload.error || payload.title || "",
-    payload: toJson(payload),
-    createdAt: nowSeconds(),
-  });
-  return id;
+/**
+ * 取会话内下一个写入序号。
+ *
+ * 为什么需要：createdAt 只有秒级精度，一次问数里 user 与 assistant 常在同一秒落库，
+ * 单靠 createdAt 排序不稳定，刷新后时间线会错乱。seq 保证写入顺序可复现。
+ */
+/** 老库尚未跑迁移时补建 seq 列（幂等），避免写入直接报 no such column */
+let seqColumnEnsured = false;
+async function ensureSeqColumn(): Promise<void> {
+  if (seqColumnEnsured) return;
+  try {
+    const { client } = await import("@/server/db");
+    await client.execute("ALTER TABLE messages ADD COLUMN seq INTEGER NOT NULL DEFAULT 0");
+  } catch {
+    // 列已存在或表不存在都会抛错：忽略，由后续写入暴露真正的问题
+  }
+  seqColumnEnsured = true;
+}
+
+async function nextSeq(conversationId: string): Promise<number> {
+  await ensureSeqColumn();
+  const [row] = await db
+    .select({ maxSeq: sql<number>`coalesce(max(${messages.seq}), 0)` })
+    .from(messages)
+    .where(eq(messages.conversationId, conversationId));
+  return (row?.maxSeq ?? 0) + 1;
+}
+
+/**
+ * 失败 / 拦截轮次也要落 messages。
+ *
+ * 为什么必须：这些轮次原先只写 query_runs，messages 里是空的 ——
+ * 刷新会话后整轮凭空消失，用户看到的就是「历史还原不回来」。
+ * 落库时只保留对复盘有用的字段（SQL、错误原因），trace 丢掉以免 payload 过大。
+ */
+async function persistFailure(
+  conversationId: string,
+  payload: AskResult & { status: "blocked" | "error" },
+  userText?: string,
+): Promise<{ messageId: string; userMessageId?: string }> {
+  const { trace: _trace, ...rest } = payload;
+  return persistAssistant(conversationId, rest as Partial<AskResult>, userText);
+}
+
+/**
+ * 写入一条助手消息，**可以顺带补写本轮的用户提问**。
+ *
+ * 为什么要这里写用户消息：时间线由 seq 决定，而 seq 是「写的时候」取的。
+ * 过去 API 先把用户消息落库、再跑 ask —— 澄清轮只要在 1 秒内返回（召回命中直接问，
+ * 不调模型），助手消息反而更早落库，于是历史顺序变成「澄清卡片 → 用户提问」，
+ * 刷新页面后卡片会跑到问题上面。同一轮的提问与回答必须在**同一次插入**里按先后落库。
+ */
+async function persistAssistant(
+  conversationId: string,
+  payload: Partial<AskResult>,
+  /** 本轮用户提问：非空时与助手消息一起写入，保证提问在前 */
+  userText?: string,
+): Promise<{ messageId: string; userMessageId?: string }> {
+  const messageId = newId("msg");
+  const userMessageId = userText?.trim() ? newId("msg") : undefined;
+  const createdAt = nowSeconds();
+  const base = await nextSeq(conversationId);
+  await db.insert(messages).values([
+    ...(userMessageId ? [{ id: userMessageId, conversationId, role: "user", content: userText!.trim(), payload: "{}", createdAt, seq: base }] : []),
+    {
+      id: messageId,
+      conversationId,
+      role: "assistant",
+      content: payload.explanation || payload.error || payload.title || "",
+      payload: toJson(payload),
+      createdAt,
+      seq: base + (userMessageId ? 1 : 0),
+    },
+  ]);
+  return { messageId, userMessageId };
 }
 
 export async function persistUserMessage(conversationId: string, content: string): Promise<string> {
   const id = newId("msg");
-  await db.insert(messages).values({ id, conversationId, role: "user", content, payload: "{}", createdAt: nowSeconds() });
+  await db.insert(messages).values({
+    id,
+    conversationId,
+    role: "user",
+    content,
+    payload: "{}",
+    createdAt: nowSeconds(),
+    seq: await nextSeq(conversationId),
+  });
   return id;
 }
 
@@ -684,7 +1291,7 @@ async function loadTurnHistory(conversationId: string): Promise<TurnMessage[]> {
     .select()
     .from(messages)
     .where(eq(messages.conversationId, conversationId))
-    .orderBy(asc(messages.createdAt));
+    .orderBy(asc(messages.seq), asc(messages.createdAt));
 
   const isInsertedSql = (content: string) => /^\s*(select|with)\b/i.test(content) && /\bfrom\b/i.test(content);
 
@@ -723,6 +1330,8 @@ async function persistRun(r: {
   tokens?: number;
   contextUsed?: unknown;
   error?: string;
+  /** 本轮开始时间：落库时间由它推出来，避免把「写完消息之后再写 run」的耗时算进轮次 */
+  startedAt?: number;
 }) {
   await db.insert(queryRuns).values({
     id: r.runId,
@@ -738,8 +1347,89 @@ async function persistRun(r: {
     tokens: r.tokens ?? 0,
     contextUsed: toJson(r.contextUsed ?? {}),
     errorMessage: r.error ?? "",
-    createdAt: nowSeconds(),
+    createdAt: r.startedAt != null ? Math.floor(r.startedAt / 1000) : nowSeconds(),
   });
+}
+
+/**
+ * 澄清期间的召回快照。
+ *
+ * 澄清是**召回之后**的决策：用户看到的候选集就是第一轮的结果。
+ * 如果第二轮重新召回，候选集会因为问题文本变化而漂移（实测同一张表分数从 1.84 → 3.62），
+ * 用户明确选过的表甚至可能被挤出 TopN。
+ *
+ * 所以第一轮把完整 RetrievedContext 存进会话，第二轮原样复用，跳过召回。
+ */
+type RecallSnapshot = {
+  /** 第一轮的问题原文（还原「用户最初问的是什么」） */
+  question: string;
+  /** 快照所属数据源，换了数据源就不能复用 */
+  datasourceId: string;
+  ctx: RetrievedContext;
+  /** 用户确认的表名（在候选集里会被标注为「已确认」） */
+  confirmedTable?: string;
+  savedAt: number;
+};
+
+/**
+ * 澄清时保存召回快照，供第二轮直接复用（跳过重新检索）。
+ *
+ * 保留会话原有的 tableIds（pinned 用），只把 recallSnapshot 塞进去。
+ */
+async function saveRecallSnapshot(conversationId: string, snap: RecallSnapshot) {
+  const [row] = await db.select({ context: conversations.context }).from(conversations).where(eq(conversations.id, conversationId)).limit(1);
+  const prev = parseJson<Record<string, unknown>>(row?.context, {});
+  await db
+    .update(conversations)
+    .set({ context: toJson({ ...prev, recallSnapshot: snap }), updatedAt: nowSeconds() })
+    .where(eq(conversations.id, conversationId));
+}
+
+/** 用户确认过的表额外加分：足够让它排到第一，又不至于压过任何绝对性判断 */
+export const CONFIRMED_TABLE_BONUS = 5;
+
+/**
+ * 把「用户确认的表」写进召回结果。
+ *
+ * 两件事：
+ *   1. **加分**：确保它在候选表里排第一（后续 IR 生成会优先以它作 base）
+ *   2. **加注释**：在表上标注来源，`buildSystemPrompt` 会把注释渲染给模型，
+ *      让模型知道「这张表是用户明确选过的」，而不是它自己猜的
+ *
+ * 注意：只标注，不改变用户原问题 —— 不把表名拼回问题文本，
+ * 避免表名整词命中（权重 1.20）污染分数。
+ */
+function applyConfirmedTable(ctx: RetrievedContext, tableName?: string | null): RetrievedContext {
+  if (!tableName) return ctx;
+  const key = tableName.toLowerCase();
+  const tables = ctx.tables.map((t) => {
+    if (t.name.toLowerCase() !== key) return t;
+    return {
+      ...t,
+      score: t.score + CONFIRMED_TABLE_BONUS,
+      /** 供 prompt 渲染的标记 */
+      confirmed: true,
+      matchedBy: [
+        ...t.matchedBy,
+        { kind: "confirmed" as const, text: "用户已确认使用此表", token: t.name, strength: 1 },
+      ],
+    };
+  });
+  // 重新排序：确认过的表必然在最前
+  tables.sort((a, b) => b.score - a.score);
+  return { ...ctx, tables, notes: [...ctx.notes, `用户已确认使用 ${tableName}`] };
+}
+
+/** 会话上下文 → 召回快照（不存在/已失效则返回 null） */
+function readRecallSnapshot(raw: string | null | undefined, datasourceId: string): RecallSnapshot | null {
+  const c = parseJson<{ recallSnapshot?: RecallSnapshot }>(raw, {});
+  const snap = c.recallSnapshot;
+  if (!snap || !snap.ctx || !Array.isArray(snap.ctx.tables)) return null;
+  // 数据源变了就不能复用（候选表属于特定数据源）
+  if (snap.datasourceId !== datasourceId) return null;
+  // 超过 30 分钟视为过期，避免拿很久以前的候选集回答新问题
+  if (Date.now() - (snap.savedAt ?? 0) > 30 * 60_000) return null;
+  return snap;
 }
 
 async function bumpConversation(conversationId: string, dsId: string, ctx: RetrievedContext) {
@@ -779,14 +1469,62 @@ export async function explainPolicy(user: SessionUser, datasourceId: string) {
 
 export { semanticTerms, qualify };
 
-/* ------------------------------------------------------------------ 两阶段宽表流程 */
+/* ------------------------------------------------------------------ 两阶段宽表流程（IR 引擎） */
+
+/** 读取物理表 → 列，供引擎校验表/列存在性 */
+async function loadTableWorld(dsId: string): Promise<TableWorld> {
+  const objs = await db.select().from(objects).where(and(eq(objects.datasourceId, dsId), eq(objects.missing, 0)));
+  const ids = objs.map((o) => o.id);
+  const cols = ids.length ? await db.select().from(columns).where(inArray(columns.objectId, ids)) : [];
+  const byObject = new Map<string, Set<string>>();
+  for (const c of cols) {
+    if (c.enabled !== 1) continue;
+    if (!byObject.has(c.objectId)) byObject.set(c.objectId, new Set());
+    byObject.get(c.objectId)!.add(c.name);
+  }
+  const map = new Map<string, Set<string>>();
+  // ClickHouse / PG 必须带库名，MySQL / SQLite 由连接绑定库，不走这里
+  const schemas = new Map<string, string>();
+  for (const o of objs) {
+    const key = o.name.toLowerCase();
+    map.set(key, byObject.get(o.id) ?? new Set());
+    if (o.schemaName) schemas.set(key, o.schemaName);
+  }
+  return { columns: map, schemas };
+}
+
+/** 数据库里的关联关系 → 引擎的 GraphEdge（用物理表名表达，不依赖 id） */
+async function loadGraphEdges(dsId: string): Promise<GraphEdge[]> {
+  const [relRows, objs] = await Promise.all([
+    db.select().from(semanticRelations).where(and(eq(semanticRelations.datasourceId, dsId), eq(semanticRelations.enabled, 1))),
+    db.select().from(objects).where(eq(objects.datasourceId, dsId)),
+  ]);
+  const nameOf = new Map(objs.map((o) => [o.id, o.name]));
+  const out: GraphEdge[] = [];
+  for (const r of relRows) {
+    const l = nameOf.get(r.leftTableId);
+    const rr = nameOf.get(r.rightTableId);
+    if (!l || !rr) continue;
+    out.push({
+      id: r.id,
+      leftTable: l,
+      leftColumns: parseCols(r.leftColumn),
+      rightTable: rr,
+      rightColumns: parseCols(r.rightColumn),
+      conditions: parseConditions(r.conditions),
+      joinType: r.joinType === "inner" ? "inner" : "left",
+      cardinality: r.cardinality as GraphEdge["cardinality"],
+    });
+  }
+  return out;
+}
 
 /**
- * 阶段 A：模型只产出「宽表计划」→ 系统按配置的关联关系确定性拉宽成 w。
- * 阶段 B：模型在 w 上写任意复杂的 SQL（允许子查询 / 窗口函数 / CTE）。
+ * 阶段 A：模型产出 IR（只要表 + 列 + 行过滤），引擎确定性拉宽成宽表 w。
+ * 阶段 B：模型在 w 上写计算 SQL。
  *
- * 返回 null 表示「本次不走两阶段」（单表、或计划被判定为无需拉宽），调用方回退到单阶段。
- * 抛异常表示两阶段失败，调用方同样回退。
+ * 失败码是确定性的（no_path / fanout / direction_violation …），带错误重试一次 IR 生成。
+ * 返回 null 表示「本次不走两阶段」，调用方回退单阶段。
  */
 async function planWide(args: {
   ctx: RetrievedContext;
@@ -797,6 +1535,8 @@ async function planWide(args: {
   dsId: string;
   trace: Tracer;
   notice: (msg: string) => void;
+  /** 上一轮执行失败的错误原文：作为额外提示交给模型，让它避开同样的错 */
+  failureHint?: string;
 }): Promise<{
   spec: GenSpec & { sql?: string };
   wideSql: string;
@@ -805,133 +1545,262 @@ async function planWide(args: {
   joined: string[];
   model?: string;
   tokens: number;
-  /** 阶段 A 就判定要澄清时透传 */
-  clarify: string | null;
+  clarify: ClarifyRequest | null;
 } | null> {
   const { ctx, question, history, llm, dialect, dsId, trace } = args;
-  const tableIds = ctx.tables.map((t) => t.id);
 
-  // 候选表之间的关联关系（两端都在候选集里才有意义）
-  const relRows = await db
-    .select()
-    .from(semanticRelations)
-    .where(and(eq(semanticRelations.datasourceId, dsId), eq(semanticRelations.enabled, 1)));
-  const edges: RelationEdge[] = relRows.filter(
-    (r) => tableIds.includes(r.leftTableId) && tableIds.includes(r.rightTableId),
-  );
-  // 没有任何关联关系就没有拉宽的基础，直接走单阶段
+  const [edges, world] = await Promise.all([loadGraphEdges(dsId), loadTableWorld(dsId)]);
   if (edges.length === 0) {
-    args.notice("候选表之间没有配置关联关系，跳过宽表流程");
+    args.notice("数据源没有配置关联关系，跳过宽表流程");
     return null;
   }
 
-  const tables: TableRef[] = ctx.tables.map((t) => ({ id: t.id, name: t.name, schema: t.schema }));
-  const derived = deriveBase(tableIds, edges);
-
-  // ---- 阶段 A：出计划
+  // ---- 阶段 A：产出 IR
   const planSystem = buildWidePlanPrompt(ctx, dialect);
-  const planSpan = trace.start("plan", "阶段 A：生成宽表计划");
-  const planRaw = await chat(llm, [
-    { role: "system", content: planSystem },
-    ...buildMessageList(question, history),
-  ], { json: true, timeoutMs: 120_000 });
-  planSpan.tokens(planRaw.usage.total);
-
-  const planJson = extractJson<{
-    base?: string;
-    joins?: { table?: string; columns?: string[] }[];
-    keepColumns?: string[];
-    filters?: { table?: string; column?: string; op?: string; value?: string | string[] }[];
-    complexity?: string;
-    clarify?: string | null;
-  }>(planRaw.content);
-
-  if (planJson.clarify) {
-    planSpan.end(`要求澄清：${planJson.clarify}`, undefined, "warn");
-    return {
-      spec: { clarify: planJson.clarify, sql: "" },
-      wideSql: "",
-      columns: [],
-      base: "",
-      joined: [],
-      model: planRaw.model,
-      tokens: planRaw.usage.total,
-      clarify: planJson.clarify,
-    };
-  }
-
-  // ---- 校验并解析计划
-  const candidates = ctx.tables.map((t) => ({
-    table: { id: t.id, name: t.name, schema: t.schema },
-    columns: new Set(t.columns.map((c) => c.name)),
-  }));
-  const resolved = resolvePlan(planJson, candidates, edges, derived.baseId);
-  if (!resolved.ok) {
-    planSpan.end(`计划不可用：${resolved.reason}`, undefined, "warn");
-    args.notice(`宽表计划不可用：${resolved.reason}`);
-    return null;
-  }
-  planSpan.end(
-    `base=${ctx.tables.find((t) => t.id === resolved.plan.baseTableId)?.name ?? "?"}，${resolved.plan.joins.length} 张关联表，${resolved.plan.keepColumns.length} 列`,
-    [
-      { label: "基底表", value: ctx.tables.find((t) => t.id === resolved.plan.baseTableId)?.name ?? "?", mono: true },
-      { label: "复杂度", value: resolved.plan.complexity === "complex" ? "复杂（走第二阶段）" : "简单" },
-      { label: "原始计划", value: JSON.stringify(planJson), mono: true },
+  const planMessages = buildMessageList(question, history);
+  const planSpan = trace.start("plan", "阶段 A：生成拉宽计划（IR）", {
+    metrics: [
+      { label: "问题", value: question },
+      { label: "上下文", value: `${ctx.tables.length} 张候选表、${ctx.tables.reduce((n, t) => n + t.columns.length, 0)} 个列` },
+      { label: "模型", value: llm.model },
+      { label: "方言", value: dialect },
     ],
-  );
+    /** 真正发给模型的消息：input 先放入首轮的 system + 历史 + 本轮问题 */
+    messages: [{ role: "system" as const, content: planSystem }, ...planMessages],
+    sections: [{ label: "提示词摘要", value: promptDigest(planSystem), mono: true }],
+  });
+  let tokensUsed = 0;
+  let modelName: string | undefined;
 
-  // ---- 组装拉宽 SQL
-  const wideSpan = trace.start("wide", "确定性拉宽成 CTE");
-  const wide = buildWideSql(
-    { baseTableId: resolved.plan.baseTableId, joins: resolved.plan.joins, keepColumns: resolved.plan.keepColumns },
-    tables,
-    edges,
-    dialect,
-  );
-  if (!wide.ok) {
-    wideSpan.end(`拉宽失败：${wide.reason}`, undefined, "warn");
-    args.notice(`拉宽失败：${wide.reason}`);
+  let engine: ReturnType<typeof runWideEngine> | null = null;
+  let rawPlan: unknown = null;
+  let lastFail: { code: string; detail: string } | null = null;
+  const attempts: (string | number)[][] = [];
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const messages = [
+      { role: "system" as const, content: planSystem },
+      ...planMessages,
+    ];
+    if (lastFail) {
+      // 带失败原因重试：失败码是结构化的，模型能据此修正
+      messages.push({
+        role: "user" as const,
+        content: `上一份计划无法执行：${lastFail.detail}（错误码 ${lastFail.code}）。请修正后重新只输出 JSON。`,
+      });
+    } else if (attempt === 0 && args.failureHint) {
+      // 上一轮执行失败（SQL 层面）：让模型调整要拉的列，避免再写出同样的错
+      messages.push({
+        role: "user" as const,
+        content: `上一次按这份计划拉宽后执行失败了，数据库返回：\n「${args.failureHint.slice(0, 500)}」\n请据此调整要拉取的列（例如换成正确的字段、补上缺失的列）后重新输出 JSON。`,
+      });
+    }
+    /**
+     * 每次真正发出的 messages 都记一份（带失败原因的重试会多一条 user 消息）。
+     * 首轮已在 span.start 的 input 里，重试轮在这里追加，保持「实际请求」的真实形态。
+     */
+    if (attempt > 0) {
+      planSpan.input(traceMessages(messages));
+    }
+    const planRaw = await chat(llm, messages, { json: true, timeoutMs: 120_000 });
+    planSpan.tokens(planRaw.usage.total);
+    tokensUsed += planRaw.usage.total;
+    modelName = planRaw.model;
+
+    let planJson: unknown;
+    try {
+      planJson = extractJson<unknown>(planRaw.content);
+    } catch (e) {
+      lastFail = { code: "plan_invalid", detail: `输出不是合法 JSON：${(e as Error).message}` };
+      attempts.push([attempt + 1, "plan_invalid", "输出不是合法 JSON", planRaw.usage.total]);
+      continue;
+    }
+    rawPlan = planJson;
+
+    // 模型要求澄清（字符串或结构化对象都接受）
+    const maybeClarify = (planJson as { clarify?: unknown })?.clarify;
+    const hasClarify =
+      (typeof maybeClarify === "string" && maybeClarify.trim()) ||
+      (maybeClarify && typeof maybeClarify === "object");
+    if (hasClarify) {
+      const req = normalizeClarify(maybeClarify, "无法确定要用哪些表和字段，请补充说明。", "plan");
+      planSpan.end(`要求澄清：${req.question}`, {
+        metrics: [{ label: "模型", value: planRaw.model ?? "-" }],
+        sections: [{ label: "澄清问题", value: req.question, tone: "warn" }],
+      }, "warn");
+      return {
+        spec: { clarify: null, sql: "" },
+        wideSql: "",
+        columns: [],
+        base: "",
+        joined: [],
+        model: modelName,
+        tokens: tokensUsed,
+        clarify: req,
+      };
+    }
+
+    engine = runWideEngine({ rawPlan: planJson, edges, world, dialect });
+    attempts.push([attempt + 1, engine.ok ? "ok" : engine.code, engine.ok ? "通过" : engine.detail, planRaw.usage.total]);
+    if (engine.ok) break;
+    lastFail = { code: engine.code, detail: engine.detail };
+    trace.note("fallback", `IR 第 ${attempt + 1} 次执行失败`, `${engine.code}：${engine.detail}`, "warn");
+  }
+
+  if (!engine || !engine.ok) {
+    planSpan.end(
+      `IR 无法执行：${lastFail?.detail ?? "未知"}`,
+      {
+        metrics: [{ label: "失败码", value: lastFail?.code ?? "-", tone: "error" }],
+        sections: [{ label: "模型输出的 IR", value: JSON.stringify(rawPlan, null, 2), mono: true }],
+        tables: attemptsTable(attempts),
+      },
+      "warn",
+    );
+    args.notice(`宽表计划不可用：${lastFail?.detail ?? "未知"}，已回退单阶段`);
     return null;
   }
+
+  const wide = engine;
+
+  // 阶段 A 的结果：模型给了什么计划、引擎校验通过了第几次
+  /**
+   * trace 展示用的 refs。
+   *
+   * 注意：这里读到的是**模型给的原始 IR**，不保证符合契约
+   * （例如 where 是对象而不是数组）。展示代码绝不能让整个流程挂掉 ——
+   * 之前 (r.where ?? []).map 就因 where 是对象而抛错，
+   * 被上层 catch 后整条宽表链路被判失败并回退单阶段。
+   */
+  const irRefs = Array.isArray((rawPlan as WidePlan)?.refs) ? (rawPlan as WidePlan).refs : [];
+  const renderWhere = renderWhereSafe;
+  planSpan.end(
+    `base=${irRefs.find((r) => r.ref === (rawPlan as WidePlan).base)?.table ?? "-"}，${irRefs.length} 个引用、${irRefs.reduce(
+      (n, r) => n + (r.columns?.length ?? 0),
+      0,
+    )} 列`,
+    {
+      metrics: [
+        { label: "尝试次数", value: `${attempts.length} 次`, tone: attempts.length > 1 ? "warn" : "default" },
+        { label: "模型", value: modelName ?? "-" },
+        { label: "IR 引用", value: `${irRefs.length} 个（${irRefs.map((r) => String(r?.ref ?? "?")).join("、") || "-"}）` },
+      ],
+      tables: [
+        {
+          label: "IR：要拉进宽表的表与列",
+          columns: ["ref", "表", "列", "行过滤"],
+          rows: irRefs.map((r) => [
+            String(r.ref ?? "?") + (r.ref === (rawPlan as WidePlan).base ? "（base）" : ""),
+            String(r.table ?? "?"),
+            Array.isArray(r.columns) ? r.columns.join("、") : String(r.columns ?? "—"),
+            renderWhere(r.where),
+          ]),
+          note: "IR 只表达「哪些表的哪些原始列」；JOIN 路径、方向、扇出由下一步的拉宽引擎判定",
+        },
+        ...(attempts.length > 1 ? attemptsTable(attempts) ?? [] : []),
+      ],
+      sections: [{ label: "模型输出原文（IR）", value: JSON.stringify(rawPlan, null, 2), mono: true }],
+    },
+  );
+
+  // ---- 拉宽：确定性引擎把 IR + 关联关系 → 明细宽表
+  const wideSpan = trace.start("wide", "拉宽：IR → 宽表 SQL", {
+    metrics: [
+      { label: "base", value: rawPlan && typeof rawPlan === "object" ? String((rawPlan as { base?: unknown }).base ?? "-") : "-" },
+      { label: "IR 引用", value: `${wide.involved.length - wide.bridges.length} 张表` },
+      { label: "关联关系", value: `${edges.length} 条可用` },
+      { label: "参与表", value: wide.involved.join("、") },
+    ],
+    tables: [
+      {
+        label: "引擎输入：IR 声明的引用",
+        columns: ["ref", "表", "列"],
+        rows: irRefs.map((r) => [r.ref, r.table, r.columns.join("、")]),
+        note: `关联图：${edges.length} 条启用关系；表世界：${world.columns.size} 张表的列快照`,
+      },
+    ],
+    sections: attempts.length > 1 ? [{ label: "IR 生成记录", value: attempts.map((a) => `第 ${a[0]} 次：${a[1]}（${a[2]}）`).join("\n"), mono: true, tone: "muted" }] : undefined,
+  });
+
   wideSpan.end(
-    `${wide.baseName}${wide.joinedTables.length ? ` + ${wide.joinedTables.join(" + ")}` : ""}，${wide.columns.length} 列`,
-    [{ label: "拉宽 SQL", value: wide.sql, mono: true }],
+    `${wide.involved.length} 张表 → ${wide.columns.length} 列宽表${wide.bridges.length ? `（补桥接 ${wide.bridges.join("、")}）` : ""}`,
+    {
+      metrics: [
+        { label: "参与表", value: String(wide.involved.length) },
+        { label: "输出列", value: String(wide.columns.length) },
+        { label: "桥接表", value: String(wide.bridges.length), tone: wide.bridges.length ? "warn" : "muted" },
+        { label: "JOIN 步数", value: String(wide.path.length) },
+      ],
+      tables: [
+        {
+          label: "寻路与 JOIN 决策（由引擎在关联图上确定性推导）",
+          columns: ["#", "接入方", "被接入", "连接条件", "JOIN", "基数", "方向"],
+          rows: wide.path.map((s, i) => [
+            i + 1,
+            s.fromTable,
+            s.toTable + (s.bridge ? "（桥接）" : ""),
+            `${s.fromColumns.join(",")} = ${s.toColumns.join(",")}`,
+            s.joinType === "inner" ? "INNER" : "LEFT",
+            s.cardinality,
+            s.manyToOne ? "多→一" : "一→多",
+          ]),
+          tones: Object.fromEntries(wide.path.map((s, i) => [`${i}:6`, s.manyToOne ? "success" : "error"])),
+          note: wide.bridges.length
+            ? `${wide.bridges.join("、")} 不在 IR 中，由引擎作为桥接表补入（只参与 JOIN，不出现在宽表列里）`
+            : "全部表都来自 IR，未补桥接表",
+        },
+        {
+          label: "宽表列（交给阶段 B 的 schema）",
+          columns: ["别名", "来源", "原列"],
+          rows: wide.columns.map((c) => [c.alias, c.table, c.column]),
+        },
+      ],
+      sections: [
+        { label: "粒度", value: wide.grain.rows },
+        ...(wide.grain.fanoutRisk.length ? [{ label: "重复计数风险", value: wide.grain.fanoutRisk.join("\n"), tone: "warn" as const }] : []),
+        ...(wide.path.some((s) => s.conditions.length)
+          ? [
+              {
+                label: "ON 上的治理条件",
+                value: wide.path
+                  .flatMap((s) => s.conditions.map((c) => `${s.toTable}: ${c.side} 端 ${c.column} ${c.op} ${c.values.join(",")}`))
+                  .join("\n"),
+                mono: true,
+              },
+            ]
+          : []),
+        { label: "拉宽 SQL", value: wide.sql, mono: true },
+      ],
+    },
   );
-  args.notice(`宽表：${wide.baseName}${wide.joinedTables.length ? ` + ${wide.joinedTables.join(" + ")}` : ""}`);
+  args.notice(`宽表：${wide.involved.join(" + ")}`);
 
-  // ---- 阶段 B：在 w 上写计算 SQL
-  const tableNameOf = (id: string) => ctx.tables.find((t) => t.id === id)?.name ?? id;
-  const schemaText = wideSchemaText(wide.columns, tableNameOf);
+  /**
+   * 拉宽完成即终点。
+   *
+   * 体系里不再有「阶段 B 计算」：宽表 SQL 就是最终 SQL，直接进闸门 / 权限改写 / 执行。
+   * 也就是说 IR → 宽表（w 为主体查询）→ 执行，中间不再插入一次模型调用。
+   *
+   * 宽表 CTE 的包装从 `WITH w AS (...)` 改为「w 作为内联子查询」难以保证可读性，
+   * 因此这里保留 CTE 形式，并把主体查询固定为 `SELECT * FROM w`。
+   */
+  args.notice(`宽表：${wide.involved.join(" + ")}`);
 
-  const calcSpan = trace.start("calc", "阶段 B：宽表上计算");
-  const calcRaw = await chat(llm, [
-    { role: "system", content: buildWideCalcPrompt(ctx, dialect, schemaText) },
-    ...buildMessageList(question, history),
-  ], { json: true, timeoutMs: 120_000 });
-  calcSpan.tokens(calcRaw.usage.total);
-
-  const calc = extractJson<GenSpec>(calcRaw.content);
-  const guardStage2 = checkStage2Sql(calc.sql ?? "");
-  if (!guardStage2.ok) {
-    // 模型试图绕过宽表直接查原始表：拒绝，回退单阶段（那里有完整闸门）
-    calcSpan.end(`SQL 不合法：${guardStage2.reason}`, undefined, "error");
-    trace.note("fallback", "回退到单阶段", guardStage2.reason, "error");
-    args.notice(`第二阶段 SQL 不合法：${guardStage2.reason}`);
-    return null;
-  }
-  calcSpan.end(
-    `只引用宽表 w，${(calc.sql ?? "").length} 字符`,
-    [{ label: "计算 SQL", value: calc.sql ?? "", mono: true }],
-  );
+  const finalSql = composeFinalSql(wide.sql, `SELECT * FROM ${WIDE_ALIAS}`);
 
   return {
-    spec: calc,
+    spec: {
+      sql: finalSql,
+      chart: undefined,
+      title: undefined,
+      explanation: `宽表：${wide.involved.join(" + ")}（${wide.columns.length} 列，一行 = ${wide.grain.rows}）`,
+    },
     wideSql: wide.sql,
-    columns: wide.columns.map((c) => ({ alias: c.alias, table: tableNameOf(c.tableId), column: c.column })),
-    base: wide.baseName,
-    joined: wide.joinedTables,
-    model: calcRaw.model,
-    tokens: planRaw.usage.total + calcRaw.usage.total,
+    columns: wide.columns.map((c) => ({ alias: c.alias, table: c.table, column: c.column })),
+    base: wide.involved[0],
+    joined: wide.involved.slice(1),
+    model: modelName,
+    tokens: tokensUsed,
     clarify: null,
   };
 }

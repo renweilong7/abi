@@ -24,6 +24,23 @@ export type PolicyInfo = {
   masks: { column: string; action: string; scopeName: string }[];
 };
 
+/** 澄清选项（与 src/server/semantic/clarify.ts 一致） */
+export type ClarifyOption = {
+  value: string;
+  label: string;
+  hint?: string;
+};
+
+/** 结构化澄清请求：前端据此渲染可点选的卡片 */
+export type ClarifyRequest = {
+  question: string;
+  options?: ClarifyOption[];
+  allowfreeText?: boolean;
+  multiple?: boolean;
+  resumeAs?: "continue";
+  from?: "plan" | "sql" | "recall";
+};
+
 export type AskResult = {
   status: "success" | "blocked" | "error" | "clarify" | "reply";
   conversationId: string;
@@ -51,6 +68,8 @@ export type AskResult = {
   reply?: string;
   /** 本轮分流结论 */
   intent?: "data" | "chitchat" | "meta";
+  /** 结构化澄清（status = "clarify"） */
+  clarify?: ClarifyRequest;
   /** 执行轨迹 */
   trace?: Trace;
 };

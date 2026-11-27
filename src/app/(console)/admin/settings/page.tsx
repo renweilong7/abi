@@ -36,6 +36,7 @@ export default async function Page() {
     <SettingsPage
       isAdmin={user.isAdmin}
       currentUserId={user.id}
+      canEditSettings={can(user, "settings:write")}
       logs={logs.map((l) => ({ id: l.id, actorName: l.actorName, action: l.action, targetType: l.targetType, targetId: l.targetId, detail: l.detail, createdAt: l.createdAt }))}
       system={{
         version: "0.1.0",

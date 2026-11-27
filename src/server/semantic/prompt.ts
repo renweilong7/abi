@@ -34,21 +34,24 @@ function dialectHints(dialect: Dialect): string {
         "日期截断用 toStartOfMonth(col) / toStartOfDay(col) / toStartOfWeek(col) / toStartOfYear(col)",
         "百分比用 round(100.0 * a / nullIf(b, 0), 2)",
         "字符串拼接用 concat()，条件计数用 countIf(cond)",
-        "标识符用双引号，表名格式 database.table",
+        "标识符用双引号",
+        "表名**只写裸表名**，不要加库名前缀（如不要写 default.xxx）——库名由系统按目录统一补全，写错会导致表不存在",
       ].join("；");
     case "mysql":
       return [
         "日期截断用 DATE_FORMAT(col, '%Y-%m')（年份 '%Y'、日 '%Y-%m-%d'）",
         "百分比用 ROUND(100 * a / NULLIF(b,0), 2)",
         "字符串拼接用 CONCAT()，条件计数用 SUM(CASE WHEN cond THEN 1 ELSE 0 END)",
-        "标识符用反引号，若需要写库名可用 database.table",
+        "标识符用反引号",
+        "表名**只写裸表名**，不要加库名前缀（如不要写 db.xxx）——连接已绑定库，加了反而会报错",
       ].join("；");
     case "postgres":
       return [
         "日期截断用 date_trunc('month', col)（year / day 同理）",
         "百分比用 ROUND(100.0 * a / NULLIF(b,0), 2)",
         "字符串拼接用 || 或 concat()，条件计数用 COUNT(*) FILTER (WHERE cond)",
-        "标识符用双引号，表名格式 schema.table",
+        "标识符用双引号",
+        "表名**只写裸表名**，不要加 schema 前缀（如不要写 public.xxx）——库名由系统按目录统一补全",
       ].join("；");
     case "sqlite":
       return [
@@ -111,7 +114,8 @@ ${ctx.notes.length ? `说明：${ctx.notes.join("；")}` : ""}`);
 
   parts.push(`## 候选表（按相关度降序，只能使用这些表，不得引用其他表）
 每列标注了 [类型]、角色（<指标:可聚合> / <维度:可分组>）、中文名与注释、别名与标签；命中列额外标注「命中」及命中依据。
-分数为 0 的列表示问题没有直接提到它，但它属于该表——**拉宽表或做过滤时仍可能需要它们**（比如时间列、关联键）。`);
+分数为 0 的列表示问题没有直接提到它，但它属于该表——**拉宽表或做过滤时仍可能需要它们**（比如时间列、关联键）。
+标有「★用户已确认」的表是用户在澄清时明确选择过的：**除非与问题直接矛盾，否则应以它作为宽表基底（base）**。`);
 
   for (const t of ctx.tables) {
     const hits = t.columns.filter((c) => c.score > 0);
@@ -126,7 +130,8 @@ ${ctx.notes.length ? `说明：${ctx.notes.join("；")}` : ""}`);
         return `字段名「${m.token}」`;
       })
       .join("、");
-    const header = `### ${t.schema}.${t.name}（相关度 ${t.score.toFixed(1)}${hits.length ? `，${hits.length} 列命中` : ""}${why ? `；命中依据：${why}` : ""}）`;
+    const confirmedMark = t.confirmed ? "★用户已确认★" : "";
+    const header = `### ${t.schema}.${t.name}（相关度 ${t.score.toFixed(1)}${hits.length ? `，${hits.length} 列命中` : ""}${confirmedMark ? `，${confirmedMark}` : ""}${why ? `；命中依据：${why}` : ""}）`;
     parts.push([header, tableBlock(t, dialect)].join("\n"));
   }
 
@@ -140,8 +145,14 @@ ${ctx.notes.length ? `说明：${ctx.notes.join("；")}` : ""}`);
   "yFields": ["数值列名，chart=kpi 时填单值列名"],
   "title": "结论式标题（中文，≤20字）",
   "explanation": "口径与业务解释（中文，≤120字），必须说明用了哪个指标口径/表/过滤条件",
-  "clarify": null | "如果问题歧义太大导致无法确定口径，用一句话向用户澄清，此时 sql 置空"
+  "clarify": null | { "question": "向用户澄清的问题", "options": [{"value":"...","label":"...","hint":"..."}], "multiple": false }
 }
+
+需要澄清时（问题歧义太大、无法确定口径），把 sql 置空，并在 clarify 里给出**可以直接点选**的选项：
+- question：一句话说清缺什么信息，别问「你想查什么」这种空话
+- options：2~5 个可落地的选项，value 是回填用的具体值（表名/字段名/口径/时间范围），label 是给人看的中文
+- multiple：当用户需要同时选多个（如要看哪些指标）时填 true
+- 每个选项的 hint 可选，用来说明这个选择意味着什么
 
 图表选择规则：
 - 时间趋势 → line；类别对比/排名 → bar；占比且类别 ≤ 8 → pie；单个汇总值 → kpi；明细/多列 → table
@@ -289,10 +300,14 @@ export function turnRecordFromPayload(
 /* ------------------------------------------------------------------ 两阶段问数 */
 
 /**
- * 阶段 A：让模型只决定「宽表要哪些表的哪些列 + 结构化过滤条件」，不写 JOIN、不写 SQL。
+ * 阶段 A：让模型产出「拉宽计划 IR」——**只要表、列和行过滤，不要任何计算**。
  *
- * 复用 buildSystemPrompt 组好的治理上下文（表、字段、指标、术语、关联），
- * 但输出契约换成宽表计划 —— 这样关联条件、连接方向、附加条件都由系统接管。
+ * 关键约束（见 docs/wide-plan-ir-design.md §0）：
+ *   - 不写 JOIN：路径由系统在关联图上确定性推导
+ *   - 不写聚合/分组/排序：那是阶段 B（计算层）的事
+ *   - 不写时间截断：截断是计算
+ *
+ * 输出的 IR 会交给 runWideEngine 做校验与拉宽，失败码会带回来重试。
  */
 export function buildWidePlanPrompt(ctx: RetrievedContext, dialect: Dialect): string {
   const base = buildSystemPrompt(ctx, dialect);
@@ -300,30 +315,37 @@ export function buildWidePlanPrompt(ctx: RetrievedContext, dialect: Dialect): st
 
   return `${base}
 
-## 本轮任务（重要：不要写 SQL）
-你不负责写查询语句。请只输出一个「宽表拉取计划」的 JSON，说明为了回答这个问题需要哪些表的哪些列。
-系统会按已配置的关联关系自动把表连起来（你不需要也不允许写 JOIN），得到一张宽表 w，
-再由你在下一步基于 w 计算。
+## 本轮任务（重要：只决定「要哪些表的哪些列」，不要写 SQL、不要做计算）
+你不负责写查询语句，也不负责聚合/分组/排序。
+请只输出一个「拉宽计划」JSON：说明为了回答这个问题，需要把哪些表的哪些**原始列**拉进一张宽表。
+系统会按已配置的关联关系自动把表连起来（你不写 JOIN），拉宽成宽表 w。
+
+**宽表 w 就是最终结果**：系统不会再在 w 上做二次计算，而是直接返回 w 的全部明细行。
+所以请务必把用户可能要看的列都列出来（包括维度列、数值列、可能的过滤/展示用列），
+宁可多带几列，也不要漏 —— 漏掉的列不会出现在结果里。
 
 要求：
-- base：宽表基底表，必须是「多」端的事实表（行数不会因关联而放大）。没有把握时留空，由系统推导。
-- joins：需要额外关联进来的表；columns 只填真正需要的列，越少越好。
-- keepColumns：宽表最终必须包含的列，格式 "表名.字段名"。要重命名的列由系统统一处理，你不用给别名。
-- filters：结构化过滤条件，形如 {"table":"表名","column":"字段名","op":"=","value":"1"}。
-  op 只允许 = != > >= < <= IN NOT IN IS NULL IS NOT NULL；时间类条件请用值的字面量表达（如 "2024-01-01"）。
-- complexity：如果问题需要用窗口函数、多聚合比值、CASE WHEN 分组、与子查询结果比较等，填 "complex"；
-  如果是简单的分组计数/求和/求平均，填 "simple"。
+- base：宽表的基底表 —— 必须选「多」端的事实表（例如订单、明细行），
+  它的行数决定宽表粒度。选错方向会导致行数被放大，系统会拒绝。
+- refs：要拉进宽表的表。每张表给 ref（引用名，英文小写）、table（表名）、columns（原始列名）。
+  - 同一张表要用两次（如买家和卖家都是 user），就写两个 ref，用不同引用名。
+  - columns 只填你需要用到的原始列，越少越好。
+  - 不要写聚合函数、不要写表达式，只写列的原始名字。
+- where：可选，某张表上的行过滤条件（如地区、状态），格式 {"column":"字段","op":"=","values":["值"]}。
+  op 只允许 = != > >= < <= IN NOT IN IS NULL IS NOT NULL。它会挂在**该表**上、在关联之前生效。
+- clarify：如果问题歧义太大无法确定口径，给结构化澄清（其它字段置空）：
+  {"question":"一句话说明缺什么","options":[{"value":"回填值","label":"中文选项","hint":"可选说明"}],"multiple":false}
+  选项要能直接落地成表名/列名/过滤值，用户点选后系统据此重建计划。
 
 可用的表：${tableNames.join("、")}
 
 只输出 JSON：
 {
-  "base": "表名或空字符串",
-  "joins": [{"table":"表名","columns":["字段"]}],
-  "keepColumns": ["表名.字段"],
-  "filters": [{"table":"表名","column":"字段","op":"=","value":"1"}],
-  "complexity": "simple" | "complex",
-  "clarify": null | "问题歧义太大时用一句话向用户澄清，此时 keepColumns 置空"
+  "base": "ref 名",
+  "refs": [
+    { "ref": "o", "table": "表名", "columns": ["列1", "列2"] }
+  ],
+  "clarify": null | { "question": "...", "options": [{"value":"...","label":"..."}], "multiple": false }
 }`;
 }
 

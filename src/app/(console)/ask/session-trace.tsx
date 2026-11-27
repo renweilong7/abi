@@ -28,16 +28,22 @@ import {
   ShieldAlert,
   Wrench,
   HelpCircle,
+  Database,
+  RotateCcw,
   MessageSquare,
   ArrowDown,
 } from "lucide-react";
 import { cn } from "@/components/ui/cn";
-import { TRACE_KIND_META, type Trace, type TraceKind, type TraceSpan } from "./trace-types";
+import { SpanIO } from "./span-io";
+import { spanHasIO, TRACE_KIND_META, type Trace, type TraceKind, type TraceSpan } from "./trace-types";
 
 const KIND_ICON: Record<TraceKind, React.ComponentType<{ className?: string }>> = {
   auth: ShieldCheck,
   recall: Search,
   intent: ArrowDown,
+  clarify: HelpCircle,
+  qualify: Database,
+  retry: RotateCcw,
   reply: MessageSquare,
   prompt: FileText,
   llm: Cpu,
@@ -244,7 +250,7 @@ function TurnCard({
 /** turn 内的执行节点列表（这一层不再显示时间轴，直接列节点） */
 function SpanList({ trace }: { trace: Trace }) {
   return (
-    <ol className="space-y-0.5 py-1">
+    <ol className="flex flex-col gap-0.5 py-1">
       {trace.spans.map((s, i) => (
         <SpanRow key={s.id} span={s} isLast={i === trace.spans.length - 1} />
       ))}
@@ -256,7 +262,7 @@ function SpanRow({ span, isLast }: { span: TraceSpan; isLast: boolean }) {
   const [open, setOpen] = useState(false);
   const Icon = KIND_ICON[span.kind] ?? FileText;
   const StatusIcon = STATUS_ICON[span.status];
-  const hasDetail = Boolean(span.detail?.length);
+  const hasDetail = spanHasIO(span);
 
   return (
     <li className="relative pl-5">
@@ -299,20 +305,8 @@ function SpanRow({ span, isLast }: { span: TraceSpan; isLast: boolean }) {
         <StatusIcon className={cn("mt-0.5 h-3 w-3 shrink-0", STATUS_STYLE[span.status])} />
       </button>
       {open && hasDetail && (
-        <div className="mb-1 ml-7 mr-2 space-y-1 rounded-md bg-white px-2.5 py-1.5 ring-1 ring-inset ring-slate-200">
-          {span.detail!.map((d, i) => (
-            <div key={i} className="flex gap-2 text-[11px]">
-              <span className="w-16 shrink-0 text-slate-500">{d.label}</span>
-              <pre
-                className={cn(
-                  "min-w-0 flex-1 whitespace-pre-wrap break-all",
-                  d.mono ? "font-mono text-[10.5px] text-slate-700" : "text-slate-700",
-                )}
-              >
-                {d.value}
-              </pre>
-            </div>
-          ))}
+        <div className="mb-1.5 ml-5 mr-1">
+          <SpanIO span={span} dense />
         </div>
       )}
     </li>

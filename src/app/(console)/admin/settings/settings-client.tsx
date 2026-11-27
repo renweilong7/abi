@@ -11,8 +11,10 @@ import {
   KeyRound,
   Database,
   Search,
+  SlidersHorizontal,
 } from "lucide-react";
 import { PageHeader, EmptyState, Tabs } from "@/components/ui/primitives";
+import { RecallSettingsPanel } from "./recall-settings-panel";
 import { formatDateTime } from "@/lib/utils";
 import { cn } from "@/components/ui/cn";
 
@@ -59,6 +61,7 @@ export function SettingsPage({
   system,
   isAdmin,
   currentUserId,
+  canEditSettings,
 }: {
   logs: Log[];
   system: {
@@ -73,6 +76,8 @@ export function SettingsPage({
   };
   isAdmin: boolean;
   currentUserId: string;
+  /** 是否有「维护系统设置」权限 */
+  canEditSettings: boolean;
 }) {
   const [tab, setTab] = useState("audit");
   const [q, setQ] = useState("");
@@ -138,12 +143,14 @@ export function SettingsPage({
         value={tab}
         onChange={setTab}
         items={[
+          { value: "settings", label: "检索设置", icon: <SlidersHorizontal className="h-3.5 w-3.5" /> },
           { value: "audit", label: "审计日志", count: logs.length, icon: <ScrollText className="h-3.5 w-3.5" /> },
           { value: "about", label: "架构说明", icon: <Settings2 className="h-3.5 w-3.5" /> },
         ]}
       />
 
       <div className="mt-3">
+        {tab === "settings" && <RecallSettingsPanel canEdit={canEditSettings} />}
         {tab === "audit" &&
           (isAdmin ? (
             <>

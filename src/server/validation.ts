@@ -16,6 +16,7 @@ export const PERMISSIONS = {
   "user:read": "查看用户与角色",
   "user:write": "维护用户、角色、授权与数据范围",
   "model:write": "维护大模型配置",
+  "settings:write": "维护系统设置（检索 TopN 等）",
   "audit:read": "查看审计日志与问数记录",
 } as const;
 
@@ -172,6 +173,23 @@ export const askInput = z.object({
   question: z.string().min(1, "请输入问题").max(2000),
   conversationId: z.string().nullable().default(null),
   datasourceId: z.string().nullable().default(null),
+  /** HITL：用户在澄清卡片上的作答 */
+  clarifyAnswer: z
+    .object({
+      selected: z.array(z.string()).optional(),
+      text: z.string().max(1000).optional(),
+    })
+    .nullable()
+    .default(null),
+});
+
+/** 系统设置：目前只有检索参数 */
+export const settingsInput = z.object({
+  recall: z
+    .object({
+      maxTables: z.number().int().min(1).max(20).optional(),
+    })
+    .optional(),
 });
 
 export type ScopeInput = z.infer<typeof scopeInput>;

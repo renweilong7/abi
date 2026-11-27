@@ -9,6 +9,8 @@ import { guardSql } from "../src/server/semantic/guard";
 import { applyRowRules, injectWhere, findAlias } from "../src/server/policy/scope";
 import { buildAccessPlan, tableAllowed } from "../src/server/policy/access";
 import { pickOutputColumns } from "../src/server/semantic/ask";
+import { createTrace, traceMessages } from "../src/server/semantic/trace";
+import { spanHasIO, spanOutput } from "../src/app/(console)/ask/trace-types";
 import { buildLexicon, matchLexicon, splitQuestion, significantTokens } from "../src/server/semantic/lexicon";
 import { matchTablePattern } from "../src/lib/utils";
 import {
@@ -26,9 +28,7 @@ import {
   conditionSql,
 } from "../src/server/govern/relation-conditions";
 import type { RelationCondition } from "../src/server/govern/relation-conditions";
-import { deriveBase, planJoins, type RelationEdge, type TableRef } from "../src/server/semantic/wide-plan";
-import { resolvePlan } from "../src/server/semantic/wide-plan-resolve";
-import { buildWideSql } from "../src/server/semantic/wide-sql";
+import { runWideEngine, type GraphEdge, type TableWorld } from "../src/server/semantic/wide-plan";
 import { checkStage2Sql, composeFinalSql } from "../src/server/semantic/stage2";
 import { fixChineseIdentifiers, fixAsAliases } from "../src/server/semantic/sql-fixup";
 import { looksLikePureGreeting, normalizeIntent } from "../src/server/semantic/intent";
@@ -372,69 +372,80 @@ test("条件序列化往返", () => {
   assert.deepEqual(parseConditions('{"not":"array"}'), []);
 });
 
-console.log("\n[两阶段宽表：base 推导 / 拉宽 / 第二阶段闸门]");
-const T = (id: string, name: string): TableRef => ({ id, name, schema: "main" });
-const E = (l: string, lc: string, r: string, rc: string, cond = "[]"): RelationEdge => ({
-  leftTableId: l, leftColumn: JSON.stringify([lc]), rightTableId: r, rightColumn: JSON.stringify([rc]), conditions: cond, joinType: "left",
+console.log("\n[拉宽引擎：表/列/路径（旧实现已由 wide-plan/ 替代）]");
+const W = (tables: Record<string, string[]>): TableWorld => ({
+  columns: new Map(Object.entries(tables).map(([k, v]) => [k.toLowerCase(), new Set(v)])),
+});
+const GE = (l: string, lc: string, r: string, rc: string, card: GraphEdge["cardinality"] = "many_to_one"): GraphEdge => ({
+  id: `${l}-${r}`, leftTable: l, leftColumns: [lc], rightTable: r, rightColumns: [rc],
+  conditions: [], joinType: "left", cardinality: card,
 });
 
-test("base 推导：唯一的多端表", () => {
-  const edges = [E("o", "customer_id", "c", "id"), E("o", "product_id", "p", "id")];
-  assert.equal(deriveBase(["o", "c", "p"], edges).baseId, "o");
+test("链式关联逐级接入（lines → orders → customers）", () => {
+  const r = runWideEngine({
+    rawPlan: {
+      base: "l",
+      refs: [
+        { ref: "l", table: "lines", columns: ["id"] },
+        { ref: "c", table: "customers", columns: ["name"] },
+      ],
+    },
+    edges: [GE("lines", "order_id", "orders", "id"), GE("orders", "customer_id", "customers", "id")],
+    world: W({ lines: ["id", "order_id"], orders: ["id", "customer_id"], customers: ["id", "name"] }),
+    dialect: "sqlite",
+  });
+  assert.equal(r.ok, true, !r.ok ? `${r.code}: ${r.detail}` : "");
+  if (r.ok) {
+    assert.match(r.sql, /^WITH w AS \(/);
+    assert.match(r.sql, /LEFT JOIN/);
+    assert.deepEqual(r.bridges, ["orders"]);
+  }
 });
-test("base 推导：链式关联取最上游的多端", () => {
-  // lines → orders → customers
-  const edges = [E("l", "order_id", "o", "id"), E("o", "customer_id", "c", "id")];
-  assert.equal(deriveBase(["l", "o", "c"], edges).baseId, "l");
+
+test("连不通时报错，而不是生成错的 JOIN", () => {
+  const r = runWideEngine({
+    rawPlan: {
+      base: "o",
+      refs: [
+        { ref: "o", table: "fact_orders", columns: ["id"] },
+        { ref: "x", table: "other", columns: ["id"] },
+      ],
+    },
+    edges: [],
+    world: W({ fact_orders: ["id"], other: ["id"] }),
+    dialect: "sqlite",
+  });
+  assert.equal(r.ok, false);
+  assert.equal(!r.ok && r.code, "no_path");
 });
-test("base 推导：没有关联关系时返回空", () => {
-  assert.equal(deriveBase(["a", "b"], []).baseId, null);
-});
-test("JOIN 顺序：支持链式逐级接入", () => {
-  const edges = [E("l", "order_id", "o", "id"), E("o", "customer_id", "c", "id")];
-  const { steps, unreachable } = planJoins("l", ["o", "c"], edges);
-  assert.equal(unreachable.length, 0);
-  assert.deepEqual(steps.map((s) => s.toId), ["o", "c"]);
-});
-test("JOIN 顺序：连不通的表被识别出来", () => {
-  const edges = [E("o", "customer_id", "c", "id")];
-  const { unreachable } = planJoins("o", ["c", "zzz"], edges);
-  assert.deepEqual(unreachable, ["zzz"]);
-});
-test("计划校验：拒绝候选表外的表", () => {
-  const cands = [{ table: T("o", "fact_orders"), columns: new Set(["id"]) }];
-  const r = resolvePlan({ joins: [{ table: "evil" }] }, cands, [], "o");
+
+test("拒绝候选表外的表", () => {
+  const r = runWideEngine({
+    rawPlan: { base: "o", refs: [{ ref: "o", table: "fact_orders", columns: ["id"] }, { ref: "e", table: "evil", columns: ["id"] }] },
+    edges: [],
+    world: W({ fact_orders: ["id"] }),
+    dialect: "sqlite",
+  });
   assert.equal(r.ok, false);
 });
-test("计划校验：拒绝不存在的字段", () => {
-  const cands = [
-    { table: T("o", "fact_orders"), columns: new Set(["id"]) },
-    { table: T("c", "dim_customer"), columns: new Set(["name"]) },
-  ];
-  const r = resolvePlan({ joins: [{ table: "dim_customer" }], keepColumns: ["dim_customer.nope"] }, cands, [E("o", "c_id", "c", "id")], "o");
+
+test("拒绝不存在的字段", () => {
+  const r = runWideEngine({
+    rawPlan: {
+      base: "o",
+      refs: [
+        { ref: "o", table: "fact_orders", columns: ["id"] },
+        { ref: "c", table: "dim_customer", columns: ["nope"] },
+      ],
+    },
+    edges: [GE("fact_orders", "c_id", "dim_customer", "id")],
+    world: W({ fact_orders: ["id", "c_id"], dim_customer: ["id", "name"] }),
+    dialect: "sqlite",
+  });
   assert.equal(r.ok, false);
+  assert.equal(!r.ok && r.code, "column_not_found");
 });
-test("拉宽 SQL：以多端为基底并带出 ON 条件", () => {
-  const tables = [T("o", "fact_orders"), T("c", "dim_customer")];
-  const edges = [E("o", "customer_id", "c", "id")];
-  const r = buildWideSql(
-    { baseTableId: "o", joins: [{ tableId: "c", columns: [] }], keepColumns: [{ tableId: "o", column: "id", alias: "订单号" }] },
-    tables, edges, "sqlite",
-  );
-  assert.equal(r.ok, true);
-  if (!r.ok) return;
-  assert.ok(r.sql.startsWith("WITH w AS ("));
-  assert.ok(r.sql.includes('FROM "fact_orders"'));
-  assert.ok(r.sql.includes("LEFT JOIN"));
-});
-test("拉宽 SQL：连不通时报错而不是生成错的 JOIN", () => {
-  const tables = [T("o", "fact_orders"), T("x", "other")];
-  const r = buildWideSql(
-    { baseTableId: "o", joins: [{ tableId: "x", columns: [] }], keepColumns: [{ tableId: "o", column: "id", alias: "a" }] },
-    tables, [], "sqlite",
-  );
-  assert.equal(r.ok, false);
-});
+
 test("第二阶段放行：窗口函数 / 子查询 / CTE", () => {
   for (const sql of [
     `SELECT name, RANK() OVER (ORDER BY cnt DESC) FROM w`,
@@ -614,6 +625,88 @@ test("payload 压缩成 turn record，只保留影响下一轮的字段", () => 
 test("没有 payload 的历史退化为纯文本", () => {
   const rec = turnRecordFromPayload("q", {}, "只有解释");
   assert.equal(rec, undefined);
+});
+
+console.log("\n[轨迹：步骤的输入输出]");
+test("start 时记录的输入被保留，end 时输出不覆盖输入", () => {
+  const t = createTrace();
+  const span = t.start("recall", "召回", { metrics: [{ label: "问题", value: "销售额" }] });
+  span.end("召回 2 张表", { metrics: [{ label: "入选表", value: "2" }] });
+  const tr = t.finish();
+  const s = tr.spans[0];
+  assert.equal(s.input?.metrics?.[0].value, "销售额");
+  assert.equal(s.output?.metrics?.[0].value, "2");
+  assert.equal(s.summary, "召回 2 张表");
+});
+
+test("中途 note/table 与 end 的产物合并，而不是互相覆盖", () => {
+  const t = createTrace();
+  const span = t.start("wide", "拉宽");
+  span.note("说明", "先补桥接表");
+  span.table({ label: "JOIN", columns: ["a"], rows: [["orders"]] });
+  span.end("2 张表", { sections: [{ label: "SQL", value: "SELECT 1", mono: true }] });
+  const out = spanOutput(t.finish().spans[0]);
+  assert.equal(out?.sections?.length, 2, `应合并成 2 段，实际 ${out?.sections?.length}`);
+  assert.equal(out?.sections?.[0].label, "说明", "中途产物应排在 end 的产物之前");
+  assert.equal(out?.tables?.[0].rows[0][0], "orders");
+});
+
+test("tokens 多次累加（IR 重试会产生两次模型调用）", () => {
+  const t = createTrace();
+  const span = t.start("plan", "IR");
+  span.tokens(100);
+  span.tokens(50);
+  span.end("ok");
+  assert.equal(t.finish().spans[0].tokens, 150);
+});
+
+test("老记录只有 detail 时，也能归一成可渲染的输出", () => {
+  const t = createTrace();
+  const tr = t.finish();
+  tr.spans.push({ id: "old", kind: "recall", title: "老记录", status: "ok", startMs: 0, durationMs: 1, summary: "命中 1 张表", detail: [{ label: "表", value: "order", mono: true }] });
+  const s = tr.spans[0];
+  assert.equal(spanHasIO(s), true);
+  assert.equal(spanOutput(s)?.sections?.[0].value, "order");
+});
+
+test("prompt 轨迹：按条记录 messages（带 role），而不是拼成一段文本", () => {
+  const sent = [
+    { role: "system" as const, content: "SYSTEM" },
+    { role: "user" as const, content: "上月销售额" },
+  ];
+  const out = traceMessages(sent);
+  assert.equal(out.messages?.length, 2, "system 与 user 必须是两条独立消息");
+  assert.equal(out.messages?.[0].role, "system");
+  assert.equal(out.messages?.[0].content, "SYSTEM");
+  assert.equal(out.messages?.[1].role, "user");
+  // 不再有「【系统提示词】」这种拼接视图
+  assert.ok(!out.messages?.some((m) => m.content.includes("【系统提示词】")));
+});
+
+test("prompt 轨迹：长消息原样保存（折叠只发生在 UI，不截断）", () => {
+  const long = "x".repeat(20000);
+  const out = traceMessages([{ role: "system", content: long }]);
+  assert.equal(out.messages?.[0].content.length, 20000);
+});
+
+test("prompt 轨迹：调用方后续 push 不会改动已记录的 messages（快照）", () => {
+  const sent: { role: "user" | "assistant" | "system"; content: string }[] = [
+    { role: "system", content: "S" },
+    { role: "user", content: "Q" },
+  ];
+  const out = traceMessages(sent);
+  sent.push({ role: "user", content: "重试原因" });
+  assert.equal(out.messages?.length, 2, "记录的是发送当时的快照");
+});
+
+test("span 可以把 messages 记进输入，且与 metrics/sections 共存", () => {
+  const t = createTrace();
+  const span = t.start("plan", "阶段 A", traceMessages([{ role: "system", content: "S" }, { role: "user", content: "Q" }]));
+  span.end("ok", { metrics: [{ label: "模型", value: "m" }] });
+  const s = t.finish().spans[0];
+  assert.equal(s.input?.messages?.length, 2);
+  assert.equal(s.output?.metrics?.[0].value, "m");
+  assert.equal(s.output?.sections, undefined, "只有 messages 的 span 不应凭空产生 sections");
 });
 
 console.log(`\n${failed === 0 ? "全部通过" : "存在失败"}：${passed} passed, ${failed} failed\n`);

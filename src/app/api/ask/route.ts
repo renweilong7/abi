@@ -2,7 +2,8 @@ import { NextRequest } from "next/server";
 import { requirePermission } from "@/server/auth";
 import { handle, json, fail } from "@/server/http";
 import { askInput } from "@/server/validation";
-import { ask, explainPolicy, persistUserMessage } from "@/server/semantic/ask";
+import { ask, explainPolicy } from "@/server/semantic/ask";
+import { withClarifyAnswer } from "@/server/semantic/clarify";
 import { db } from "@/server/db";
 import { conversations, messages } from "@/server/db/schema";
 import { and, asc, desc, eq } from "drizzle-orm";
@@ -16,20 +17,27 @@ export async function POST(req: NextRequest) {
   return handle(async () => {
     const user = await requirePermission("ask:use");
     const input = askInput.parse(await json(req));
-    // 把用户消息先落库，保证会话时间线完整
-    if (input.conversationId) {
-      const [conv] = await db.select().from(conversations).where(eq(conversations.id, input.conversationId)).limit(1);
-      if (conv && conv.userId === user.id) await persistUserMessage(input.conversationId, input.question);
-    }
+    /**
+     * 落库内容必须带上澄清作答。
+     * 只存 input.question 的话，澄清续问会产生一条与上一轮**完全相同**的用户消息，
+     * 历史里看不出用户到底选了什么。
+     */
+    const storedText = input.clarifyAnswer
+      ? withClarifyAnswer(input.question, input.clarifyAnswer)
+      : input.question;
+    /**
+     * 用户消息不再在这里预写：它与本轮的助手回答由 ask() 在同一次插入里按先后落库。
+     * 预写会让长轮次排在前面、短轮次（澄清）排在后面 —— 澄清常在 1 秒内返回，
+     * 助手消息反而更早拿到 seq，刷新后时间线就变成「澄清卡片 → 用户提问」。
+     */
     const result = await ask({
       user,
       question: input.question,
       conversationId: input.conversationId,
       datasourceId: input.datasourceId,
+      clarifyAnswer: input.clarifyAnswer,
+      storedQuestion: storedText,
     });
-    if (!input.conversationId && result.conversationId) {
-      await persistUserMessage(result.conversationId, input.question);
-    }
     return Response.json(result);
   });
 }
@@ -83,7 +91,8 @@ export async function GET(req: NextRequest) {
         .where(and(eq(conversations.id, id), eq(conversations.userId, user.id)))
         .limit(1);
       if (!conv) return fail(404, "会话不存在");
-      const ms = await db.select().from(messages).where(eq(messages.conversationId, id)).orderBy(asc(messages.createdAt));
+      // 按写入序号排序：createdAt 只有秒级精度，同秒消息单靠它顺序不稳定
+      const ms = await db.select().from(messages).where(eq(messages.conversationId, id)).orderBy(asc(messages.seq), asc(messages.createdAt));
       return Response.json(
         ms.map((m) => ({
           id: m.id,
