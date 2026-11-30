@@ -38,6 +38,8 @@ const COLUMNS: { table: string; column: string; ddl: string }[] = [
   { table: "semantic_relations", column: "created_by", ddl: "ALTER TABLE semantic_relations ADD COLUMN created_by TEXT NOT NULL DEFAULT ''" },
   { table: "semantic_relations", column: "created_at", ddl: "ALTER TABLE semantic_relations ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0" },
   { table: "semantic_relations", column: "updated_at", ddl: "ALTER TABLE semantic_relations ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0" },
+  // 轨迹：模型与工具调用的完整记录（DSH 风格轨迹面板的数据源）
+  { table: "turns", column: "trace", ddl: "ALTER TABLE turns ADD COLUMN trace TEXT NOT NULL DEFAULT '[]'" },
 ];
 
 /**

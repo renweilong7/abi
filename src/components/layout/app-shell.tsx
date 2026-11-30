@@ -17,6 +17,7 @@ import {
   Cpu,
   History,
   Settings2,
+  KeyRound,
   LogOut,
   X,
   Menu,
@@ -34,7 +35,7 @@ const NAV: NavGroup[] = [
     title: "工作台",
     items: [
       { href: "/", label: "总览", icon: LayoutDashboard },
-      { href: "/ask", label: "智能问数", icon: Sparkles, perm: "ask:use" },
+      { href: "/chat", label: "智能问数", icon: Sparkles, perm: "ask:use" },
       { href: "/history", label: "问数记录", icon: History, perm: "audit:read" },
     ],
   },
@@ -61,6 +62,8 @@ const NAV: NavGroup[] = [
       { href: "/admin/users", label: "用户与角色", icon: Users, perm: "user:read" },
       { href: "/admin/models", label: "模型管理", icon: Cpu, perm: "model:write" },
       { href: "/admin/settings", label: "审计与系统", icon: Settings2, perm: "audit:read" },
+      // 个人设置：与「系统管理」区分开 —— 这是每个用户自己的凭证，不需要管理员权限
+      { href: "/settings/tokens", label: "访问令牌", icon: KeyRound },
     ],
   },
 ];

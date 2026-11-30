@@ -74,7 +74,7 @@ export default async function OverviewPage() {
         description="一个平台完成数据接入 → 治理 → 可信问数。治理资产会被自动带入每一次问数。"
         actions={
           can(user, "ask:use") && (
-            <Link href="/ask" className="btn-primary">
+            <Link href="/chat" className="btn-primary">
               <Sparkles className="h-4 w-4" />
               开始问数
             </Link>

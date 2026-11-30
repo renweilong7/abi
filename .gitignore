@@ -28,3 +28,6 @@ next-env.d.ts
 data/*.db
 data/*.db-shm
 data/*.db-wal
+
+# ---- 交互原型（本地设计评审用，不入库） ----
+public/scene-proto/

@@ -1,8 +1,8 @@
 # Agent + MCP Tools 架构设计
 
-> **分支**：`refactor/agent-mcp`
-> **状态**：设计阶段，尚未实现
-> **日期**：2024-11-30
+> **分支**：`refactor/deepseek/agent-mcp`（自 `refactor/agent-mcp` 切出）
+> **状态**：Phase 0–5 已实现，见文末「§12 实现记录」
+> **日期**：2024-11-30（设计） / 2024-11-30（实现）
 
 ---
 
@@ -956,3 +956,217 @@ scripts/
 3. **结果缓存 TTL** — `read_query_result` 依赖缓存，TTL 设多长？默认 1h 是否合理？
 4. **MCP 传输选择** — HTTP + SSE（MCP 标准 streamable HTTP）还是 stdio（命令行集成）？可能两者都要支持
 5. **多轮上下文** — Agent SDK 的消息历史存在哪里？复用现有 `conversations` + `messages` 表，还是新建？
+
+---
+
+## §12 实现记录
+
+> 本节记录实现与设计不一致的地方、以及实现中发现的**新问题**。设计与代码冲突时以本节为准。
+
+### 12.1 已完成范围
+
+| 阶段 | 内容 | 验证方式 |
+|------|------|---------|
+| Phase 0 | 安全前置修复 S1–S4 + 新发现 S5 | `scripts/test.ts` / `scripts/test-default-filter.ts` |
+| Phase 1 | `tools/registry.ts`、`context.ts`、T1 | `scripts/test-tools.ts` |
+| Phase 2 | T2–T5 | 同上 + 真实 ClickHouse 冒烟 |
+| Phase 3 | T6–T9 | 同上 |
+| Phase 4 | MCP Server `/api/mcp` + stdio、Pi SDK Agent、`/api/agent` | HTTP/stdio 实测 + L3 |
+| Phase 5 | L1 工具评测、L3 端到端 | `npm test` / `npm run test:agent` |
+
+### 12.2 安全前置修复（§4.2）
+
+| 编号 | 问题 | 实际修复 |
+|------|------|---------|
+| S1 | rowRules 注入在最外层 WHERE | `applyRowRules` 改为**按表引用下推**：命中的表改写成 `(SELECT * FROM t WHERE …) t`，并把查询块原有 WHERE 一并并入子查询后摘除。顺带修掉三个隐藏缺陷：子查询里的表完全没被过滤、同别名错绑到外层、聚合先算后滤 |
+| S2 | `quoteFor` 对所有方言返回反引号 | PG / SQLite / ClickHouse 返回双引号，仅 MySQL 用反引号 |
+| S3 | `blockedColumns` 全局匹配列名 | 改为 `表.列` 二元组（`guard.ts` 识别别名与表名两种限定符；裸列名仅在单表查询时生效） |
+| S4 | `consumed` 数组同名列跨表抑制 | 改为**按 targetId 隔离**的消费表：同表内仍按位置去重，跨表互不消耗 |
+| **S5（新发现）** | `guardSql` 的 `allowed.size > 0` 条件使「没有任何授权」时不校验表权限 —— **未获授权的账号反而能查任意表** | 无论白名单是否为空都校验；空名单时拒绝一切涉及物理表的查询（纯常量查询仍放行）。已加回归测试 |
+
+### 12.3 与设计的偏差
+
+1. **`tests/customTools` 的位置**：Pi SDK 不通过 `createAgentSession` 的选项注册自定义工具，而是走**扩展 API**（`pi.registerTool()`）。因此 `agent/pi-tools.ts` 把 `ToolDef` 适配成扩展工具，`agent/sdk.ts` 通过 `DefaultResourceLoader.extensionFactories` 挂载。
+2. **Agent 的工具白名单**：`createAgentSession({ tools: [] })` 会**连自定义工具一起关掉**（`tools` 是启用白名单），导致模型看不到工具、把调用写成伪文本。实现改用 `excludeTools` 排除内置编码工具（read/bash/edit/write/grep/find/ls/powershell），自定义工具保持启用。
+3. **模型注入方式**：Pi 会按本机 `models.json` 挑默认模型，拿不到平台配置里的 key。实现对 `ModelRuntime` 直接 `registerProvider("abi", …)` 注册平台模型，并在建会话时显式传 `model`。
+4. **结果缓存**：`read_query_result` 用**进程内缓存**（TTL 1h、最多 30 个结果集、单集上限 5 万行），不落库。多实例部署时需要换成共享存储——`result-cache.ts` 顶部已注明。
+5. **`search_assets` 分数**：`score` 按本次结果最高分**归一化到 0~1**，另给 `rawScore` 供 Agent 判断强弱差异（设计的 0~1 语义保留）。
+
+### 12.4 §11 开放问题的决策
+
+| 问题 | 决策 |
+|------|------|
+| `validate_sql` 是否需要 | 暂不提供。`execute_sql` 的 guard 拦截已经是确定性拒绝（返回 `isError` + 建议），提前 dry-run 只是把同样的判断提前一次 |
+| maxRows 上限是否可配 | 固定 5000。需要时再抽到 `app_settings`，当前不值得引入配置面 |
+| 结果缓存 TTL | 1 小时（`RESULT_TTL_MS`），过期返回可操作提示 |
+| MCP 传输 | **两者都支持**：`POST /api/mcp`（Streamable HTTP，无服务端推送）+ `scripts/mcp-stdio.ts`（stdio），共用 `handleRpc` |
+| Agent SDK 消息历史 | 暂用 Pi 进程内 `SessionManager.inMemory()`；ABI 自己的多轮历史仍在 `conversations` / `messages`。Pi 的持久化 session 文件未启用（避免与平台库形成两套历史） |
+
+### 12.5 ABI 内置问数 UI：会话式问数
+
+旧的 `/ask` 聊天式页面（`AskResult` 结果卡片）**已整体删除**，重建为会话式界面。
+
+**数据模型：会话是最外层，轮次挂在其下。**
+
+```
+conversations (会话)  ──1:N──▶  turns (轮次)
+  id / title / datasource_id      id / conversation_id / seq
+  updated_at（列表排序）           question / steps / phases / outcome / status
+```
+
+- 一次会话里可以连续追问任意多轮；左栏是**扁平会话列表**，按「今天 / 昨天 / 过去 7 天 / 更早」分组，不分项目。
+- 每一轮记下问题、执行步骤快照、结构化成果与终态，会话据此可完整回放。
+- 早期的「任务台」把一次执行当最外层，导致每次提问都孤立成一条记录、追问接不上上下文——
+  这次改回「会话 → 轮次」正是为此。
+
+**界面：三栏伴随式**
+
+```
+┌ 会话列表 ┐┌──────── 对话流 ────────┐┌ 结果面板 ┐
+│ 今天     ││ 提问（右对齐）          ││ 数据表   │
+│  · 会话1 ││ ▸ 4 个步骤 · 6.6s · 2 张表││ 图表     │
+│ 昨天     ││ 结论 + 提醒 [查看结果]   ││ SQL/依据 │
+└──────────┘└────────────────────────┘└──────────┘
+```
+
+| 设计决策 | 原因 |
+|---------|------|
+| 执行过程**折叠成一行摘要**（步骤数 · 耗时 · 候选表数 · 用表数），默认收起 | 对话的阅读节奏是「问题 → 答案」；把时间线全摊开会把答案挤出视野 |
+| 结果放**右侧伴随面板**，点某轮的「查看结果」切换 | 数据表 / SQL / 依据比正文宽，但不该打断对话流 |
+| 右栏**不含文字结论** | 结论已在对话流里，重复一遍让人分不清主次 |
+| 右栏只在**本轮结束后**出现 | 执行中成果分批到达，中途打开只看到半截依据，用户会以为结论丢了 |
+| 轮次状态未知时不渲染右栏 | 空面板占 400px 却写着「还没有结果」，既浪费空间又像出错 |
+
+**多轮上下文**：Agent 侧每次运行都是新会话，追问靠 `loadConversationHistory` 把
+「问题 + 结论 + 执行过的 SQL + 用到的表」重新喂回去；运行中的轮次不进历史（半截结论不当上下文）。
+
+**旧数据兼容**：没有 `turns` 的会话（内容在旧 `messages` 表）在读取时**重建**成轮次，
+列表的轮次数与摘要也回落到 `messages`——历史会话不会因为换了模型而消失。
+
+**踩到的坑（都已加注释）**：
+1. drizzle 在子查询里把 `${conversations.id}` 渲染成**裸列名** `"id"`，于是 `t.conversation_id = "id"`
+   被解析成 `turns.id`，计数恒 0。必须写全限定名 `conversations.id`。
+2. `UNION ALL` 合计轮次数在 drizzle 的类型映射下被当成单值返回，旧会话恒 0；改用 `CASE WHEN`。
+3. SSE 的 `done` 先于服务端 `finishTurn` 落库到达，立刻刷新列表会读到「0 轮」的快照，需延后刷新。
+
+#### 执行过程的实时反馈
+
+旧版执行期间只显示「执行中」三个字，用户无法判断 Agent 在推进还是卡死。现在：
+
+- **秒表**：本地走表（不依赖服务端再发事件），显示本轮已运行多久
+- **当前动作**：正在跑的工具名 + 参数摘要（「正在执行 search_assets · 检索「退货率」」）；
+  没有工具在跑时显示「模型思考中（第 N 次调用）」
+- **进度**：已完成步数 + 轨迹条数
+- **最近轨迹**：滚动展示最近 3 条已完成的调用与耗时
+
+展示的都是**已发生的事实**，不做「预计剩余时间」这类猜测（设计系统 §7 反模式）。
+
+为此 `step` / `phase` 事件补了 `elapsedMs`（相对任务开始），前端不必自己猜时间基准。
+
+#### 轨迹面板（参考 DSH 轨迹页）
+
+**放在中间区域**，与对话用标签页切换（不在右栏）：
+
+```
+┌ 对话 │ 轨迹 12 ┐            ← 主区顶部标签
+├ 概览：模型 4 · 工具 4 · 耗时 6.1s
+├ 列表（模型调用、工具调用、助手消息逐条，可按类型过滤） │ 详情（参数 / 结果 / 计时）
+```
+
+| 设计决策 | 原因 |
+|---------|------|
+| 主区标签页，**不放右栏** | 轨迹是列表 + 详情的双栏结构，440px 的右栏放不下；放中间才有横向空间 |
+| **不用泳道时间轴** | 泳道信息密度低（每条只显示成一个小色块），而且已有耗时与调用顺序，泳道带来的额外信息有限 |
+| 轨迹**全量**，不折叠辅助工具 | 步骤是给用户看的主线（会折叠），轨迹是给排查用的记录（一次不落） |
+| 整条快照下发而不是增量 | 一轮几十条，重发全量最可靠，前端不必维护合并逻辑 |
+| 默认选中最后一条 | 打开轨迹通常是想看「刚才发生了什么」 |
+| 助手输出的外层包装被**平铺** | output 形如 `{text: "{\"summary\": ...}", toolCalls: [...]}`，直接展示是满屏转义；解开后把 text 的字段与 toolCalls 铺到同一层 |
+
+#### 工具返回格式：紧凑 JSON
+
+工具结果发给模型时用 `JSON.stringify(data)`（**不缩进**）。
+
+此前用 `null, 2`，缩进在结构化数据上纯属浪费：
+- 一个 6.2KB 的 `search_assets` 结果被撑到 10.7KB（+72%），这些空白是模型**真实付费**的 token
+- 对理解没有帮助——实测两种格式的模型回答**完全一致**
+
+| 格式 | prompt tokens | 答案正确 |
+|------|--------------|---------|
+| 缩进（`null, 2`） | 3213 | ✓ |
+| 紧凑 | **2141（-33%）** | ✓ |
+
+只影响发给模型的文本；`details.data`、轨迹落库、UI 展示都基于原始对象。
+`scripts/test-task-stream.ts` 有回归用例，防止被改回缩进。
+
+#### 轨迹详情的「截断」是显示限制，不是数据丢失
+
+轨迹详情单块超过 8000 字符时只显示前 8000：
+
+- 文案明确写成「界面仅显示前 8,000 字符（共 28,818）」，与结果集的「已截断」（LIMIT 截断）区分开
+- 提供 **「复制完整内容」** 按钮，取全文（实测复制到 28,818 字符、28 张表全在）
+- 工具发给模型的文本、落库的轨迹都是完整的——**模型从未被截断**
+
+**SDK 侧新增的事件**（原先模型调用完全不可见）：
+- `llm_start` / `llm_end`：以 `message_start(assistant)` 与 `message_end(assistant)` 为准，
+  给出每次模型调用的真实耗时、token 用量、这一轮发起哪些工具
+- `assistant_message`：助手消息的完整文本与工具调用列表
+- `tool_start` / `tool_end` 补上 `args` 与 `toolCallId`，让轨迹能把入参与返回配对展示
+
+轨迹随轮次落库（`turns.trace`），回放会话时同样可见。
+
+#### 外部接入：个人访问令牌（PAT）
+
+MCP 端点此前只能接受会话 Cookie，而 Cookie 只能在浏览器里，外部 Agent（Claude Code / Codex / Cursor）
+实际上无法配置。现在补了 PAT。
+
+**表结构 `personal_tokens`**
+
+| 字段 | 说明 |
+|------|------|
+| `token_hash` | sha256，**明文永不落库**；用 sha256 而非 scrypt：PAT 是 240 bit 随机串，无字典空间，而鉴权每请求都走 |
+| `last4` | 末 4 位，仅用于列表与审计分辨是哪个令牌 |
+| `expires_at` | 默认 90 天，`null` 表示永久 |
+| `revoked_at` | 吊销保留记录，不回删（保留审计线索） |
+
+**鉴权链路**：`/api/mcp` 同时接受 `abi_pat_…`（PAT）与会话 token，最终都落到 `loadUserById`，
+保证「同一身份无论用哪种凭证，权限完全一致」。
+
+**关键设计决策**：PAT **严格继承用户权限**，不做额外收窄。
+要更小范围就建一个权限更小的账号 —— 避免「两套权限取交集」的复杂度与「token 权限 > 用户权限」的越权面。
+
+**失败原因要可区分**：`invalid` / `expired` / `revoked` / `user_inactive` 返回不同的提示，
+用户才知道该续期还是该重新生成，而不是笼统的「无效」。
+
+**审计**：`mcp.*` 审计里带 `credential: { kind, patName, patLast4 }`，能定位到具体令牌；
+`token.create` / `token.revoke` 单独记录（只记名称与末 4 位，绝不记明文）。
+
+**UI**：`/settings/tokens`（用户自助，不需要管理员权限）。生成后明文**只显示这一次**，
+并直接给出两种开箱即用的配置片段（远程 HTTP / 本地 stdio），令牌已填好、可一键复制。
+
+**接入方式**（给使用者的最小信息 = 服务地址 + 令牌）：
+
+```json
+{ "mcpServers": { "abi": {
+  "type": "http",
+  "url": "https://your-abi-host/api/mcp",
+  "headers": { "Authorization": "Bearer abi_pat_..." }
+} } }
+```
+
+**随之下线**：`(console)/ask/*`、`(console)/tasks/*`、`/api/ask`、`/api/tasks`、
+`agent/chat-result.ts`（`AskResult` 映射层）、`agent/tasks.ts`、
+`scripts/test-chat-result.ts`、`scripts/test-timeline.ts`。
+`trace-types.ts` 从客户端目录搬到 `server/semantic/`（它本就是服务端契约）。
+
+### 12.6 已知未完成
+
+- **`/api/agent` 目前无人使用**：任务台走 `/api/tasks`（带步骤折叠与任务落库）。
+  `/api/agent` 是更底层的通用端点（SSE 只有 text/tool 事件，无折叠、不落库），
+  保留给「只要一段流式回答」的外部集成；若无此需求可以删除。
+- **L2 充分性评测**：`scripts/test-tools.ts` 覆盖 L1（含真实数据的 self-recall）与安全管线；
+  `scripts/test-task-stream.ts` 覆盖任务事件折叠与成果合成（25 项）；L2（工具输出能否让 Agent 无歧义地写出 SQL）需要人工标注的标准答案集，待补。
+- **`check_join_path` 的 lookup 展开**：目前只在 `warnings` / `joinSteps.autoExpandedColumns` 里给出提示，不生成宽表 SQL（新架构不再生成 wide SQL，符合设计）。
+- **旧管线 `semantic/ask.ts`（2382 行）仍保留但已无调用方**：唯一的 HTTP 入口 `/api/ask` 已删除，
+  `explainPolicy`（右侧权限面板用）也随旧 UI 一起下线。下一步应直接删除该文件；
+  它内部的 `pickOutputColumns` 等仍被 `scripts/test.ts` 引用，删除时需同步改测试。
+- **会话列表只显示当前用户的会话**，没有管理员视角的跨用户视图。

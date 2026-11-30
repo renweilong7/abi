@@ -24,10 +24,16 @@ export type LexiconEntry = {
   /** 词本身（已 trim，长度 ≥ 2） */
   term: string;
   kind: LexiconKind;
-  /** 归属：列 id 或 表 id */
+  /** 归属：列 id、表 id、指标 id 或术语 id */
   targetId: string;
-  /** 归属对象：column | table */
-  targetType: "column" | "table";
+  /**
+   * 归属对象。
+   *
+   * 早期只有 column / table；MCP 的 search_assets（T2）把**指标**与**业务术语**也纳入同一个词表，
+   * 于是新增 metric / glossary 两种。旧调用方（retrieveContext）只产出前两种，
+   * 行为不变；新增类型只会出现在显式请求它们的工具输出里。
+   */
+  targetType: "column" | "table" | "metric" | "glossary";
   /** 该词作为匹配依据时的基础权重 */
   weight: number;
   /** 标签类专用：业务域 */
@@ -131,14 +137,36 @@ export function matchLexicon(question: string, lexicon: LexiconEntry[]): Lexicon
   const hits: LexiconHit[] = [];
   /** 已被整词命中的词表项，避免被部分匹配重复计分 */
   const exactDone = new Set<string>();
-  /** 已经整体消费掉的问题片段（避免"节点出清价"与"出清价"重复匹配同一段文本） */
-  const consumed = new Array(lowerQ.length).fill(false);
+  /**
+   * 已经整体消费掉的问题片段 —— **按目标隔离**（设计文档 §4.2 S4）。
+   *
+   * 旧实现用一条全局的 `consumed: boolean[]`：同一个词（如跨表都有的 `amount` 列）
+   * 在问题里只出现一次时，第一张表的词表项把它消费掉，后面所有表就再也不命中，
+   * 表现为「两表都有『金额』列，却只召回一张」。
+   *
+   * 现在的语义：
+   *   - 同一个 targetId 内部仍按位置去重（「节点出清价」不应再给「出清价」重复加分）
+   *   - 跨 target 互不消耗：同一段文本对每张表的评分依据都成立
+   *
+   * 代价：如果一张表有多个列都叫问到的同一个词，它们会一并命中 ——
+   * 这属于同表内的正常歧义，由表级打分的 Top-4 求和天然克制，不会失控。
+   */
+  const consumedBy = new Map<string, boolean[]>();
+  const consumedFor = (targetId: string): boolean[] => {
+    let arr = consumedBy.get(targetId);
+    if (!arr) {
+      arr = new Array(lowerQ.length).fill(false);
+      consumedBy.set(targetId, arr);
+    }
+    return arr;
+  };
 
   const keyOf = (e: LexiconEntry) => `${e.kind}|${e.targetId}|${e.term.toLowerCase()}`;
 
   // ---------- a) 词表项 ⊂ 问题（整词命中，最长优先）
   for (const entry of lexicon) {
     const term = entry.term.toLowerCase();
+    const consumed = consumedFor(entry.targetId);
     let idx = lowerQ.indexOf(term);
     while (idx >= 0) {
       const end = idx + term.length;

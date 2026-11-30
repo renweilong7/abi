@@ -33,7 +33,7 @@ import { runTask, type TaskResult, type TaskSpec } from "@/server/llm/tasks";
 import { createTrace, traceMessages, type Tracer } from "./trace";
 import { normalizeClarify, withClarifyAnswer, normalizeJudgment, JUDGE_SYSTEM, type ClarifyRequest, type Judgment, type JudgeInput } from "./clarify";
 import { getRecallSettings } from "@/server/settings";
-import type { Trace, TraceOutput, TraceTable } from "@/app/(console)/ask/trace-types";
+import type { Trace, TraceOutput, TraceTable } from "@/server/semantic/trace-types";
 import {
   classifyQuestion,
   collectPlatformFacts,

@@ -1,5 +1,6 @@
 {
   "name": "abi",
+  "type": "module",
   "version": "0.1.0",
   "private": true,
   "description": "ABI — 数据治理 + 智能问数一体化平台（Governed Analytics Platform）",
@@ -12,10 +13,17 @@
     "db:seed": "tsx scripts/seed.ts",
     "db:reset": "tsx scripts/reset.ts",
     "typecheck": "tsc --noEmit",
-    "test": "tsx scripts/test.ts && tsx scripts/test-wide-plan.ts && tsx scripts/test-wide-cases.ts && tsx scripts/test-clarify.ts && tsx scripts/test-qualify.ts && tsx scripts/test-settings.ts && tsx scripts/test-retry.ts && tsx scripts/test-timeline.ts && tsx scripts/test-tasks.ts && tsx scripts/test-default-filter.ts"
+    "test": "tsx scripts/test.ts && tsx scripts/test-wide-plan.ts && tsx scripts/test-wide-cases.ts && tsx scripts/test-clarify.ts && tsx scripts/test-qualify.ts && tsx scripts/test-settings.ts && tsx scripts/test-retry.ts && tsx scripts/test-tasks.ts && tsx scripts/test-default-filter.ts && tsx scripts/test-tools.ts && tsx scripts/test-task-stream.ts && tsx scripts/test-conversations.ts && tsx scripts/test-tokens.ts",
+    "test:tools": "tsx scripts/test-tools.ts",
+    "test:agent": "tsx scripts/test-agent-e2e.ts",
+    "mcp:stdio": "tsx scripts/mcp-stdio.ts",
+    "test:tasks": "tsx scripts/test-task-stream.ts",
+    "test:chat": "tsx scripts/test-conversations.ts",
+    "test:tokens": "tsx scripts/test-tokens.ts"
   },
   "dependencies": {
     "@clickhouse/client": "^1.25.0",
+    "@earendil-works/pi-coding-agent": "^1.7.0",
     "@libsql/client": "^0.18.0",
     "clsx": "^2.1.1",
     "drizzle-orm": "^0.45.4",

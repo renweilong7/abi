@@ -518,6 +518,85 @@ export type ColumnRule = {
   action: "mask" | "deny";
 };
 
+/* ------------------------------------------------------------------ 个人访问令牌 */
+
+/**
+ * 个人访问令牌（PAT）
+ *
+ * 让外部 Agent 用 `Authorization: Bearer abi_pat_xxx` 调 MCP，而不必抄会话 Cookie。
+ *
+ * 关键点：
+ *   - **只存 sha256 哈希**（`token_hash`），明文只在生成时返回一次
+ *   - 权限严格继承用户（`user_id`），不额外授权 —— 不存在「token 权限 > 用户权限」
+ *   - 可吊销（保留记录供审计）、可设有效期
+ */
+export const personalTokens = sqliteTable(
+  "personal_tokens",
+  {
+    id: id(),
+    userId: text("user_id").notNull(),
+    name: text("name").notNull(),
+    /** sha256(明文)；明文永不落库 */
+    tokenHash: text("token_hash").notNull().unique(),
+    /** 末 4 位：审计与列表展示用，不足以还原令牌 */
+    last4: text("last4").notNull().default(""),
+    note: text("note").notNull().default(""),
+    createdAt: integer("created_at").notNull().default(now),
+    lastUsedAt: integer("last_used_at"),
+    /** null = 永久有效 */
+    expiresAt: integer("expires_at"),
+    /** null = 未吊销 */
+    revokedAt: integer("revoked_at"),
+  },
+  (t) => [index("pat_user_idx").on(t.userId, t.createdAt)],
+);
+
+/* ------------------------------------------------------------------ Agent 轮次 */
+
+/**
+ * Agent 轮次（会话内的一问一答）
+ *
+ * 数据模型：**会话（conversations）是最外层**，一个会话里可以有任意多轮；
+ * 每一轮记下问题、执行步骤快照、结构化成果与终态。
+ *
+ * 为什么不用 `messages`：
+ *   - `messages` 是给「多轮上下文」用的纯文本记录，一次问数一行；
+ *   - 这里要存**可回放的过程**（步骤、阶段、成果的结构化 JSON），
+ *     塞进 message.payload 会让两种语义混在一张表里，查询与迁移都变复杂。
+ *
+ * 关系：`conversation_id` → conversations.id（同一用户的会话才能写入，由服务层校验）。
+ */
+export const turns = sqliteTable(
+  "turns",
+  {
+    id: id(),
+    conversationId: text("conversation_id").notNull(),
+    userId: text("user_id").notNull(),
+    /** 会话内序号（从 1 递增），用于稳定排序 */
+    seq: integer("seq").notNull().default(0),
+    question: text("question").notNull(),
+    datasourceId: text("datasource_id").notNull(),
+    datasourceName: text("datasource_name").notNull().default(""),
+    /** running | success | error | aborted */
+    status: text("status").notNull().default("running"),
+    /** 一句话结论（会话列表里展示） */
+    summary: text("summary").notNull().default(""),
+    explanation: text("explanation").notNull().default(""),
+    /** JSON TaskStep[]：执行步骤快照（含折叠的辅助调用计数） */
+    steps: text("steps").notNull().default("[]"),
+    /** JSON TaskPhase[]：阶段小标题（确认环境 / 定位资产 …） */
+    phases: text("phases").notNull().default("[]"),
+    /** JSON TaskOutcome：成果（表格 / 图表 / SQL / 依据 / 提醒） */
+    outcome: text("outcome").notNull().default(""),
+    /** JSON TraceItem[]：模型与工具调用的完整记录（轨迹面板回放用） */
+    trace: text("trace").notNull().default("[]"),
+    error: text("error").notNull().default(""),
+    durationMs: integer("duration_ms").notNull().default(0),
+    createdAt: integer("created_at").notNull().default(now),
+  },
+  (t) => [index("turns_conv_idx").on(t.conversationId, t.seq), index("turns_user_idx").on(t.userId, t.createdAt)],
+);
+
 /* ------------------------------------------------------------------ 系统配置 */
 
 /**
@@ -544,3 +623,5 @@ export type Metric = typeof metrics.$inferSelect;
 export type GlossaryTerm = typeof glossary.$inferSelect;
 export type SemanticTable = typeof semanticTables.$inferSelect;
 export type ModelConfig = typeof modelConfigs.$inferSelect;
+export type TurnRow = typeof turns.$inferSelect;
+export type PersonalTokenRow = typeof personalTokens.$inferSelect;

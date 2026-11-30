@@ -207,13 +207,17 @@ test("与数据范围叠加：两者同时生效", () => {
       },
     ],
   };
-  // 行级规则沿用旧逻辑：必须有带别名的列引用才能判断归属，所以这里用别名写法
   const r = applyRowRules("postgres", "SELECT o.amount FROM fact_orders o WHERE o.region <> ''", scope, "ds", { defaultFilters: index });
   assert.equal(r.filters.length, 1, "数据范围仍然生效");
   assert.equal(r.enforced.length, 1, "默认筛选也生效");
-  assert.match(r.sql, /FROM \(SELECT \* FROM fact_orders WHERE "status" = 'paid'\) o/);
+  // 两层都下推到源表：行级条件由数据范围注入，默认筛选补进它所在的最内层查询块
+  assert.match(r.sql, /FROM \(SELECT \* FROM \(SELECT \* FROM fact_orders WHERE "status" = 'paid'\) fact_orders WHERE \(region <> ''\) AND "region" IN \('east'\)\) fact_orders/);
+  // 外层不再残留 WHERE：条件已整体落到子查询里
+  assert.doesNotMatch(r.sql, /fact_orders WHERE (?:o\.)?region/);
   // 同一个查询块里两条约束都在：外层保留应用写的条件，行级规则用 AND 并入
-  assert.match(r.sql, /WHERE \(o\.region <> ''\) AND o\.region IN \('east'\)/);
+  // 行级条件与原有 WHERE 一起下推到最内层，默认筛选在外层再包一层子查询
+  assert.match(r.sql, /WHERE \(region <> ''\) AND "region" IN \('east'\)/);
+  assert.match(r.sql, /FROM \(SELECT \* FROM \(SELECT \* FROM fact_orders WHERE "status" = 'paid'\)/);
 });
 
 /* ------------------------------------------------------------------ 连接符与括号 */

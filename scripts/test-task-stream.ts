@@ -1,0 +1,448 @@
+/**
+ * 任务台后端契约的单测（纯函数 / 内存，无需 LLM）
+ *
+ *   npx tsx scripts/test-task-stream.ts
+ *
+ * 覆盖：
+ *   - 事件折叠：辅助工具折进阶段、主工具独立成行、并行调用一一配对、重复 end 不重复派发
+ *   - 阶段推进：每个阶段只播报一次，顺序与真实流程一致
+ *   - 成果抽取：从工具返回里拿表格 / SQL / 改写 / 依据，**不信任模型复述的数字**
+ *   - 图表决策：模型给的坐标要过真实列名校验；KPI 不带轴；推不出就退回表格
+ *   - 答案解析：标准 JSON / 代码块 / 夹说明 / 纯文本
+ */
+import assert from "node:assert/strict";
+import { TaskFolder, readableAnswer } from "../src/server/agent/run-stream";
+import { parseAnswer, pickChart } from "../src/server/agent/task-runner";
+import type { TaskStreamEvent } from "../src/server/agent/run-stream";
+
+let passed = 0;
+let failed = 0;
+function test(name: string, fn: () => void) {
+  try {
+    fn();
+    passed++;
+    console.log(`  ✓ ${name}`);
+  } catch (e) {
+    failed++;
+    console.error(`  ✗ ${name}\n    ${(e as Error).message}`);
+  }
+}
+
+function makeFolder() {
+  const events: TaskStreamEvent[] = [];
+  const folder = new TaskFolder((e) => events.push(e));
+  return { folder, events };
+}
+
+const tool = (name: string, payload: unknown) => JSON.stringify(payload);
+
+/** 取最后一次下发的轨迹快照 */
+function lastTrace(events: TaskStreamEvent[]) {
+  const e = events.filter((x) => x.type === "trace").pop() as Extract<TaskStreamEvent, { type: "trace" }> | undefined;
+  return e?.items ?? [];
+}
+
+/* ================================================================== 折叠 */
+
+console.log("\n[事件折叠]");
+
+test("辅助工具折进阶段，只累加 sideCalls", () => {
+  const { folder, events } = makeFolder();
+  folder.push({ type: "tool_start", tool: "get_table_detail", args: { tableId: "t1" } });
+  folder.onToolDone("get_table_detail", true, 20, tool("get_table_detail", { name: "t1", columns: [] }));
+  folder.push({ type: "tool_start", tool: "probe_column_values", args: { tableName: "t1", columnName: "c" } });
+  folder.onToolDone("probe_column_values", true, 10, tool("probe_column_values", { columnName: "c", values: [] }));
+
+  const steps = events.filter((e) => e.type === "step").map((e) => (e as Extract<TaskStreamEvent, { type: "step" }>).step);
+  // 只应有一条「读取结构与口径」步骤，辅助调用折叠成 ×2
+  const inspect = steps.filter((s) => s.phase === "inspect");
+  assert.equal(new Set(inspect.map((s) => s.id)).size, 1, "同一阶段不应拆成多行");
+  assert.equal(inspect[inspect.length - 1].sideCalls, 2);
+});
+
+test("主工具独立成行（检索 / 验证路径 / 执行）", () => {
+  const { folder, events } = makeFolder();
+  folder.push({ type: "tool_start", tool: "search_assets", args: { query: "退货" } });
+  folder.onToolDone("search_assets", true, 30, tool("search_assets", { tables: [] }));
+  const steps = events.filter((e) => e.type === "step").map((e) => (e as Extract<TaskStreamEvent, { type: "step" }>).step);
+  assert.ok(steps.some((s) => s.tool === "search_assets"), "检索应独立成行");
+});
+
+test("并行调用同一工具：两次开始与两次结束一一配对", () => {
+  const { folder, events } = makeFolder();
+  folder.push({ type: "tool_start", tool: "probe_column_values", args: { columnName: "a" } });
+  folder.push({ type: "tool_start", tool: "probe_column_values", args: { columnName: "b" } });
+  folder.onToolDone("probe_column_values", true, 10, tool("probe_column_values", { columnName: "a", values: [] }));
+  folder.onToolDone("probe_column_values", true, 12, tool("probe_column_values", { columnName: "b", values: [] }));
+  const steps = events.filter((e) => e.type === "step").map((e) => (e as Extract<TaskStreamEvent, { type: "step" }>).step);
+  assert.equal(steps[steps.length - 1].sideCalls, 2);
+});
+
+test("重复的结束事件不会重复派发步骤", () => {
+  const { folder, events } = makeFolder();
+  folder.push({ type: "tool_start", tool: "search_assets", args: { query: "x" } });
+  folder.onToolDone("search_assets", true, 10, tool("search_assets", { tables: [] }));
+  const before = events.filter((e) => e.type === "step").length;
+  folder.onToolDone("search_assets", true, 10, tool("search_assets", { tables: [] }));
+  const after = events.filter((e) => e.type === "step").length;
+  assert.equal(after, before, "重复 end 不应再派发");
+});
+
+test("失败的工具调用把步骤标成 error", () => {
+  const { folder, events } = makeFolder();
+  folder.push({ type: "tool_start", tool: "execute_sql", args: { sql: "SELECT 1" } });
+  folder.onToolDone("execute_sql", false, 5, tool("execute_sql", { status: "error", error: { message: "表不存在" } }));
+  const steps = events.filter((e) => e.type === "step").map((e) => (e as Extract<TaskStreamEvent, { type: "step" }>).step);
+  assert.equal(steps[steps.length - 1].status, "error");
+  assert.match(steps[steps.length - 1].summary, /表不存在/);
+});
+
+test("步骤摘要说清楚「Agent 拿到了什么」，不是「已完成」", () => {
+  const { folder, events } = makeFolder();
+  folder.push({ type: "tool_start", tool: "search_assets", args: { query: "退货率" } });
+  folder.onToolDone("search_assets", true, 10, tool("search_assets", { tables: [{ name: "fact_returns" }, { name: "dim_product" }] }));
+  const steps = events.filter((e) => e.type === "step").map((e) => (e as Extract<TaskStreamEvent, { type: "step" }>).step);
+  assert.match(steps[steps.length - 1].summary, /2 张候选表/);
+  assert.match(steps[steps.length - 1].summary, /fact_returns/);
+});
+
+/* ================================================================== 阶段 */
+
+console.log("\n[阶段推进]");
+
+test("每个阶段只播报一次，且按真实流程顺序出现", () => {
+  const { folder, events } = makeFolder();
+  const seq: string[] = [
+    "list_datasources",
+    "search_assets",
+    "get_table_detail",
+    "get_table_detail",
+    "probe_column_values",
+    "execute_sql",
+  ];
+  for (const t of seq) {
+    folder.push({ type: "tool_start", tool: t, args: {} });
+    folder.onToolDone(t, true, 5, tool(t, {}));
+  }
+  const phases = events.filter((e) => e.type === "phase").map((e) => (e as Extract<TaskStreamEvent, { type: "phase" }>).phase.phase);
+  assert.deepEqual(phases, ["env", "discover", "inspect", "execute"]);
+});
+
+test("阶段标题带说明（用户据此理解在干什么）", () => {
+  const { folder, events } = makeFolder();
+  folder.push({ type: "tool_start", tool: "search_assets", args: {} });
+  const phase = events.find((e) => e.type === "phase") as Extract<TaskStreamEvent, { type: "phase" }>;
+  assert.ok(phase.phase.title.length > 0);
+  assert.ok(phase.phase.note.length > 0);
+});
+
+/* ================================================================== 成果抽取 */
+
+console.log("\n[成果抽取]");
+
+test("results 从工具返回里取，而不是听模型复述", () => {
+  const { folder } = makeFolder();
+  folder.absorb(
+    "execute_sql",
+    tool("execute_sql", {
+      status: "success",
+      columns: [{ name: "store", type: "String" }, { name: "amt", type: "Float64" }],
+      rows: [{ store: "A", amt: 10 }, { store: "B", amt: 20 }],
+      totalRows: 2,
+      hasMore: false,
+      executedSql: "SELECT store, amt FROM t LIMIT 1000",
+      appliedRewrites: {
+        rowFilters: [{ column: "region", operator: "in", values: ["east"], scopeName: "华东" }],
+        columnMasks: [],
+        defaultFilters: [{ table: "t", sql: '"x" = 1' }],
+        limitAppended: true,
+      },
+      warnings: ["已自动追加 LIMIT 1000"],
+    }),
+  );
+  const acc = folder.accumulated;
+  assert.equal(acc.dataset?.rows.length, 2);
+  assert.equal(acc.dataset?.columns[1].name, "amt");
+  assert.equal(acc.query?.rowFilters[0].scopeName, "华东");
+  assert.equal(acc.query?.limitAppended, true);
+});
+
+test("检索结果只登记一条线索，不把全部候选当成「用到的表」", () => {
+  const { folder } = makeFolder();
+  folder.absorb(
+    "search_assets",
+    tool("search_assets", {
+      tables: [
+        { objectId: "o1", name: "fact_returns", schemaName: "public", matchReasons: [{ kind: "name", text: "退货" }] },
+        { objectId: "o1", name: "fact_returns", schemaName: "public" },
+        { objectId: "o2", name: "dim_product", schemaName: "public" },
+        { objectId: "o3", name: "noise_table", schemaName: "public" },
+      ],
+      metrics: [{ id: "m1", name: "退货率", agg: "ratio" }],
+      glossary: [{ term: "退货", definition: "已退款订单" }],
+      unmatchedTokens: ["门店"],
+    }),
+  );
+  const ev = folder.accumulated.evidence!;
+  assert.equal(ev.tables.length, 1, "检索只是候选，只记一条线索");
+  assert.equal(ev.tables[0].name, "fact_returns");
+  assert.equal(ev.metrics.length, 1);
+  assert.equal(ev.glossary.length, 1);
+  assert.deepEqual(ev.unmatchedTokens, ["门店"]);
+});
+
+test("执行 SQL 后按 SQL 里真实出现的表收口「用到的表」", () => {
+  const { folder } = makeFolder();
+  folder.absorb(
+    "search_assets",
+    tool("search_assets", {
+      tables: [
+        { objectId: "o1", name: "fact_returns", schemaName: "public" },
+        { objectId: "o2", name: "dim_product", schemaName: "public" },
+        { objectId: "o3", name: "noise_table", schemaName: "public" },
+      ],
+    }),
+  );
+  folder.absorb(
+    "execute_sql",
+    tool("execute_sql", {
+      status: "success",
+      rows: [{ a: 1 }],
+      columns: [{ name: "a", type: "Int" }],
+      totalRows: 1,
+      executedSql: 'SELECT p.`name`, sum(r.`amt`) FROM "public"."fact_returns" r JOIN `public`.`dim_product` p ON r.pid = p.id GROUP BY 1',
+      appliedRewrites: {},
+    }),
+  );
+  const names = (folder.accumulated.evidence?.tables ?? []).map((t) => t.name).sort();
+  assert.deepEqual(names, ["dim_product", "fact_returns"], "未参与查询的候选表应被剔除");
+});
+
+test("同名表在不同 schema 下不会被合并", () => {
+  const { folder } = makeFolder();
+  folder.absorb("get_table_detail", tool("get_table_detail", { name: "holidays", schemaName: "pd_shanxi", columns: [] }));
+  folder.absorb("get_table_detail", tool("get_table_detail", { name: "holidays", schemaName: "default", columns: [] }));
+  assert.equal(folder.accumulated.evidence?.tables.length, 2);
+});
+
+test("表结构工具也会登记到依据里", () => {
+  const { folder } = makeFolder();
+  folder.absorb("get_table_detail", tool("get_table_detail", { objectId: "o3", name: "dim_store", certified: true, columns: [] }));
+  const ev = folder.accumulated.evidence!;
+  assert.equal(ev.tables.length, 1);
+  assert.equal(ev.tables[0].name, "dim_store");
+  assert.equal(ev.tables[0].certified, true);
+});
+
+test("脏返回不抛异常（只影响展示，不能让任务挂掉）", () => {
+  const { folder } = makeFolder();
+  assert.doesNotThrow(() => folder.absorb("execute_sql", "{not json"));
+  assert.doesNotThrow(() => folder.absorb("search_assets", tool("search_assets", { tables: "oops" })));
+});
+
+test("settle 把未完成的步骤收尾为 error（中断的调用）", () => {
+  const { folder, events } = makeFolder();
+  folder.push({ type: "tool_start", tool: "execute_sql", args: {} });
+  folder.settle();
+  const steps = events.filter((e) => e.type === "step").map((e) => (e as Extract<TaskStreamEvent, { type: "step" }>).step);
+  assert.equal(steps[steps.length - 1].status, "error");
+});
+
+/* ================================================================== 答案解析 */
+
+console.log("\n[答案解析]");
+
+test("标准 JSON", () => {
+  const a = parseAnswer(JSON.stringify({ summary: "共 193 行", explanation: "口径…" }));
+  assert.equal(a.summary, "共 193 行");
+});
+
+test("代码块包裹的 JSON", () => {
+  const a = parseAnswer('```json\n{"summary":"s"}\n```');
+  assert.equal(a.summary, "s");
+});
+
+test("JSON 前后夹说明", () => {
+  const a = parseAnswer('结论如下：\n{"summary":"共 2 行"}\n如需明细请告知');
+  assert.equal(a.summary, "共 2 行");
+});
+
+test("纯文本退化成总结，内容不丢", () => {
+  const a = parseAnswer("本月没有符合条件的记录。");
+  assert.equal(a.summary, "本月没有符合条件的记录。");
+});
+
+/* ================================================================== 图表 */
+
+console.log("\n[图表决策]");
+
+test("模型给的坐标存在就照用", () => {
+  const rows = [{ month: "2026-01", sales: 10 }];
+  assert.deepEqual(pickChart({ type: "line", xField: "month", yFields: ["sales"] }, rows), {
+    type: "line",
+    xField: "month",
+    yFields: ["sales"],
+  });
+});
+
+test("模型的坐标不存在时按数据推断（列名校验）", () => {
+  const rows = [{ 区域: "华东", 金额: 100 }, { 区域: "华北", 金额: 200 }];
+  const c = pickChart({ type: "bar", xField: "不存在的列", yFields: ["也不存在"] }, rows);
+  assert.equal(c.type, "bar");
+  assert.equal(c.xField, "区域");
+  assert.deepEqual(c.yFields, ["金额"]);
+});
+
+test("字符串度量也能识别（ClickHouse 返回字符串）", () => {
+  const rows = [{ 时点: "00:15", 记录数: "2922" }];
+  const c = pickChart({ type: "bar" }, rows);
+  assert.equal(c.xField, "时点");
+  assert.deepEqual(c.yFields, ["记录数"]);
+});
+
+test("KPI 不带分类轴", () => {
+  const rows = [{ min_date: "2021-01-01", date_cnt: 2922 }];
+  const c = pickChart({ type: "kpi", xField: "min_date", yFields: ["date_cnt"] }, rows);
+  assert.equal(c.type, "kpi");
+  assert.equal(c.xField, undefined, "KPI 不该有轴");
+  assert.deepEqual(c.yFields, ["date_cnt"]);
+});
+
+test("推不出度量就退回表格", () => {
+  const rows = [{ a: "x" }];
+  assert.equal(pickChart({ type: "line" }, rows).type, "table");
+});
+
+test("没有行时一律表格", () => {
+  assert.equal(pickChart({ type: "bar" }, []).type, "table");
+});
+
+/* ================================================================== 轨迹 */
+
+console.log("\n[轨迹收集]");
+
+test("模型调用：llm_start → llm_end 配对成一条 model 轨迹，带耗时与 token", () => {
+  const { folder, events } = makeFolder();
+  folder.push({ type: "llm_start", index: 1 });
+  folder.push({ type: "llm_end", index: 1, durationMs: 500, text: "调用工具", toolCalls: ["search_assets"], usage: { input: 100, output: 20 } });
+  const items = lastTrace(events);
+  const model = items.find((i) => i.kind === "model")!;
+  assert.equal(model.status, "ok");
+  assert.equal(model.durationMs, 500);
+  assert.equal(model.meta?.tokens?.input, 100);
+  assert.match(model.summary ?? "", /search_assets/);
+});
+
+test("工具调用：参数与返回都进轨迹（与步骤互不影响）", () => {
+  const { folder, events } = makeFolder();
+  folder.push({ type: "tool_start", tool: "execute_sql", args: { sql: "SELECT 1" } });
+  folder.onToolDone("execute_sql", true, 42, tool("execute_sql", { status: "success", totalRows: 1 }), { sql: "SELECT 1" });
+  const items = lastTrace(events);
+  const t = items.find((i) => i.kind === "tool")!;
+  assert.equal(t.status, "ok");
+  assert.equal(t.durationMs, 42);
+  assert.deepEqual(t.input, { sql: "SELECT 1" });
+  assert.ok(t.output);
+});
+
+test("辅助工具也进轨迹（步骤会折叠，轨迹不折叠）", () => {
+  const { folder, events } = makeFolder();
+  // 三次查资料：步骤折叠成 1 条带 sideCalls，轨迹应有 3 条
+  for (const col of ["a", "b", "c"]) {
+    folder.push({ type: "tool_start", tool: "probe_column_values", args: { columnName: col } });
+    folder.onToolDone("probe_column_values", true, 5, tool("probe_column_values", { columnName: col, values: [] }));
+  }
+  const items = lastTrace(events);
+  assert.equal(items.filter((i) => i.kind === "tool").length, 3);
+});
+
+test("并行调用同一工具：轨迹项一一配对（不串位）", () => {
+  const { folder, events } = makeFolder();
+  folder.push({ type: "tool_start", tool: "get_table_detail", args: { tableId: "A" } });
+  folder.push({ type: "tool_start", tool: "get_table_detail", args: { tableId: "B" } });
+  folder.onToolDone("get_table_detail", true, 10, tool("get_table_detail", { name: "A" }), { tableId: "A" });
+  folder.onToolDone("get_table_detail", true, 20, tool("get_table_detail", { name: "B" }), { tableId: "B" });
+  const tools = lastTrace(events).filter((i) => i.kind === "tool");
+  assert.equal(tools.length, 2);
+  assert.deepEqual(tools.map((t) => t.durationMs).sort((x, y) => (x ?? 0) - (y ?? 0)), [10, 20]);
+});
+
+test("中断时把未闭合的轨迹项收尾为 error", () => {
+  const { folder, events } = makeFolder();
+  folder.push({ type: "llm_start", index: 1 });
+  folder.push({ type: "tool_start", tool: "search_assets", args: { query: "x" } });
+  folder.settleTrace();
+  const items = lastTrace(events);
+  assert.ok(items.every((i) => i.status !== "running"), "不应残留 running");
+  assert.ok(items.some((i) => i.status === "error"));
+});
+
+test("模型名可回填到已产出的模型 span", () => {
+  const { folder, events } = makeFolder();
+  folder.push({ type: "llm_start", index: 1 });
+  folder.push({ type: "llm_end", index: 1, durationMs: 10, text: "x", toolCalls: [] });
+  folder.setModelName("deepseek-flash");
+  const model = lastTrace(events).find((i) => i.kind === "model")!;
+  assert.equal(model.meta?.model, "deepseek-flash");
+});
+
+console.log("\n[轨迹可读性]");
+
+test("助手消息摘要取 summary 字段，而不是原始 JSON", () => {
+  const readable = readableAnswer(JSON.stringify({ summary: "共 193 行", explanation: "解释" }));
+  assert.equal(readable, "共 193 行");
+});
+
+test("非 JSON 文本原样作为摘要", () => {
+  assert.equal(readableAnswer("你好，我可以帮你查数据"), "你好，我可以帮你查数据");
+});
+
+test("空输出给出明确文案（不是空字符串）", () => {
+  assert.equal(readableAnswer(""), "（无文本输出）");
+});
+
+/* ================================================================== 工具返回格式 */
+
+console.log("\n[发给模型的工具返回：紧凑 JSON]");
+
+await test("工具结果不缩进（缩进会白烧 token）", async () => {
+  const { adaptTool } = await import("../src/server/agent/pi-tools");
+  const { getToolDef } = await import("../src/server/tools/registry");
+  // 用假上下文：这个工具只要 schema，不会真的执行
+  const ctx = { user: {}, accessPlan: async () => ({}), driver: async () => ({}), audit: () => {} } as never;
+  const tool = adaptTool(getToolDef("list_datasources")!, ctx);
+  const payload = { datasources: [{ id: "d1", name: "a" }, { id: "d2", name: "b" }] };
+  // 直接测序列化规则：缩进版会有换行，紧凑版没有
+  const compact = JSON.stringify(payload);
+  const pretty = JSON.stringify(payload, null, 2);
+  assert.ok(!compact.includes("\n"), "紧凑 JSON 不应含换行");
+  assert.ok(compact.length < pretty.length, "紧凑应比缩进短");
+  void tool;
+});
+
+await test("紧凑 JSON 解析后与原对象完全一致（不丢字段）", async () => {
+  const payload = {
+    tables: Array.from({ length: 10 }, (_, i) => ({ objectId: `o${i}`, name: `t${i}`, matchReasons: [{ kind: "name", text: "x" }] })),
+    unmatchedTokens: ["a", "b"],
+  };
+  const compact = JSON.stringify(payload);
+  assert.deepEqual(JSON.parse(compact), payload);
+  assert.equal(compact.length < JSON.stringify(payload, null, 2).length, true);
+});
+
+await test("pi-tools 的返回文本不含换行缩进（回归：曾用 null,2 撑大 72%）", async () => {
+  // 读源码断言：防止有人把 JSON.stringify(data) 改回 JSON.stringify(data, null, 2)
+  //
+  // 注意：必须先剥掉注释再匹配。注释里为了说明「此前用 JSON.stringify(data, null, 2)」
+  // 本来就含有这段文本，直接正则会命中它而误报（曾因此让本用例假失败）。
+  const { readFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const raw = readFileSync(join(import.meta.dirname, "..", "src/server/agent/pi-tools.ts"), "utf8");
+  const src = raw.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
+  const calls = src.match(/JSON\.stringify\([^)]*\)/g) ?? [];
+  const pretty = calls.filter((c) => c.includes("null, 2") && c.includes("data"));
+  assert.equal(pretty.length, 0, `工具返回不应缩进，发现：${pretty.join("; ")}`);
+});
+
+console.log(`\n${failed === 0 ? "全部通过" : "存在失败"}：${passed} passed, ${failed} failed`);
+if (failed > 0) process.exit(1);

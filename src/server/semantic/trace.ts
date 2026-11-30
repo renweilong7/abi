@@ -18,7 +18,7 @@ import type {
   TraceSpan,
   TraceStatus,
   TraceTable,
-} from "@/app/(console)/ask/trace-types";
+} from "@/server/semantic/trace-types";
 
 export type SpanHandle = {
   /** 结束本步：summary 显示在时间轴上，output 是展开后看到的产物 */

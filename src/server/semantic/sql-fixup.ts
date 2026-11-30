@@ -14,9 +14,17 @@
  * 安全性：只做「加引号」，不改动任何值、不重写语义，字符串字面量与注释原样保留。
  */
 
-/** 各方言的标识符引号 */
+/**
+ * 各方言的标识符引号。
+ *
+ * 修复（设计文档 §4.2 S2）：旧实现对**所有方言**都返回反引号。
+ * ClickHouse / MySQL 接受反引号，但 PostgreSQL / SQLite 把反引号当语法错误：
+ *   SELECT info_time AS `时点`   -- ✗ PG: syntax error at or near "`"
+ *   SELECT info_time AS "时点"   -- ✓
+ * 模型给中文别名加引号时经常统一写反引号，这里按方言纠正。
+ */
 function quoteFor(dialect: string): [string, string] {
-  return dialect === "mysql" ? ["`", "`"] : ["`", "`"];
+  return dialect === "mysql" ? ["`", "`"] : ['"', '"'];
 }
 
 /** 是否是「需要加引号」的字符：非 ASCII（中文、全角等） */

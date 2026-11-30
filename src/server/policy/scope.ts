@@ -192,7 +192,7 @@ type TableRef = {
 export function scanFromTables(sql: string): TableRef[] {
   // 标识符取**原文**（带引号的库名/表名要原样保留，才匹配得到目录里的名字）；
   // 关键字/注释的位置取自 stripCode 的同长文本，两者下标一一对应。
-  const code = stripCode(sql);
+  const code = stripCode(sql, { keep: "all" });
   const out: TableRef[] = [];
   const lead = /\b(from|join)\b\s*|,/gi;
   let m: RegExpExecArray | null;
@@ -278,8 +278,14 @@ export function cteNames(sql: string): Set<string> {
   return names;
 }
 
-/** 把字符串字面量、注释、带引号标识符替换成等长空白（保留括号与位置） */
-export function stripCode(sql: string): string {
+/**
+ * 把字符串字面量、注释、带引号标识符替换成等长空白（保留括号与位置）。
+ *
+ * `keep` 控制保留哪一类：默认三类全部抹掉；`scanFromTables` 需要保留标识符原文，
+ * 否则它读到的 `ref.raw` 是一串空格，永远匹配不到真实表名。
+ */
+export function stripCode(sql: string, opts: { keep?: "all" | "quoted" | "none" } = {}): string {
+  const keep = opts.keep ?? "none";
   let out = "";
   let i = 0;
   while (i < sql.length) {
@@ -308,7 +314,7 @@ export function stripCode(sql: string): string {
           break;
         } else j++;
       }
-      out += ch + " ".repeat(Math.max(0, j - i - 2)) + close;
+      out += keep === "all" ? sql.slice(i, j) : ch + " ".repeat(Math.max(0, j - i - 2)) + close;
       i = j;
       continue;
     }
@@ -555,8 +561,379 @@ export type RewriteOptions = {
   defaultFilters?: Map<string, DefaultFilterSpec>;
 };
 
+/** 一条行级规则（已按列合并，同列多条规则 OR） */
+type CompiledRowRule = {
+  /** 规则作用的列 */
+  column: string;
+  /** 合并后的一整段条件（**不带别名**，由注入层按表引用补限定） */
+  sql: string;
+  /** 该规则原始形态（逐条记进 filters 供审计展示） */
+  entries: { operator: RowRule["operator"]; values: string[]; scopeName: string }[];
+};
+
+/** 列名加引号（列名可能含中文或保留字）；双引号在 MySQL 默认配置下也合法 */
+function identForDialectColumn(name: string): string {
+  return `"${name.replace(/"/g, '""')}"`;
+}
+
 /**
- * 对最终 SQL 应用行级过滤 + 表级默认筛选（只处理最外层 WHERE / LIMIT，不做子查询级改写）
+ * 把 scope 里的行级规则编译成「每组一段条件」，条件**不带表限定**。
+ *
+ * 不带限定是有意的：这段条件会被复制到**每一张命中的表的源表子查询**里，
+ * 用来判定「这张表是否已经带上了该条件」（见 `rowRuleHolds`）。
+ */
+function compileRowRules(scope: EffectiveScope, datasourceId: string): CompiledRowRule[] {
+  /** 与旧实现保持一致：行级过滤的字面量**一律加引号**（即使是数字），便于和已有 SQL 逐字对照 */
+  const quoted = (v: string) => `'${String(v).replace(/'/g, "''")}'`;
+
+  // 同一个列的多个规则先取并集（OR），再与其他列取交集（最终 AND）
+  const byColumn = new Map<string, { column: string; rule: RowRule; scopeName: string }[]>();
+  for (const s of scope.scopes) {
+    for (const r of s.rowRules) {
+      if (r.datasourceId !== datasourceId) continue;
+      const key = r.column.toLowerCase();
+      if (!byColumn.has(key)) byColumn.set(key, []);
+      byColumn.get(key)!.push({ column: r.column, rule: r, scopeName: s.name });
+    }
+  }
+
+  const out: CompiledRowRule[] = [];
+  for (const [, group] of byColumn) {
+    const parts: string[] = [];
+    const entries: CompiledRowRule["entries"] = [];
+    for (const { column, rule, scopeName } of group) {
+      const col = identForDialectColumn(column);
+      let expr: string;
+      if (rule.operator === "eq") {
+        expr = `${col} = ${quoted(rule.values[0] ?? "")}`;
+        entries.push({ operator: "eq", values: [rule.values[0] ?? ""], scopeName });
+      } else if (rule.operator === "like") {
+        expr = `${col} LIKE ${quoted(rule.values[0] ?? "")}`;
+        entries.push({ operator: "like", values: [rule.values[0] ?? ""], scopeName });
+      } else {
+        // 值为空表示「不限制」（例如管理员角色共享同一规则集时不加过滤）
+        if (rule.values.length === 0) continue;
+        const list = rule.values.map(quoted).join(", ");
+        expr = rule.operator === "in" ? `${col} IN (${list})` : `${col} NOT IN (${list})`;
+        entries.push({ operator: rule.operator, values: rule.values, scopeName });
+      }
+      parts.push(expr);
+    }
+    if (parts.length === 0) continue;
+    out.push({ column: group[0].column, sql: parts.length === 1 ? parts[0] : `(${parts.join(" OR ")})`, entries });
+  }
+  return out;
+}
+
+/** 该表引用在 SQL 里的全部可用限定符（别名 + 裸表名） */
+function qualifiersOf(ref: TableRef): string[] {
+  const set = new Set<string>([ref.alias]);
+  const bareTable = ref.raw.replace(/["`\[\]]/g, "").split(".").pop();
+  if (bareTable) set.add(bareTable);
+  return [...set].filter(Boolean);
+}
+
+/**
+ * 查询块里**是否已经带上**这条行级条件（幂等用）。
+ *
+ * 两条同时成立才算「已带」：列被引用且紧跟比较符（不是投影里的 `SELECT status`），
+ * 且比较的取值落在规则的值域里 —— 避免「用户自己写了 status = 'x'」被误放行。
+ * 限定符可以是别名也可以是表名（两种写法都认可）。
+ */
+function rowRuleHolds(scopeText: string, ref: TableRef, rule: CompiledRowRule): boolean {
+  const code = stripStrings(scopeText);
+  const col = escapeRe(rule.column);
+  const qualPattern = qualifiersOf(ref).map(escapeRe).join("|");
+  /**
+   * 每次都用**全新的** RegExp 实例（不带全局状态）。
+   *
+   * 复用带 `g` 的实例会继承上次的 `lastIndex`；本函数在同一个块原文上会被调用多次
+   * （幂等判定 + 注入判定），残留下标会让第二次「扫不到条件」，
+   * 表现为同一段 WHERE 被无限重复下推。
+   */
+  const colRe = new RegExp(
+    `(?<![\\w$])(?:(?:${qualPattern})\\s*\\.\\s*)?["\\x60]?${col}["\\x60]?(?![\\w$"\\x60])`,
+  );
+  const cmpRe = /^\s*(?:[=!<>]|>=|<=|<>|\bNOT\s+IN\b|\bNOT\s+LIKE\b|\bIN\b|\bIS\b|\bBETWEEN\b|\bLIKE\b|\bREGEXP\b|\bGLOB\b)/i;
+  const values = rule.entries.flatMap((e) => e.values);
+  const re = new RegExp(colRe.source, "gi");
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(code)) !== null) {
+    const rest = code.slice(m.index + m[0].length);
+    if (!cmpRe.test(rest)) continue;
+    if (values.length === 0) return true;
+    /**
+     * 值域核对必须在**原文**上做：`stripStrings` 会把字面量内容抹成空白，
+     * 上面拿抹过的文本判定条件位置是对的（避免注释/字符串干扰），
+     * 但取值只能回原文对应位置去读 —— 否则永远对不上，条件会被无限重复注入。
+     */
+    const from = m.index + m[0].length;
+    const window = scopeText.slice(from, from + 200);
+    if (values.some((v) => window.includes(`'${String(v).replace(/'/g, "''")}'`))) return true;
+  }
+  return false;
+}
+
+/** 列是否归属到这个表引用：带该引用限定，或在单表查询块里裸写 */
+function refMentionsColumn(scopeText: string, ref: TableRef, column: string, singleTable: boolean): boolean {
+  const code = stripStrings(scopeText);
+  const col = escapeRe(column);
+  const qualPattern = qualifiersOf(ref).map(escapeRe).join("|");
+  if (new RegExp(`(?<![\\w$])(?:${qualPattern})\\s*\\.\\s*["\\x60]?${col}["\\x60]?(?![\\w$"\\x60])`, "i").test(code)) return true;
+  if (!singleTable) return false;
+  return new RegExp(`(?<![\\w$."\\x60])["\\x60]?${col}["\\x60]?(?![\\w$"\\x60])`, "i").test(code);
+}
+
+/** 查询块的顶层 FROM / JOIN 表引用（不含子查询里的、也不含 CTE 名） */
+function scopeRefs(scopeText: string): TableRef[] {
+  const ctes = cteNames(scopeText);
+  return scanFromTables(scopeText).filter((r) => !ctes.has(bareName(r.raw)) && !insideSubquery(scopeText, r.start));
+}
+
+/**
+ * 全部顶层引用（不过滤）。
+ *
+ * 注意：`missingRowRules` 的返回值是**过滤后**的子集 —— 让 `scopeRefs` 复用它的结果
+ * 会得到空数组，从而误判「本块没有物理表」。限定符列表这类统计必须从原始扫描里取。
+ */
+function allScopeRefs(text: string): TableRef[] {
+  return scopeRefs(text);
+}
+
+/**
+ * 这个查询块里「引用了规则列、但还没带上条件」的表引用。
+ *
+ * 幂等判定按**查询块**而不是按引用：我们自己的改写产物是
+ * `(SELECT * FROM t WHERE "cust_id" IN (…)) t`，子查询里列是**裸写**的；
+ * 若要求「必须带本引用限定符」就会把它再包一次，无限套娃。
+ */
+function missingRowRules(scopeText: string, rule: CompiledRowRule): TableRef[] {
+  const refs = scopeRefs(scopeText);
+  const singleTable = refs.length <= 1;
+  /**
+   * 幂等判定只看**FROM / JOIN … WHERE 之前**的部分：
+   * 顶层已有的 WHERE 会被一并整体下推（见 rewriteRowScope），不能拿它当「已带条件」。
+   * 只漏不改的话，`o.region <> ''` 这种调用方自己写的条件会留在块尾，
+   * 被用户预期的位置之外再叠一层。
+   */
+  const whereAt = findTopLevel(scopeText, /\bwhere\b\s/i);
+  const head = whereAt >= 0 ? scopeText.slice(0, whereAt) : scopeText;
+  const blockDone = refs.some((ref) => rowRuleHolds(head, ref, rule));
+  const out: TableRef[] = [];
+  for (const ref of refs) {
+    if (blockDone || rowRuleHolds(scopeText, ref, rule)) continue;
+    // 只注入到**真的引用了该列**的表：行级规则按「表+列」生效，不该给无关表加条件
+    if (!refMentionsColumn(scopeText, ref, rule.column, singleTable)) continue;
+    out.push(ref);
+  }
+  return out;
+}
+
+/**
+ * 该查询块顶层的 WHERE 条件（原文，不含 GROUP BY / ORDER BY / LIMIT 之前的部分）。
+ * 没有顶层 WHERE 时返回空串。
+ */
+function blockWhere(scopeText: string): string {
+  const at = findTopLevel(scopeText, /\bwhere\b\s/i);
+  if (at < 0) return "";
+  const tail = findTopLevel(scopeText.slice(at), /\b(?:group\s+by|having|order\s+by|limit|union|window|settings|format)\b/i);
+  return scopeText.slice(at + 5, tail >= 0 ? at + tail : scopeText.length).trim();
+}
+
+/**
+ * 把一段条件里的列引用改写到某个别名上。
+ *
+ * 只处理「该表」（或单表查询块里裸写）的列：他表列（`c.customer_id`）不属于这张表，
+ * 下推进去会是未定义别名。方法：剥离本引用限定符，把他表限定符原样保留。
+ */
+function rebindCondition(cond: string, ref: TableRef, rejectOtherQuals: boolean): string | null {
+  const code = stripStrings(cond);
+  const quals = qualifiersOf(ref);
+  // 出现 `x.col` 且 x 不是本表 → 他表列，不能整体下推
+  if (rejectOtherQuals) {
+    // 元组长度严格按「标识符 . 标识符」，避免 `o."region" <> ''` 里的 `<>` 被当成他表限定符
+    const others = new RegExp(`(?<![\\w$])(?!(?:${quals.map(escapeRe).join("|")})["\\x60]?\\s*\\.)\\b([A-Za-z_][\\w$]*)\\s*\\.\\s*["\\x60]?[A-Za-z_\\u4e00-\\u9fa5]`, "i");
+    if (others.test(code)) return null;
+  }
+  // 去掉本引用限定符：o."cust_id" → "cust_id"
+  let out = cond;
+  for (const q of quals) {
+    out = out.replace(new RegExp(`(?<![\\w$])${escapeRe(q)}\\s*\\.\\s*(?=["\\x60]?\\w)`, "gi"), "");
+  }
+  return out;
+}
+
+/** 找最内层「引用了该列所在表、且还没带上该条件」的查询块 */
+function innermostRowScope(sql: string, rule: CompiledRowRule): { from: number; to: number } | null {
+  const code = stripCode(sql);
+  const pairs: { from: number; to: number }[] = [];
+  const stack: number[] = [];
+  for (let i = 0; i < code.length; i++) {
+    if (code[i] === "(") stack.push(i);
+    else if (code[i] === ")") {
+      const from = stack.pop();
+      if (from !== undefined) pairs.push({ from: from + 1, to: i });
+    }
+  }
+  pairs.sort((a, b) => a.to - a.from - (b.to - b.from));
+  for (const p of pairs) {
+    const text = sql.slice(p.from, p.to);
+    if (!/\bselect\b/i.test(stripCode(text))) continue;
+    if (missingRowRules(text, rule).length > 0) return p;
+  }
+  return missingRowRules(sql, rule).length > 0 ? { from: 0, to: sql.length } : null;
+}
+
+/**
+ * 改写某个查询块里的表引用：从后往前替换，保证下标不互相影响。
+ *
+ * **已有的顶层 WHERE 一并下推**：`SELECT * FROM t WHERE amount > 100` 若只把
+ * `FROM t` 换成 `(SELECT * FROM t WHERE 权限条件) t`，`amount > 100` 就落到了子查询**外面**，
+ * 对含聚合的查询语义就错了。查块级 WHERE 只有在该表是「本块唯一物理表」时才可整体下推
+ * （多表时它可能引用了他表列，能干净的改写到本表别名上才推）。
+ */
+function rewriteRowScope(
+  full: string,
+  scope: { from: number; to: number },
+  rule: CompiledRowRule,
+  filters: AppliedFilters[],
+): string {
+  /** 改写前的块原文（所有判据都从这里取） */
+  const text = full.slice(scope.from, scope.to);
+  /**
+   * 改写后的块起止：替换会改变长度，写回前必须重新定位。
+   * 顶层块没有括号可配对，直接取整条 SQL —— 用改写前的长度会把尾部截掉。
+   */
+  /**
+   * 所有判据都从**改写前的块原文**取，且先把变量算完再用：
+   * `missingRowRules` 的幂等判定会读「WHERE 之前」的部分，与块原有 WHERE 有关；
+   * 边算边改会让后续变量拿到不一致的视图。
+   */
+  const refs = allScopeRefs(text);
+  const singleTable = refs.length <= 1;
+  const where = blockWhere(text);
+  const targets = missingRowRules(text, rule).sort((x, y) => y.start - x.start);
+  if (targets.length === 0) return full;
+
+  /**
+   * 每张表要并入子查询的条件：**原有 WHERE 在前、权限条件在后**。
+   * 顺序无关语义，但把可读的业务条件放前面，排障时一眼看得出原查询长什么样。
+   */
+  const condFor = (ref: TableRef): string => {
+    const parts: string[] = [];
+    if (where) {
+      const rebound = rebindCondition(where, ref, !singleTable);
+      if (rebound && rebound.trim()) parts.push(`(${rebound.trim()})`);
+    }
+    parts.push(rule.sql);
+    return parts.join(" AND ");
+  };
+
+  let out = full;
+  for (const ref of targets) {
+    const start = scope.from + ref.start;
+    const end = Math.min(scope.from + ref.end, full.length);
+    // 子查询里条件用**裸列名**（不带限定）：子查询内只有这一张表，裸列名不会串味
+    const cond = condFor(ref);
+    const alias = bareName(ref.raw);
+    out = out.slice(0, start) + `(SELECT * FROM ${ref.raw} WHERE ${cond}) ${alias}` + out.slice(end);
+    for (const e of rule.entries) {
+      filters.push({
+        column: rule.column,
+        operator: e.operator,
+        values: e.values,
+        scopeName: e.scopeName,
+        table: `${bareName(ref.raw)}${ref.hasAlias ? `（${ref.alias}）` : ""}`,
+        sql: cond,
+      });
+    }
+  }
+
+  /**
+   * 原有 WHERE 已并入子查询 → 摘掉块顶层的 WHERE，否则条件生效两遍
+   * （语义幂等，但 EXPLAIN 里是重复谓词，且可能改变 NULL 传播）。
+   */
+  if (where && singleTable) {
+    const topLevel = scope.from === 0 && scope.to >= text.length + scope.from;
+    out = dropBlockWhere(out, topLevel ? { from: 0, to: out.length } : freshScope(out, scope));
+  }
+
+  return out;
+}
+
+/**
+ * 替换之后重新求块的起止位置。
+ *
+ * `rewriteRowScope` 用 `(SELECT … WHERE …) t` 替换了原来的表引用，文本长度变了；
+ * 若还拿改写前的 `to` 去切片，块会被截断在半个标识符中间。
+ * 从改写前的起点出发，扫到与之配对的右括号（顶层块则取整条 SQL）。
+ */
+function freshScope(sql: string, scope: { from: number; to: number }): { from: number; to: number } {
+  const code = stripCode(sql);
+  // 顶层块：交给调用方原本的整条 SQL 范围
+  if (scope.from === 0 && scope.to >= sql.length) return { from: 0, to: sql.length };
+  const open = scope.from - 1;
+  if (open < 0 || code[open] !== "(") return { from: scope.from, to: Math.min(scope.to, sql.length) };
+  let depth = 0;
+  for (let i = open; i < code.length; i++) {
+    if (code[i] === "(") depth++;
+    else if (code[i] === ")") {
+      depth--;
+      if (depth === 0) return { from: open + 1, to: i };
+    }
+  }
+  return { from: scope.from, to: sql.length };
+}
+
+/** 摘掉查询块顶层的 WHERE 子句（到下个顶层子句关键字为止） */
+function dropBlockWhere(sql: string, scope: { from: number; to: number }): string {
+  const text = sql.slice(scope.from, scope.to);
+  const at = findTopLevel(text, /\bwhere\b\s/i);
+  if (at < 0) return sql;
+  /**
+   * 子句边界的搜寻必须从 **WHERE 之后**开始。
+   * `findTopLevel` 在 depth 0 处逐字符匹配 `^`，用 `text.slice(at)` 会把 `WHERE` 本身也扫进去：
+   * `where\b\s` 不匹配 `where ` 以外的写法时没问题，但 `group by` 这类短模式会命中
+   * 子查询里残留的片段，导致 `cutEnd < cutStart`、切片变成「从头截一段」，整条 SQL 被改坏。
+   */
+  const tail = findTopLevel(text.slice(at + 5), /\b(?:group\s+by|having|order\s+by|limit|union|window|settings|format)\b/i);
+  const cutStart = scope.from + at;
+  const cutEnd = scope.from + (tail >= 0 ? at + 5 + tail : text.length);
+  const head = sql.slice(0, cutStart).trimEnd();
+  const rest = sql.slice(cutEnd).trimStart();
+  return rest ? `${head}\n${sql.slice(cutEnd).trim()}` : head;
+}
+
+/**
+ * 把一条行级条件注入到所有「命中、且还没带上该条件」的表引用上。
+ * 与 `enforceDefaultFilters` 同构：由内向外逐层改写，注入最靠近表的那一层。
+ */
+function enforceRowRules(sql: string, rule: CompiledRowRule, filters: AppliedFilters[]): string {
+  let out = sql;
+  for (let guard = 0; guard < 50; guard++) {
+    const scope = innermostRowScope(out, rule);
+    if (!scope) break;
+    const next = rewriteRowScope(out, scope, rule, filters);
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+
+/**
+ * 对最终 SQL 应用行级过滤 + 列级遮蔽 + 表级默认筛选。
+ *
+ * ## 行级过滤为什么下推到源表（设计文档 §4.2 S1）
+ *
+ * 旧实现只把条件拼在**最外层 WHERE**、用 `findAlias` 全局搜别名前缀，有三个缺陷：
+ *   - 只在子查询里出现的表（`WHERE x IN (SELECT id FROM fact_orders)`）根本不会被过滤；
+ *   - 与外层同名的别名（子查询里也有 `o`）会被错误地引到外层；
+ *   - 语义错位：`SELECT COUNT(*) FROM fact_orders WHERE amount > 100` 会先算错再过滤。
+ *
+ * 新实现与表级默认筛选共用「哪张表命中，就注入哪张表所在的查询块」：
+ *   FROM fact_orders          → FROM (SELECT * FROM fact_orders WHERE "customer_id" IN ('1','2')) fact_orders
+ *   JOIN dim_customer c ON …  → JOIN (SELECT * FROM dim_customer WHERE …) c ON …
+ * 外层别名引用照旧可用，LEFT JOIN 不会被降级成 INNER。
  */
 export function applyRowRules(
   dialect: Dialect,
@@ -585,53 +962,13 @@ export function applyRowRules(
     }
   }
 
-  // ---- 行级：同一个列的多个规则先取并集，再与其他列取交集
-  const byColumn = new Map<string, { rule: RowRule; scopeName: string }[]>();
-  for (const s of scope.scopes) {
-    for (const r of s.rowRules) {
-      if (r.datasourceId !== datasourceId) continue;
-      if (!ruleMatchesTable(r.table, tables)) continue;
-      const colRe = new RegExp(`(?<![\\w."\`])((?:[\\w"]+\\.)?)"?\`?${escapeRe(r.column)}"?\`?(?![\\w"])`, "i");
-      if (!colRe.test(sql)) continue;
-      const key = r.column.toLowerCase();
-      if (!byColumn.has(key)) byColumn.set(key, []);
-      byColumn.get(key)!.push({ rule: r, scopeName: s.name });
-    }
-  }
-
-  /** 与旧实现保持一致：行级过滤的字面量**一律加引号**（即使值是数字），便于和已有 SQL 逐字对照 */
-  const quoted = (v: string) => `'${String(v).replace(/'/g, "''")}'`;
-
-  const whereParts: string[] = [];
-  for (const [, group] of byColumn) {
-    const orParts: string[] = [];
-    for (const { rule, scopeName } of group) {
-      const alias = findAlias(sql, rule.column);
-      const col = qualifyColumn(rule.column, alias);
-      let expr: string;
-      if (rule.operator === "eq") {
-        expr = `${col} = ${quoted(rule.values[0] ?? "")}`;
-        filters.push({ column: col, operator: "eq", values: [rule.values[0] ?? ""], scopeName, sql: expr });
-      } else if (rule.operator === "like") {
-        expr = `${col} LIKE ${quoted(rule.values[0] ?? "")}`;
-        filters.push({ column: col, operator: "like", values: [rule.values[0] ?? ""], scopeName, sql: expr });
-      } else {
-        // 值为空表示「不限制」（例如管理员角色共享同一规则集时不加过滤）
-        if (rule.values.length === 0) continue;
-        const list = rule.values.map(quoted).join(", ");
-        expr = rule.operator === "in" ? `${col} IN (${list})` : `${col} NOT IN (${list})`;
-        filters.push({ column: col, operator: rule.operator, values: rule.values, scopeName, sql: expr });
-      }
-      orParts.push(expr);
-    }
-    if (orParts.length === 1) whereParts.push(orParts[0]);
-    else if (orParts.length > 1) whereParts.push(`(${orParts.join(" OR ")})`);
-  }
-
+  // ---- 行级：按表引用下推到源表（§4.2 S1）——
+  // 每一列规则独立注入；同列多条规则已在 compileRowRules 里合并成 OR
   let out = sql;
-  if (whereParts.length > 0) {
-    out = injectWhere(out, whereParts.join(" AND "));
+  for (const rule of compileRowRules(scope, datasourceId)) {
+    out = enforceRowRules(out, rule, filters);
   }
+
   if (masks.length > 0) {
     for (const m of masks) {
       const colRe = new RegExp(`(?<![\\w."\`])"?(?:[\\w"]+\\.)?"?${escapeRe(m.column)}"?(?![\\w"])`, "gi");

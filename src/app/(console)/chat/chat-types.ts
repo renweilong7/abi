@@ -1,0 +1,210 @@
+/**
+ * 会话式问数前端契约
+ *
+ * 与 `src/server/agent/run-stream.ts` / `turns.ts` 的形状一致，但**不 import 服务端模块**：
+ * 前端包不该把 drizzle / Pi SDK 拖进来。两边改字段必须在同一提交里同步。
+ *
+ * 组织方式：**会话是最外层**，一个会话里有多轮（turn），每轮是一问一答。
+ */
+
+export type StepPhase = "env" | "discover" | "inspect" | "execute";
+
+export type TaskStep = {
+  id: string;
+  /** 主工具名；空串表示该阶段还没有主步骤，是聚合行 */
+  tool: string;
+  phase: StepPhase;
+  status: "running" | "ok" | "error";
+  summary: string;
+  sideCalls?: number;
+  durationMs?: number;
+};
+
+export type TaskPhase = {
+  phase: StepPhase;
+  title: string;
+  note: string;
+};
+
+export type TaskDataset = {
+  columns: { name: string; type: string }[];
+  rows: Record<string, unknown>[];
+  totalRows: number;
+  hasMore: boolean;
+  durationMs?: number;
+};
+
+export type TaskQuery = {
+  sql: string;
+  executedSql: string;
+  rowFilters: { column: string; operator: string; values: string[]; scopeName: string; table?: string }[];
+  columnMasks: { column: string; action: string; scopeName: string }[];
+  defaultFilters: { table: string; sql: string }[];
+  limitAppended: boolean;
+  warnings: string[];
+};
+
+export type TaskEvidence = {
+  tables: {
+    objectId?: string;
+    datasourceId?: string;
+    name: string;
+    displayName?: string;
+    schemaName?: string;
+    certified?: boolean;
+    why?: string;
+  }[];
+  metrics: { id?: string; code?: string; name: string; agg?: string; expression?: string }[];
+  glossary: { term: string; definition: string }[];
+  unmatchedTokens: string[];
+};
+
+export type TaskChart = {
+  type: "line" | "bar" | "pie" | "table" | "kpi";
+  xField?: string;
+  yFields?: string[];
+};
+
+export type TaskOutcome = {
+  summary: string;
+  explanation: string;
+  chart: TaskChart;
+  dataset?: TaskDataset;
+  query?: TaskQuery;
+  evidence?: TaskEvidence;
+  warnings: string[];
+};
+
+export type TaskStatus = "running" | "success" | "error" | "aborted";
+
+export type TaskInput = {
+  question: string;
+  datasourceId: string;
+  datasourceName: string;
+  datasourceType: string;
+};
+
+/* ------------------------------------------------------------------ 会话 / 轮次 */
+
+export type Conversation = {
+  id: string;
+  title: string;
+  datasourceId: string | null;
+  datasourceName: string | null;
+  turnCount: number;
+  lastSummary: string;
+  createdAt: number;
+  updatedAt: number;
+};
+
+/** 服务端持久化的轮次（回放用） */
+export type TurnRecord = {
+  id: string;
+  conversationId: string;
+  seq: number;
+  question: string;
+  datasourceId: string;
+  datasourceName: string;
+  status: TaskStatus;
+  summary: string;
+  explanation: string;
+  steps: TaskStep[];
+  phases: TaskPhase[];
+  outcome: TaskOutcome | null;
+  error: string;
+  durationMs: number;
+  createdAt: number;
+};
+
+/** 轨迹项（与 server/agent/run-stream.ts 的 TraceItem 对齐） */
+export type TraceItem = {
+  id: string;
+  kind: "model" | "tool" | "assistant" | "thought" | "error";
+  title: string;
+  status: "running" | "ok" | "error";
+  startMs: number;
+  durationMs?: number;
+  summary?: string;
+  input?: unknown;
+  output?: unknown;
+  meta?: { model?: string; tokens?: { input?: number; output?: number } };
+};
+
+/** 对话流里的一条（user 提问 + assistant 回答） */
+export type TurnItem = {
+  turnId: string;
+  seq: number;
+  question: string;
+  status: TaskStatus;
+  phases: TaskPhase[];
+  steps: TaskStep[];
+  outcome: Partial<TaskOutcome>;
+  /** 模型与工具调用的完整轨迹 */
+  trace: TraceItem[];
+  streamText: string;
+  error?: string;
+  durationMs: number;
+  /** 本轮开始时刻（ms），用于计算「已运行多久」 */
+  startedAt: number;
+};
+
+/* ------------------------------------------------------------------ 事件 */
+
+export type TurnStreamEvent =
+  | {
+      type: "turn_start";
+      conversationId: string;
+      turnId: string;
+      seq: number;
+      question: string;
+      input: TaskInput;
+      startedAt: number;
+    }
+  | { type: "step"; step: TaskStep; elapsedMs: number }
+  | { type: "phase"; phase: TaskPhase; elapsedMs: number }
+  | { type: "trace"; items: TraceItem[] }
+  | { type: "text"; delta: string }
+  | { type: "outcome"; outcome: Partial<TaskOutcome> }
+  | { type: "done"; status: TaskStatus; taskId: string; durationMs: number; error?: string }
+  | { type: "failed"; taskId: string; message: string; durationMs: number };
+
+/* ------------------------------------------------------------------ 展示元数据 */
+
+/** 工具 → 展示名 */
+export const TOOL_LABEL: Record<string, string> = {
+  list_datasources: "列出数据源",
+  search_assets: "检索治理资产",
+  get_table_detail: "读取表结构",
+  get_metric_definition: "确认指标口径",
+  get_table_relations: "浏览关联关系",
+  check_join_path: "验证关联路径",
+  probe_column_values: "探测字段取值",
+  execute_sql: "执行查询",
+  read_query_result: "翻页读取结果",
+};
+
+export function stepLabel(step: TaskStep): string {
+  if (step.tool) return TOOL_LABEL[step.tool] ?? step.tool;
+  const phaseName: Record<StepPhase, string> = {
+    env: "核对环境",
+    discover: "定位资产",
+    inspect: "查资料",
+    execute: "执行查询",
+  };
+  return phaseName[step.phase];
+}
+
+/** 轮次的一句话状态 */
+export function turnStatusLabel(status: TaskStatus, running: boolean): string {
+  if (running) return "执行中";
+  switch (status) {
+    case "success":
+      return "已完成";
+    case "error":
+      return "失败";
+    case "aborted":
+      return "已停止";
+    default:
+      return "执行中";
+  }
+}

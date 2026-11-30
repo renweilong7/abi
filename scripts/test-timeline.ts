@@ -73,9 +73,31 @@ test("所有落库路径都会带上待写的提问（统一出口保证）", ()
   assert.match(askSrc, /userTextPending = null;/);
 });
 
-test("API 不再预写用户消息（那是顺序错位的根因）", () => {
+/**
+ * 路由层的落库契约（Agent 链路重构后）。
+ *
+ * 旧实现由 ask() 内部用 `storedQuestion` 把提问带进最终落库；新链路改由路由直接调
+ * `persistTurn({ userText, ... })` —— 约束从「参数叫 storedQuestion」变成
+ * 「提问必须与回答同一次插入」。这里断言的是**新的等价不变量**：
+ *   1. 路由只落库一次（一次 persistTurn 调用），不再有「先写提问、再写回答」两步
+ *   2. persistTurn 必须同时收到 userText（提问）与 assistantPayload（回答）
+ *   3. 实际落库函数里，两条消息在同一次 insert 里、seq 相邻且提问在前
+ */
+test("API 一轮只落库一次，且提问与回答同批写入", () => {
   assert.ok(!/persistUserMessage\(/.test(routeSrc), "route 里不能再先落用户消息");
-  assert.match(routeSrc, /storedQuestion: storedText/);
+  const calls = routeSrc.match(/await persistTurn\(/g) ?? [];
+  assert.equal(calls.length, 1, `一轮应只调用一次 persistTurn，实际 ${calls.length}`);
+  assert.match(routeSrc, /persistTurn\(\{[\s\S]*?userText: question/, "persistTurn 必须带上本轮提问");
+  assert.match(routeSrc, /persistTurn\(\{[\s\S]*?assistantPayload: result/, "persistTurn 必须带上回答");
+});
+
+test("persistTurn 内部：提问 seq 在前、回答 seq 在后，同一次 values 插入", () => {
+  const convSrc = readFileSync(join(root, "src/server/agent/conversation.ts"), "utf8");
+  const fn = convSrc.slice(convSrc.indexOf("export async function persistTurn("));
+  const body = fn.slice(0, fn.indexOf("\n}\n"));
+  assert.match(body, /seq: base \}/, "用户提问占用 base");
+  assert.match(body, /seq: base \+ \(userMessageId \? 1 : 0\)/, "助手回答排在提问之后");
+  assert.ok(body.includes("values(["), "两条消息必须在同一次插入里，而不是两次独立写");
 });
 
 test("答复耗时仍按本轮开始时间算，不被落库顺序拖长", () => {

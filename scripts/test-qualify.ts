@@ -4,6 +4,7 @@
  */
 import assert from "node:assert/strict";
 import { buildSchemaIndex, qualifyTableRefs } from "../src/server/semantic/qualify-tables";
+import { guardSql } from "../src/server/semantic/guard";
 
 let passed = 0, failed = 0;
 function test(name: string, fn: () => void) {
@@ -96,7 +97,6 @@ console.log("\n[闸门白名单：授权表 vs 召回表]");
 
 test("桥接表不在召回里，但在授权内 → 放行", () => {
   // 修复前：白名单只有召回表，桥接表被误判「未授权」
-  const { guardSql } = require("../src/server/semantic/guard");
   const sql = "SELECT * FROM pd_shanxi.sys_dict_info_time";
   // 模拟修复后的白名单：包含授权内但未召回的表
   const r = guardSql(sql, "clickhouse", {
@@ -109,7 +109,6 @@ test("桥接表不在召回里，但在授权内 → 放行", () => {
 });
 
 test("真正未授权的表仍然被拦", () => {
-  const { guardSql } = require("../src/server/semantic/guard");
   const r = guardSql("SELECT * FROM pd_shanxi.secret_table", "clickhouse", {
     allowedTables: [{ schema: "pd_shanxi", name: "orders" }],
   });

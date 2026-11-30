@@ -1,0 +1,837 @@
+/**
+ * 任务运行事件流（Agent 任务台的后端契约）
+ *
+ * 旧 UI 是「提问 → 等一个 AskResult → 渲染卡片」。任务台要的是**执行过程可见**：
+ * 用户能实时看到 Agent 在查哪张表、改了哪条 SQL，而不是盯着一个 spinner。
+ *
+ * 这里把 Pi 的细粒度事件（text_delta / tool_execution_start …）**折叠成阶段快照**：
+ *   - 一次工具调用 = 一个 TaskStep（running → ok/error），带上入参摘要与结论
+ *   - 辅助工具（list_datasources / search_assets / get_table_detail）归入相应阶段，
+ *     不在主时间线上各占一行 —— 否则 9 个工具的流程会被摊成十几行噪音
+ *   - 阶段小标题由代码判定（「确认环境」「定位资产」「执行查询」），出现在第一次命中时
+ *
+ * 好处：前端只认这一套事件，Pi / MCP / 未来别的 SDK 的差异都被关在 `agent/` 里。
+ */
+import type { SourceType } from "@/server/connectors";
+import type { AgentEvent } from "./sdk";
+
+/* ------------------------------------------------------------------ 任务输入 */
+
+export type TaskInput = {
+  question: string;
+  datasourceId: string;
+  datasourceName: string;
+  datasourceType: SourceType;
+};
+
+/* ------------------------------------------------------------------ 执行步骤 */
+
+export type StepPhase = "env" | "discover" | "inspect" | "execute";
+
+/** 主时间线上的一步（辅助工具已折叠进所属步骤） */
+export type TaskStep = {
+  id: string;
+  /** 主工具名：search_assets / get_table_detail / check_join_path / execute_sql … */
+  tool: string;
+  phase: StepPhase;
+  status: "running" | "ok" | "error";
+  /** 一行摘要，例如「返回 8 张候选表」 */
+  summary: string;
+  /** 没有独立展示的辅助工具调用次数（折叠提示用） */
+  sideCalls?: number;
+  durationMs?: number;
+};
+
+/** 阶段小标题：让用户一眼看出「现在在干什么」 */
+export type TaskPhase = {
+  phase: StepPhase;
+  /** 展示标题：确认环境 / 定位资产 / 读取结构 / 执行查询 */
+  title: string;
+  /** 一句话说明为什么要做这一步 */
+  note: string;
+};
+
+/* ------------------------------------------------------------------ 成果 */
+
+/** 执行查询得到的结果集（来自 execute_sql） */
+export type TaskDataset = {
+  columns: { name: string; type: string }[];
+  rows: Record<string, unknown>[];
+  totalRows: number;
+  hasMore: boolean;
+  /** 查询耗时（ms） */
+  durationMs?: number;
+};
+
+/** Agent 执行的 SQL 及其安全改写明细 */
+export type TaskQuery = {
+  sql: string;
+  executedSql: string;
+  /** 行级过滤（数据范围） */
+  rowFilters: { column: string; operator: string; values: string[]; scopeName: string; table?: string }[];
+  /** 列级遮蔽 */
+  columnMasks: { column: string; action: string; scopeName: string }[];
+  /** 表级默认筛选 */
+  defaultFilters: { table: string; sql: string }[];
+  limitAppended: boolean;
+  warnings: string[];
+};
+
+/** 口径与出处：这个结论建立在哪些治理资产上 */
+export type TaskEvidence = {
+  tables: {
+    objectId?: string;
+    datasourceId?: string;
+    name: string;
+    displayName?: string;
+    schemaName?: string;
+    certified?: boolean;
+    /** 为什么用了它（命中原因 / Agent 给出的理由） */
+    why?: string;
+  }[];
+  metrics: { id?: string; code?: string; name: string; agg?: string; expression?: string }[];
+  glossary: { term: string; definition: string }[];
+  /** 检索时问题里没命中任何资产的片段（能力缺口的信号） */
+  unmatchedTokens: string[];
+};
+
+/** 完整成果 */
+export type TaskOutcome = {
+  /** 一句话结论 */
+  summary: string;
+  /** 展开后的解释：口径、时间范围、单位、注意事项 */
+  explanation: string;
+  chart: { type: "line" | "bar" | "pie" | "table" | "kpi"; xField?: string; yFields?: string[] };
+  dataset?: TaskDataset;
+  query?: TaskQuery;
+  evidence?: TaskEvidence;
+  warnings: string[];
+};
+
+/** 任务状态 */
+export type TaskStatus = "running" | "success" | "error" | "aborted";
+
+/* ------------------------------------------------------------------ 事件流 */
+
+/** 任务台消费的事件（SSE 的 data 就是这些对象） */
+export type TaskStreamEvent =
+  /** 任务开始：带上输入信息（数据源、问题），前端据此建卡 */
+  | { type: "task_start"; taskId: string; input: TaskInput; startedAt: number }
+  /**
+   * 新增 / 更新一个执行步骤。
+   *
+   * `elapsedMs` 是**相对任务开始**的毫秒数：前端据此画「这一步已经跑了多久」，
+   * 不用自己猜时间基准（多端时钟不同步时也不会跑偏）。
+   */
+  | { type: "step"; step: TaskStep; elapsedMs: number }
+  /** 阶段小标题出现 */
+  | { type: "phase"; phase: TaskPhase; elapsedMs: number }
+  /** Agent 的流式正文（思考 / 最终回答的原文） */
+  | { type: "text"; delta: string }
+  /** 成果逐步成形（每完成一次工具调用就更新，前端增量渲染） */
+  | { type: "outcome"; outcome: Partial<TaskOutcome> }
+  /**
+   * 轨迹：模型与工具调用的完整记录（DSH 轨迹页的数据源）。
+   *
+   * 以**整条快照**下发而不是增量（`upsert`）：轨迹项数量在一轮里就几十条，
+   * 每次重发全量最简单可靠，前端也不必维护合并逻辑。
+   */
+  | { type: "trace"; items: TraceItem[] }
+  /** 任务结束 */
+  | { type: "done"; status: TaskStatus; taskId: string; durationMs: number; error?: string }
+  /** 过程性错误（如模型未配置）：任务已结束，附带可操作提示 */
+  | { type: "failed"; taskId: string; message: string; durationMs: number };
+
+/* ------------------------------------------------------------------ 轨迹 */
+
+/**
+ * 轨迹项（与 DSH 的轨迹页对齐）。
+ *
+ * 五种类型：
+ *   - model   一次模型调用（泳道上的紫色块）
+ *   - tool    一次工具调用（琥珀块）
+ *   - assistant 一条助手消息（模型说了什么）
+ *   - thought 阶段小结（代码插入的「正在定位资产」这类说明）
+ *   - error   过程中的错误
+ *
+ * `startMs` / `durationMs` 都相对任务开始，前端据此画泳道时间轴。
+ */
+export type TraceItem = {
+  id: string;
+  kind: "model" | "tool" | "assistant" | "thought" | "error";
+  /** 时间轴上的标题，例如「第 3 次模型调用」「search_assets」 */
+  title: string;
+  status: "running" | "ok" | "error";
+  startMs: number;
+  durationMs?: number;
+  /** 一句话摘要（时间轴列表的右列） */
+  summary?: string;
+  /** 结构化详情：参数 / 返回 / 说明 */
+  input?: unknown;
+  output?: unknown;
+  /** 模型调用的附加信息 */
+  meta?: { model?: string; tokens?: { input?: number; output?: number } };
+};
+
+/* ------------------------------------------------------------------ 折叠规则 */
+
+/**
+ * 辅助工具 → 它服务的阶段。
+ *
+ * 判定依据不是「工具属于哪个模块」，而是「它在流程里起什么作用」：
+ *   list_datasources 是确认环境；两个 search/get 是同一次「定位资产」；
+ *   relations / join_path / probe 都是「读数之前先搞清楚字段与路径」。
+ */
+const TOOL_PHASE: Record<string, StepPhase> = {
+  list_datasources: "env",
+  search_assets: "discover",
+  get_table_detail: "inspect",
+  get_metric_definition: "inspect",
+  get_table_relations: "inspect",
+  check_join_path: "inspect",
+  probe_column_values: "inspect",
+  execute_sql: "execute",
+  read_query_result: "execute",
+};
+
+const PHASE_TEXT: Record<StepPhase, { title: string; note: string }> = {
+  env: { title: "确认环境", note: "核对可用数据源与方言" },
+  discover: { title: "定位资产", note: "把业务概念映射到表 / 指标 / 术语" },
+  inspect: { title: "读取结构与口径", note: "确认字段、口径与关联路径" },
+  execute: { title: "执行查询", note: "权限改写后只读执行" },
+};
+
+export function phaseOf(tool: string): StepPhase {
+  return TOOL_PHASE[tool] ?? "inspect";
+}
+
+/** 每一步的展示名（主时间线） */
+export const STEP_LABEL: Record<string, string> = {
+  list_datasources: "列出数据源",
+  search_assets: "检索治理资产",
+  get_table_detail: "读取表结构",
+  get_metric_definition: "确认指标口径",
+  get_table_relations: "浏览关联关系",
+  check_join_path: "验证关联路径",
+  probe_column_values: "探测字段取值",
+  execute_sql: "执行查询",
+  read_query_result: "翻页读取结果",
+};
+
+/**
+ * 哪些工具**独立成行**。
+ *
+ * search_assets 必须独立：「定位资产」是用户最关心的决策点，折叠掉就看不出 Agent 在找什么。
+ * list_datasources 与 get_table_detail 等是查资料的动作，塞进所属步骤的 sideCalls 更清爽。
+ */
+const STANDALONE = new Set(["search_assets", "check_join_path", "execute_sql"]);
+
+export function isStandalone(tool: string): boolean {
+  return STANDALONE.has(tool);
+}
+
+/* ------------------------------------------------------------------ 摘要生成 */
+
+/** 从工具返回的 JSON 文本里生成一行摘要（前端可见的「结论」） */
+export function summarizeToolResult(tool: string, text: string): string {
+  let data: unknown;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return "";
+  }
+  if (!data || typeof data !== "object") return "";
+  const d = data as Record<string, unknown>;
+
+  const err = d.error as { message?: string } | undefined;
+  if (err?.message) return `失败：${err.message.slice(0, 80)}`;
+
+  switch (tool) {
+    case "list_datasources": {
+      const list = (d.datasources as { name: string; accessibleTableCount: number }[] | undefined) ?? [];
+      return list.length ? `${list.length} 个可用数据源 · ${list.map((x) => x.name).join("、")}` : "没有可用数据源";
+    }
+    case "search_assets": {
+      const tables = (d.tables as { name: string }[] | undefined) ?? [];
+      const metrics = (d.metrics as unknown[] | undefined) ?? [];
+      const parts = [`${tables.length} 张候选表`];
+      if (metrics.length) parts.push(`${metrics.length} 个指标`);
+      const top = tables.slice(0, 2).map((t) => t.name);
+      return top.length ? `${parts.join(" · ")}：${top.join("、")}` : parts.join(" · ");
+    }
+    case "get_table_detail": {
+      const cols = (d.columns as unknown[] | undefined) ?? [];
+      const name = String(d.name ?? "");
+      const df = (d.defaultFilter as unknown[] | undefined) ?? [];
+      return `${name} · ${cols.length} 个字段${df.length ? ` · ${df.length} 条默认筛选` : ""}`;
+    }
+    case "get_metric_definition":
+      return `${String(d.name ?? "")}（${String(d.agg ?? "")}）`;
+    case "get_table_relations": {
+      const edges = (d.edges as unknown[] | undefined) ?? [];
+      return `${edges.length} 条关联`;
+    }
+    case "check_join_path":
+      return d.feasible ? `${((d.joinSteps as unknown[] | undefined) ?? []).length} 步 JOIN，路径可行` : `不可行：${String((d.error as { code?: string })?.code ?? "")}`;
+    case "probe_column_values": {
+      const vals = (d.values as { value: unknown }[] | undefined) ?? [];
+      return `${String(d.columnName ?? "")}：${vals.slice(0, 4).map((v) => String(v.value)).join(" / ")}${vals.length > 4 ? " …" : ""}`;
+    }
+    case "execute_sql": {
+      if (d.status === "error") return `失败：${String((d.error as { message?: string })?.message ?? "").slice(0, 80)}`;
+      const n = typeof d.totalRows === "number" ? d.totalRows : 0;
+      return `${n} 行${d.hasMore ? "（可翻页）" : ""}`;
+    }
+    case "read_query_result":
+      return `${((d.rows as unknown[] | undefined) ?? []).length} 行`;
+    default:
+      return "";
+  }
+}
+
+/* ------------------------------------------------------------------ 事件折叠器 */
+
+/**
+ * 把 Agent 的原始事件折叠成任务台事件。
+ *
+ * 由调用方（`runTask`）喂 `push(event)`，它负责：
+ *   - 维护步骤列表与阶段（去重、折叠 sideCalls）
+ *   - 从工具返回里抽取成果数据（表格 / 图 / 口径证据 / SQL 与改写）
+ *   - 产出可直接 SSE 下发的事件
+ */
+export class TaskFolder {
+  private steps: TaskStep[] = [];
+  /** 阶段 → 该阶段最后一个**非独立**步骤（用于累加 sideCalls） */
+  private carriedByPhase = new Map<StepPhase, TaskStep>();
+  private emittedPhases = new Set<StepPhase>();
+  private seq = 0;
+  private outcome: Partial<TaskOutcome> = { warnings: [] };
+  private evidence: TaskEvidence = { tables: [], metrics: [], glossary: [], unmatchedTokens: [] };
+  /**
+   * **主步骤**的待配对队列（FIFO，按工具名）：并行调用同一工具时一一对应。
+   *
+   * 只有独立成行的工具进这里。折叠的辅助调用不进来 —— 它们共享同一个承载步骤，
+   * 若也入队，6 次「查资料」会把同一个步骤压 6 份，结束时配对 6 次、
+   * 派发 6 条一模一样的 step 事件（实测就是这个问题）。
+   */
+  private pending = new Map<string, TaskStep[]>();
+  /** 已按 objectId 去重，避免 search_assets 与 get_table_detail 重复登记同一张表 */
+  private seenTables = new Set<string>();
+  /** 检索得到的候选表（最终「用到的表」由执行过的 SQL 收口） */
+  private candidates: TaskEvidence["tables"] = [];
+
+  /* ---- 轨迹：模型与工具调用的完整记录 ---- */
+  private traceItems: TraceItem[] = [];
+  private traceSeq = 0;
+  /** 当前进行中的模型调用（llm_start → llm_end 配对） */
+  private runningModel: TraceItem | null = null;
+  /** 上一次模型输出的结束时刻（给紧随其后的 assistant_message 用） */
+  private lastLlmEndMs: number | null = null;
+  /** 当前进行中的工具调用（按 toolCallId 或 FIFO 配对） */
+  private runningTools: TraceItem[] = [];
+
+  /** 任务开始时刻：所有 elapsedMs / startMs 都相对它 */
+  private readonly t0 = Date.now();
+
+  /** 模型名：运行时才确定（runAgent 返回后回填），轨迹的模型 span 用它 */
+  private modelName?: string;
+
+  constructor(private readonly emit: (event: TaskStreamEvent) => void) {}
+
+  /** 回填模型名并刷新已产出的模型 span */
+  setModelName(name: string): void {
+    this.modelName = name;
+    let changed = false;
+    for (const item of this.traceItems) {
+      if (item.kind !== "model") continue;
+      item.meta = { ...item.meta, model: name };
+      changed = true;
+    }
+    if (changed) this.emit({ type: "trace", items: this.traceItems });
+  }
+
+  private elapsed(): number {
+    return Date.now() - this.t0;
+  }
+
+  /** 派发 step 事件（统一补上经过时间） */
+  private emitStep(step: TaskStep): void {
+    this.emit({ type: "step", step, elapsedMs: this.elapsed() });
+  }
+
+  /** 追加一条轨迹项并整体下发 */
+  private pushTrace(item: Omit<TraceItem, "id">): TraceItem {
+    const full: TraceItem = { id: `tr${++this.traceSeq}`, ...item };
+    this.traceItems.push(full);
+    this.emit({ type: "trace", items: this.traceItems });
+    return full;
+  }
+
+  /** 更新一条轨迹项并整体下发 */
+  private updateTrace(item: TraceItem): void {
+    const i = this.traceItems.findIndex((t) => t.id === item.id);
+    if (i >= 0) this.traceItems[i] = item;
+    this.emit({ type: "trace", items: this.traceItems });
+  }
+
+  /**
+   * 处理一条 Agent 事件。
+   *
+   * `tool_start` 建步骤、`tool_end` 收尾并吸收成果 —— 两者成对到达**且只到达一次**。
+   * 不要在 runAgent 结束后再重放 toolTrace：那会把每个步骤重复记录一遍
+   * （实测出现「执行查询 execute_sql ok 5 行」重复两行、sideCalls 翻倍）。
+   */
+  push(event: AgentEvent): void {
+    switch (event.type) {
+      case "tool_start":
+        this.onToolStart(event.tool, event.args, event.toolCallId);
+        break;
+      case "tool_end":
+        this.onToolDone(event.tool, event.ok, event.durationMs, event.resultText ?? event.preview ?? "", event.args);
+        break;
+      case "text":
+        this.emit({ type: "text", delta: event.text });
+        break;
+      case "llm_start":
+        this.runningModel = this.pushTrace({
+          kind: "model",
+          title: `第 ${event.index} 次模型调用`,
+          status: "running",
+          startMs: this.elapsed(),
+          meta: { model: this.modelName },
+        });
+        break;
+      case "llm_end": {
+        const item = this.runningModel;
+        this.runningModel = null;
+        if (!item) break;
+        // 记住这次模型输出的结束时刻：紧随其后的 assistant_message 与它同一时间点
+        this.lastLlmEndMs = item.startMs + event.durationMs;
+        this.updateTrace({
+          ...item,
+          status: "ok",
+          durationMs: event.durationMs,
+          // 模型这一轮说了什么 / 要调什么工具 —— 轨迹列表的摘要列
+          summary: event.toolCalls.length ? `调用 ${event.toolCalls.join("、")}` : readableAnswer(event.text),
+          output: { text: event.text },
+          meta: { model: this.modelName, tokens: event.usage },
+        });
+        break;
+      }
+      case "assistant_message":
+        this.pushTrace({
+          kind: "assistant",
+          title: "助手消息",
+          status: "ok",
+          // 助手消息是模型这次输出**产生的**结果：时间点取模型 span 的结束，而不是当下
+          startMs: this.lastLlmEndMs ?? this.elapsed(),
+          summary: event.toolCalls.length ? `发起 ${event.toolCalls.join("、")}` : readableAnswer(event.text),
+          output: { text: event.text, toolCalls: event.toolCalls },
+        });
+        break;
+      default:
+        break;
+    }
+  }
+
+  /** 工具调用结束：更新步骤终态，并从完整结果里吸收成果 */
+  onToolDone(
+    tool: string,
+    ok: boolean,
+    durationMs: number | undefined,
+    resultText: string,
+    args?: unknown,
+  ): void {
+    this.absorb(tool, resultText);
+
+    /**
+     * 轨迹收尾：按工具名从**进行中**列表里找最早的一条配对（FIFO）。
+     * 并行调用同一工具时，模型侧的事件只保证「开始/结束各一次」，
+     * 按名字配对能保证不重叠地一一对应（同 sdk.ts 里 pendingByTool 的思路）。
+     */
+    const idx = this.runningTools.findIndex((t) => t.title === tool);
+    if (idx >= 0) {
+      const item = this.runningTools[idx];
+      this.runningTools.splice(idx, 1);
+      this.updateTrace({
+        ...item,
+        status: ok ? "ok" : "error",
+        durationMs,
+        summary: summarizeToolResult(tool, resultText) || (ok ? "完成" : "失败"),
+        input: args ?? item.input,
+        output: { raw: parseOrText(resultText) },
+      });
+    }
+
+    // 折叠的辅助调用：只更新所属阶段的承载步骤，不重复派发
+    if (!isStandalone(tool)) {
+      const carrier = this.carriedByPhase.get(phaseOf(tool));
+      if (!carrier) return;
+      if (!ok) carrier.status = "error";
+      carrier.durationMs = (carrier.durationMs ?? 0) + (durationMs ?? 0);
+      return;
+    }
+
+    const step = this.pending.get(tool)?.shift();
+    if (!step) return; // 重复的 end 事件：已消费过，直接忽略
+    step.status = ok ? "ok" : "error";
+    step.durationMs = durationMs;
+    step.summary = summarizeToolResult(tool, resultText) || (ok ? "完成" : "失败");
+    this.emitStep(step);
+  }
+
+  /** 成果抽取：把工具返回里有渲染价值的部分并入 outcome / evidence */
+  absorb(tool: string, text: string): void {
+    let data: unknown;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      return;
+    }
+    if (!data || typeof data !== "object") return;
+    const d = data as Record<string, unknown>;
+    const changed: Partial<TaskOutcome> = {};
+
+    if (tool === "search_assets") {
+      /**
+       * 检索只是**候选**，此时还不知道 Agent 最终用了哪张表。
+       *
+       * 旧写法把 10 张候选表全登记成「用到的表」，用户会看到一堆从未出现的表名
+       * （issue：holidays 任务里列出了 public_ind_ipsg_channel_deal）。这里只记候选，
+       * 「用到的表」以 get_table_detail（真正读了结构）与 SQL 里出现过的表为准。
+       */
+      // 脏返回（tables 不是数组）不能抛：展示层的问题不该让整个任务挂掉
+      const rawTables = Array.isArray(d.tables) ? (d.tables as RawTable[]) : [];
+      const candidates = rawTables.filter((t) => t && t.name);
+      this.candidates = candidates.map((t) => ({
+        objectId: t.objectId,
+        datasourceId: t.datasourceId,
+        name: t.name!,
+        displayName: t.displayName,
+        schemaName: t.schemaName,
+        certified: t.certified,
+        why: t.matchReasons?.length ? t.matchReasons.map((r) => `${r.kind}:${r.text}`).join("、") : undefined,
+      }));
+      /**
+       * 候选只作为**线索**记一条（最强的那张），最终「用到的表」由执行过的 SQL 收口。
+       * 全量候选留在 candidates 里，供 execute_sql 事后筛选。
+       */
+      const top = this.candidates[0];
+      if (top && this.evidence.tables.length === 0) {
+        this.addTable({ ...top, why: top.why ? `候选：${top.why}` : "候选" });
+      }
+      for (const m of (d.metrics as { id?: string; code?: string; name?: string; agg?: string }[] | undefined) ?? []) {
+        if (m.name && !this.evidence.metrics.some((x) => x.id === m.id)) {
+          this.evidence.metrics.push({ id: m.id, code: m.code, name: m.name, agg: m.agg });
+        }
+      }
+      for (const g of (d.glossary as { term?: string; definition?: string }[] | undefined) ?? []) {
+        if (g.term && !this.evidence.glossary.some((x) => x.term === g.term)) {
+          this.evidence.glossary.push({ term: g.term, definition: g.definition ?? "" });
+        }
+      }
+      const unmatched = (d.unmatchedTokens as string[] | undefined) ?? [];
+      if (unmatched.length) this.evidence.unmatchedTokens = unmatched;
+      changed.evidence = { ...this.evidence };
+    }
+
+    if (tool === "get_table_detail") {
+      this.addTable({
+        objectId: typeof d.objectId === "string" ? d.objectId : undefined,
+        datasourceId: typeof d.datasourceId === "string" ? d.datasourceId : undefined,
+        name: String(d.name ?? ""),
+        displayName: typeof d.displayName === "string" ? d.displayName : undefined,
+        schemaName: typeof d.schemaName === "string" ? d.schemaName : undefined,
+        certified: d.certified === true,
+        why: "读取过表结构",
+      });
+      changed.evidence = { ...this.evidence };
+    }
+
+    if (tool === "get_metric_definition") {
+      const id = typeof d.id === "string" ? d.id : undefined;
+      const name = String(d.name ?? "");
+      if (name && !this.evidence.metrics.some((x) => x.id === id || x.name === name)) {
+        this.evidence.metrics.push({
+          id,
+          code: typeof d.code === "string" ? d.code : undefined,
+          name,
+          agg: typeof d.agg === "string" ? d.agg : undefined,
+          expression: typeof d.expression === "string" ? d.expression : undefined,
+        });
+      }
+      for (const g of (d.relatedGlossary as { term?: string; definition?: string }[] | undefined) ?? []) {
+        if (g.term && !this.evidence.glossary.some((x) => x.term === g.term)) {
+          this.evidence.glossary.push({ term: g.term, definition: g.definition ?? "" });
+        }
+      }
+      changed.evidence = { ...this.evidence };
+    }
+
+    if (tool === "execute_sql" && d.status !== "error") {
+      /**
+       * 用 SQL 里真实引用到的表**收口**「用到的表」：
+       * 候选表再多，也只在查询里出现过的那几张才算依据。
+       */
+      const executed = typeof d.executedSql === "string" ? d.executedSql : "";
+      const used = this.candidates.filter((c) => mentionsTable(executed, c.name));
+      if (used.length > 0) {
+        this.evidence.tables = used.map((c) => ({ ...c, why: c.why }) );
+        changed.evidence = { ...this.evidence };
+      }
+    }
+
+    if (tool === "execute_sql" && d.status !== "error") {
+      const rows = (d.rows as Record<string, unknown>[] | undefined) ?? [];
+      const columns = (d.columns as { name: string; type: string }[] | undefined) ?? [];
+      const rw = (d.appliedRewrites as RawRewrites | undefined) ?? {};
+      changed.dataset = {
+        columns,
+        rows,
+        totalRows: typeof d.totalRows === "number" ? d.totalRows : rows.length,
+        hasMore: d.hasMore === true,
+        durationMs: typeof d.durationMs === "number" ? d.durationMs : undefined,
+      };
+      changed.query = {
+        sql: typeof d.executedSql === "string" ? d.executedSql : "",
+        executedSql: typeof d.executedSql === "string" ? d.executedSql : "",
+        rowFilters: (rw.rowFilters ?? []).map((f) => ({
+          column: f.column ?? "",
+          operator: f.operator ?? "in",
+          values: f.values ?? [],
+          scopeName: f.scopeName ?? "数据范围",
+          table: f.table,
+        })),
+        columnMasks: (rw.columnMasks ?? []).map((m) => ({
+          column: m.column ?? "",
+          action: m.action ?? "mask",
+          scopeName: m.scopeName ?? "数据范围",
+        })),
+        defaultFilters: (rw.defaultFilters ?? []).map((f) => ({ table: f.table ?? "", sql: f.sql ?? "" })),
+        limitAppended: rw.limitAppended === true,
+        warnings: (d.warnings as string[] | undefined) ?? [],
+      };
+    }
+
+    if (Object.keys(changed).length > 0) {
+      Object.assign(this.outcome, changed);
+      this.emit({ type: "outcome", outcome: changed });
+    }
+  }
+
+  /** 增量累积的成果（dataset / query / evidence），供 runTask 合成最终结果 */
+  get accumulated(): Partial<TaskOutcome> {
+    return { ...this.outcome, evidence: { ...this.evidence } };
+  }
+
+  /** 轨迹快照（供落库） */
+  get trace(): TraceItem[] {
+    return this.traceItems;
+  }
+
+  /** 把仍处于 running 的轨迹项收尾（中断的模型/工具调用不会有结束事件） */
+  settleTrace(): void {
+    for (const item of this.traceItems) {
+      if (item.status !== "running") continue;
+      item.status = "error";
+      item.durationMs = this.elapsed() - item.startMs;
+      item.summary = item.summary || "未完成";
+    }
+    this.runningModel = null;
+    this.runningTools = [];
+    this.emit({ type: "trace", items: this.traceItems });
+  }
+
+  /** 把仍处于 running 的步骤收尾为 error（被中断的调用不会有结束事件） */
+  settle(): void {
+    for (const step of this.steps) {
+      if (step.status !== "running") continue;
+      step.status = "error";
+      step.summary = step.summary || "未完成";
+      this.emitStep(step);
+    }
+  }
+
+  /** 最终成果（在 done 时一次性下发，覆盖增量过程中可能缺失的字段） */
+  finalize(outcome: TaskOutcome): void {
+    this.outcome = outcome;
+    this.emit({ type: "outcome", outcome });
+  }
+
+  /* ---------------------------------------------------------------- 内部 */
+
+  private onToolStart(tool: string, args: unknown, toolCallId?: string): void {
+    /**
+     * 工具调用的轨迹项：与步骤互相独立 ——
+     * 步骤是「给用户看的主线」（会折叠辅助调用），轨迹是「给排查用的全量记录」（一次不落）。
+     */
+    const item = this.pushTrace({
+      kind: "tool",
+      title: tool,
+      status: "running",
+      startMs: this.elapsed(),
+      summary: summarizeArgs(tool, args),
+      input: args,
+    });
+    this.runningTools.push(item);
+    void toolCallId;
+    const phase = phaseOf(tool);
+    this.ensurePhase(phase);
+
+    if (isStandalone(tool)) {
+      const placeholder = this.carriedByPhase.get(phase);
+      /**
+       * 复用本阶段的占位步骤：`get_table_detail ×2 → search_assets` 这种情况里，
+       * 查资料是为主步骤铺路的，拆成两行反而看不出「它是同一次定位」。
+       */
+      const step: TaskStep = placeholder && !placeholder.tool
+        ? Object.assign(placeholder, {
+            tool,
+            status: "running" as const,
+            summary: summarizeArgs(tool, args),
+          })
+        : { id: `s${++this.seq}`, tool, phase, status: "running", summary: summarizeArgs(tool, args) };
+      if (!this.steps.includes(step)) this.steps.push(step);
+      this.carriedByPhase.set(phase, step);
+      this.pendingFor(tool).push(step);
+      this.emitStep(step);
+      return;
+    }
+
+    /**
+     * 辅助工具折叠：挂到**本阶段最近的一个主步骤**上，只累加 sideCalls。
+     *
+     * 本阶段还没有主步骤时，先建一个「占位主步骤」（tool 留空、用阶段名展示），
+     * 等该阶段的主步骤真正出现时再复用 —— 否则「读取表结构 ×3」会各占一行。
+     */
+    let carrier = this.carriedByPhase.get(phase);
+    if (!carrier) {
+      carrier = {
+        id: `s${++this.seq}`,
+        tool: "",
+        phase,
+        status: "ok",
+        summary: summarizeArgs(tool, args),
+        sideCalls: 0,
+      };
+      this.steps.push(carrier);
+      this.carriedByPhase.set(phase, carrier);
+    }
+    carrier.sideCalls = (carrier.sideCalls ?? 0) + 1;
+    // 摘要只在占位阶段（还没有主步骤）时跟着更新；主步骤一旦就位就保持它的语义
+    if (!carrier.tool) carrier.summary = summarizeArgs(tool, args);
+    // 不入 pending：结束事件只更新 sideCalls/耗时，不需要「认领」一个步骤
+    this.emitStep(carrier);
+  }
+
+  private pendingFor(tool: string): TaskStep[] {
+    let q = this.pending.get(tool);
+    if (!q) {
+      q = [];
+      this.pending.set(tool, q);
+    }
+    return q;
+  }
+
+  private ensurePhase(phase: StepPhase): void {
+    if (this.emittedPhases.has(phase)) return;
+    this.emittedPhases.add(phase);
+    this.emit({ type: "phase", phase: { phase, ...PHASE_TEXT[phase] }, elapsedMs: this.elapsed() });
+  }
+
+  private addTable(t: TaskEvidence["tables"][number]): void {
+    /**
+     * 去重键必须带 schema：`pd_shanxi.holidays` 与 `default.holidays` 是两张不同的表，
+     * 只按表名去重会让它们合并成一条，用户看不出到底用了哪个。
+     */
+    const key = t.objectId ?? `${t.schemaName ?? ""}.${t.name}`;
+    if (!t.name || this.seenTables.has(key)) return;
+    this.seenTables.add(key);
+    this.evidence.tables.push(t);
+  }
+}
+
+/* ------------------------------------------------------------------ 辅助 */
+
+type RawTable = {
+  objectId?: string;
+  datasourceId?: string;
+  name?: string;
+  displayName?: string;
+  schemaName?: string;
+  certified?: boolean;
+  matchReasons?: { kind: string; text: string }[];
+};
+
+type RawRewrites = {
+  rowFilters?: { column?: string; operator?: string; values?: string[]; scopeName?: string; table?: string }[];
+  columnMasks?: { column?: string; action?: string; scopeName?: string }[];
+  defaultFilters?: { table?: string; sql?: string }[];
+  limitAppended?: boolean;
+};
+
+/** 开始事件里没有 args 时（sdk 记录过则优先用），给出一句「正在做什么」 */
+function summarizeArgs(tool: string, args: unknown): string {
+  const a = (args ?? {}) as Record<string, unknown>;
+  if (typeof a.query === "string") return `检索「${a.query}」`;
+  // tableId 可能是 internal id（obj_xxx），Agent 也会直接给物理表名；只展示像表名的那个
+  if (typeof a.tableId === "string") {
+    return a.tableId.startsWith("obj_") ? "读取候选表结构" : `表 ${a.tableId}`;
+  }
+  if (typeof a.metricId === "string") return `指标 ${a.metricId}`;
+  if (typeof a.columnName === "string") return `字段 ${String(a.tableName ?? "")}.${a.columnName}`;
+  if (typeof a.baseTable === "string") return `${a.baseTable} → ${((a.targetTables as string[]) ?? []).join("、")}`;
+  if (typeof a.sql === "string") return "生成并执行 SQL";
+  return STEP_LABEL[tool] ?? tool;
+}
+
+/**
+ * SQL 里是否引用了这张表（FROM / JOIN 后的标识符，允许带库名与引号）。
+ * 只做**包含**判断，不解析语法：这里用于「筛选依据」，漏判只会少显示一张表。
+ */
+export function mentionsTable(sql: string, tableName: string): boolean {
+  if (!sql || !tableName) return false;
+  const escaped = tableName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?:from|join)\\s+["\\x60\\[]?(?:[\\w$]+["\\x60\\]]?\\.)?["\\x60\\[]?${escaped}["\\x60\\]]?(?![\\w$])`, "i").test(sql);
+}
+
+function truncate(text: string, n: number): string {
+  const t = (text ?? "").replace(/\s+/g, " ").trim();
+  return t.length > n ? `${t.slice(0, n)}…` : t;
+}
+
+/** 工具返回原文：能解析就存结构化，否则存字符串 */
+function parseOrText(text: string): unknown {
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return truncate(text, 2000);
+  }
+}
+
+/**
+ * 把模型的最终回答转成可读摘要。
+ *
+ * Agent 按 system prompt 约定输出 JSON（`{"summary": "...", "explanation": ...}`），
+ * 直接截断会把 `{"summary": "..."` 这种半个结构印在轨迹列表里，用户读不懂。
+ * 这里优先取 summary 字段，取不到再退回纯文本。
+ */
+export function readableAnswer(text: string): string {
+  const raw = (text ?? "").trim();
+  if (!raw) return "（无文本输出）";
+  const fence = raw.match(/```(?:json)?\s*([\s\S]*?)```/);
+  const candidate = fence ? fence[1] : raw;
+  const start = candidate.indexOf("{");
+  const end = candidate.lastIndexOf("}");
+  if (start >= 0 && end > start) {
+    try {
+      const parsed = JSON.parse(candidate.slice(start, end + 1)) as { summary?: unknown; explanation?: unknown };
+      const s = typeof parsed.summary === "string" ? parsed.summary : typeof parsed.explanation === "string" ? parsed.explanation : "";
+      if (s) return truncate(s, 120);
+    } catch {
+      /* 落到纯文本 */
+    }
+  }
+  return truncate(raw, 120);
+}
