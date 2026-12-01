@@ -186,13 +186,13 @@ src/
 ├── app/
 │   ├── (console)/            工作台页面（布局含侧边导航）
 │   │   ├── page.tsx          总览
-│   │   ├── ask/              智能问数
+│   │   ├── chat/             智能问数（会话式，走 Agent + MCP 工具）
 │   │   ├── sources/          数据源与扫描
-│   │   ├── catalog/          数据目录 + 表详情
+│   │   ├── metadata/         数据目录 + 表详情
 │   │   ├── glossary/         业务术语
 │   │   ├── metrics/          指标中心
 │   │   ├── quality/          数据质量
-│   │   ├── semantic/         语义层
+│   │   ├── tags/             字段标签
 │   │   ├── history/          问数记录
 │   │   └── admin/            用户与角色 / 模型管理 / 审计与系统
 │   ├── api/                  REST 接口（统一错误处理 + 权限校验）
@@ -206,12 +206,19 @@ src/
     ├── db/                   Drizzle schema + DDL
     ├── govern/               扫描、画像与分类、质量执行、结构化条件、表级默认筛选
     ├── policy/               数据范围与默认筛选的 SQL 改写、数据集授权
-    ├── semantic/             检索、Prompt、SQL 闸门、问数主流程
+    ├── agent/                Agent 运行时（系统提示词、轮次、SSE 任务流）
+    ├── tools/                9 个 MCP 工具（注册表 / 上下文 / 权限判定）
+    ├── mcp/                  MCP Server（JSON-RPC）+ Bearer 鉴权
+    ├── sql/                  SQL 闸门、方言修复、库名限定、错误重试
+    ├── graph/                关联寻路引擎（多跳路由 / 桥接表 / fanout 检测）
+    ├── search/               中文分词与词表匹配
     └── llm/                  OpenAI 兼容客户端
 scripts/
 ├── seed.ts                   演示数据初始化
-├── test.ts                   安全逻辑单测
-└── test-default-filter.ts    表级默认筛选单测（条件校验 / SQL 改写 / 宽表下推 / prompt）
+├── mcp-stdio.ts              MCP stdio 传输（本地命令行集成）
+├── test.ts                   安全逻辑单测（SQL 闸门 / 行级过滤 / 授权 / 分词）
+├── test-tools.ts             工具注册表与安全管线
+└── test-default-filter.ts    表级默认筛选单测（条件校验 / SQL 改写）
 design-system/abi/MASTER.md   设计系统（颜色、字体、组件规范）
 ```
 
@@ -221,17 +228,23 @@ design-system/abi/MASTER.md   设计系统（颜色、字体、组件规范）
 | --- | --- | --- |
 | POST | `/api/auth/login` · `/api/auth/logout` | 登录 / 退出 |
 | GET/POST/PATCH/DELETE | `/api/datasources` | 数据源管理（含连接测试） |
+| GET/POST/DELETE | `/api/datasources/libraries` | 库（schema）浏览 |
 | POST | `/api/datasources/test` | 新增前连通性测试 |
 | POST | `/api/scan` | 扫描元数据（可画像） |
 | GET/PATCH/PUT | `/api/catalog` · `/api/catalog/[id]` | 目录查询、表/字段治理信息维护（含表级默认筛选 `defaultFilter`，字段须存在且启用，写入进审计） |
-| GET/POST/PATCH/DELETE | `/api/glossary` · `/api/metrics` | 术语与指标 |
-| GET/POST/PATCH/DELETE | `/api/quality` | 质量规则与执行 |
 | GET/POST | `/api/semantic` | 纳入问数召回、同义词 |
 | GET/POST | `/api/semantic/relations` | 表关联关系（新建/改基数/启停/删除/按命名推荐/同步源库外键） |
+| GET/POST/PATCH | `/api/field-assets` | 字段标签与别名 |
+| GET/POST/PATCH/DELETE | `/api/glossary` · `/api/metrics` | 术语与指标 |
+| GET/POST/PATCH/DELETE | `/api/quality` | 质量规则与执行 |
+| GET | `/api/lookup` | 联想（表 / 列 / 指标） |
 | GET/POST/PATCH/DELETE | `/api/admin/users` | 用户 / 角色 / 授权 / 数据范围 |
 | GET/POST/PATCH/DELETE | `/api/admin/models` | 模型配置（含测试） |
-| GET | `/api/history` · `/api/lookup` | 问数记录与联想 |
-| **POST** | **`/api/ask`** | **智能问数（返回 SQL、数据、上下文与权限说明）** |
+| GET/PUT | `/api/admin/settings` | 系统设置 |
+| GET/POST/DELETE | `/api/tokens` | 个人访问令牌（供 MCP 客户端使用） |
+| GET/POST/PATCH/DELETE | `/api/conversations` | 会话管理 |
+| **POST** | **`/api/conversations/turn`** | **智能问数（SSE 流式返回步骤与结果卡片）** |
+| **POST** | **`/api/mcp`** | **MCP 端点（外部 Agent 接入，Bearer token 鉴权）** |
 
 ---
 

@@ -937,13 +937,18 @@ scripts/
 
 ## §10 已知遗留问题
 
-| 编号 | 问题 | 影响 | 建议 |
+> **2026-12-01 更新**：旧管线（`src/server/semantic/ask.ts` 及其配套模块）已整体删除，
+> 下表 L1–L4 涉及的 `retrieve.ts` / `prompt.ts` / `wide-plan/{index,sql}.ts` 均已不存在。
+> 仍在用的原语已迁到 `src/server/{sql,graph,search}/`（搬迁时只改 import，未改逻辑）。
+
+| 编号 | 问题 | 现状 | 结论 |
 |------|------|------|------|
-| L1 | `retrieve.ts` 中 metrics/glossary 被查出但未包含在 `RetrievedContext` 输出中 | search_assets 的 metrics/glossary 召回为空 | Phase 2 修复 |
-| L2 | `ask.ts` L747 `buildSchemaIndex` 只收到 TopN 表而非全部可见表 | 新架构不再需要 schemaIndex，可忽略 | — |
-| L3 | `graph.ts` 同物理表多 ref（非自关联）第二个被扔进 unreachable | check_join_path 需要修复多 ref 路由 | Phase 3 修复 |
-| L4 | `wide-plan/sql.ts` L285 defaultFilter 和 IR where 互斥短路 | 新架构不再生成 wide SQL，不影响；但 check_join_path 若复用需注意 | — |
-| L5 | 前端结构化卡片渲染（SQL 卡片、图表建议卡片）需要与 Agent 输出格式对齐 | Phase 4 时设计 system prompt 的输出格式约定 | Phase 4 |
+| L1 | `retrieve.ts` 中 metrics/glossary 被查出但未包含在 `RetrievedContext` 输出中 | 文件已删除；召回职责由 `tools/search-assets.ts` 承担，它自己构建词表并同时检索表/列/指标/术语 | **已消解**（由 T2 取代，不是修复） |
+| L2 | `ask.ts` L747 `buildSchemaIndex` 只收到 TopN 表而非全部可见表 | 文件已删除；`execute_sql` 用的是全部可见表 | **已消解** |
+| L3 | `graph.ts` 同物理表多 ref（非自关联）第二个被扔进 unreachable | `assemble()` 本体已支持多 ref（仅在有自关联边时）；但 `check_join_path` 自己构造的 `table_2` ref 没有任何边，仍会 unreachable | **仍存在**，见 `mcp-branch-roadmap.md` §4.6：应在 T6 显式拒绝重复表，而不是返回 unreachable |
+| L4 | `wide-plan/sql.ts` L285 defaultFilter 和 IR where 互斥短路 | 文件已删除；新架构不生成宽表 SQL | **已消解** |
+| L5 | 前端结构化卡片渲染需要与 Agent 输出格式对齐 | `agent/system-prompt.ts` 的 `structuredOutput` 约定 + `task-runner.ts` 的 `parseAnswer()` 已实现 | **已完成** |
+| L6 | `check_join_path` 的 `autoExpandedColumns` 恒为空 | T6 构造 refs 时把 `columns` 写死为 `[]`，`planLookups` 的 `usedCols` 永远为空，展开永不触发 | **新增待修**，见 roadmap §4.6 |
 
 ---
 
@@ -1158,15 +1163,19 @@ MCP 端点此前只能接受会话 Cookie，而 Cookie 只能在浏览器里，�
 `scripts/test-chat-result.ts`、`scripts/test-timeline.ts`。
 `trace-types.ts` 从客户端目录搬到 `server/semantic/`（它本就是服务端契约）。
 
+> **2026-12-01 更正**：这里原先写的「任务台走 `/api/tasks`」不准确——仓库里从来没有 `/api/tasks` 路由，
+> 任务台的入口是 `POST /api/conversations/turn`（SSE）→ `runTask`。上表「随之下线」的清单在清理时已全部删除。
+
 ### 12.6 已知未完成
 
-- **`/api/agent` 目前无人使用**：任务台走 `/api/tasks`（带步骤折叠与任务落库）。
-  `/api/agent` 是更底层的通用端点（SSE 只有 text/tool 事件，无折叠、不落库），
-  保留给「只要一段流式回答」的外部集成；若无此需求可以删除。
-- **L2 充分性评测**：`scripts/test-tools.ts` 覆盖 L1（含真实数据的 self-recall）与安全管线；
-  `scripts/test-task-stream.ts` 覆盖任务事件折叠与成果合成（25 项）；L2（工具输出能否让 Agent 无歧义地写出 SQL）需要人工标注的标准答案集，待补。
-- **`check_join_path` 的 lookup 展开**：目前只在 `warnings` / `joinSteps.autoExpandedColumns` 里给出提示，不生成宽表 SQL（新架构不再生成 wide SQL，符合设计）。
-- **旧管线 `semantic/ask.ts`（2382 行）仍保留但已无调用方**：唯一的 HTTP 入口 `/api/ask` 已删除，
-  `explainPolicy`（右侧权限面板用）也随旧 UI 一起下线。下一步应直接删除该文件；
-  它内部的 `pickOutputColumns` 等仍被 `scripts/test.ts` 引用，删除时需同步改测试。
+> **2026-12-01 更新**：旧管线已删除（`semantic/ask.ts` 2382 行及其 8 个配套模块，共约 6,150 行），
+> 连带删除 `/api/agent`、`/api/history`、`/api/lookup/metrics` 三个零调用路由与 5 个旧测试脚本。
+> 清理明细见 `mcp-branch-roadmap.md` §3。
+
+- **L2 充分性评测仍未做**：`scripts/test-tools.ts` 覆盖 L1 与安全管线；
+  `scripts/test-task-stream.ts` 覆盖任务事件折叠与成果合成；L2（工具输出能否让 Agent 无歧义地写出 SQL）
+  需要人工标注的标准答案集，待补。这是当前最大的质量缺口。
+- **`check_join_path` 的 lookup 展开实际不生效**：不是「只给提示」，而是 `autoExpandedColumns` 恒为空
+  （refs 的 `columns: []` 使 `planLookups` 的 `usedCols` 为空）。见 §10 L6 与 roadmap §4.6。
+- **MCP 协议层无任何测试**：`handleRpc` 的版本协商、通知、错误码、`isError` 分支全部零覆盖。
 - **会话列表只显示当前用户的会话**，没有管理员视角的跨用户视图。

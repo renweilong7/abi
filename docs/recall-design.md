@@ -431,13 +431,19 @@ bigram：["最近","近一","一周","周节","节点","点出","出清","清价
 
 ## 11. 实施记录（S1–S4 已完成）
 
+> ⚠️ 本节记录的是 **S1–S4 时期**的落地情况。当时承载召回的是 `semantic/retrieve.ts` + `semantic/prompt.ts`，
+> 这条管线后来被 Agent + MCP 工具取代（见 `mcp-tools-design.md`）。
+> 现在承担同等职责的是：
+> - `src/server/search/lexicon.ts` — 词表构建、问题切分、双向匹配（**仍在使用**，被 `tools/search-assets.ts` 复用）
+> - `src/server/tools/search-assets.ts` — 检索工具（T2），对外 Agent 暴露的召回入口
+
 | 文件 | 改动 |
 |---|---|
-| `src/server/semantic/lexicon.ts` | **新增**：词表构建、问题切分、双向匹配 |
-| `src/server/semantic/retrieve.ts` | 核心重写：词典匹配替代字符撞串；列级打分；Top-4 聚合；输出全部启用列；`confidence` |
-| `src/server/semantic/prompt.ts` | 按新契约渲染：表头带相关度与命中依据；列带别名/标签；去掉指标/术语/时间维度/关联章节 |
-| `src/server/semantic/ask.ts` | 适配精简后的 `RetrievedContext`；trace 展示置信度与命中依据 |
-| `scripts/test.ts` | 移除旧分词用例，新增 4 条词典匹配用例（共 79 条） |
+| `src/server/search/lexicon.ts` | **新增**：词表构建、问题切分、双向匹配（原 `semantic/lexicon.ts`） |
+| `src/server/semantic/retrieve.ts` | 核心重写：词典匹配替代字符撞串；列级打分；Top-4 聚合；输出全部启用列；`confidence`（**已删除**，职责由 `tools/search-assets.ts` 承接） |
+| `src/server/semantic/prompt.ts` | 按新契约渲染：表头带相关度与命中依据；列带别名/标签；去掉指标/术语/时间维度/关联章节（**已删除**，提示词改为 `src/server/agent/system-prompt.ts`） |
+| `src/server/semantic/ask.ts` | 适配精简后的 `RetrievedContext`；trace 展示置信度与命中依据（**已删除**） |
+| `scripts/test.ts` | 移除旧分词用例，新增 4 条词典匹配用例 |
 
 ### 实施中修正的设计问题
 
