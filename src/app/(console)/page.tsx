@@ -102,7 +102,7 @@ export default async function OverviewPage() {
           <div className="card-header">
             <div>
               <h2 className="card-title">治理资产概览</h2>
-              <p className="mt-0.5 text-[12px] text-slate-500">这些资产会作为上下文注入智能问数，保证口径统一</p>
+              <p className="mt-0.5 text-[12px] text-slate-500">指标承载计算口径；术语只承载解释，二者不混用</p>
             </div>
             <Network className="h-4 w-4 text-slate-300" />
           </div>

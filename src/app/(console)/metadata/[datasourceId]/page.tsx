@@ -1,6 +1,6 @@
 import { redirect, notFound } from "next/navigation";
 import { db } from "@/server/db";
-import { datasources, objects, columns, glossary, metrics, qualityRules, qualityResults, semanticTables, semanticTerms } from "@/server/db/schema";
+import { datasources, objects, columns, metrics, qualityRules, qualityResults, semanticTables, semanticTerms } from "@/server/db/schema";
 import { and, desc, eq, inArray } from "drizzle-orm";
 import { can, getSessionUser } from "@/server/auth";
 import { accessPlanFor, tableAllowed } from "@/server/policy/access";
@@ -52,12 +52,11 @@ export default async function Page({
   const visible = allObjects.filter((o) => seeAll || tableAllowed(plan, `${o.schemaName}.${o.name}`, o.name));
   const visibleIds = visible.map((o) => o.id);
 
-  const [cols, semTables, termRows, ruleRows, glos] = await Promise.all([
+  const [cols, semTables, termRows, ruleRows] = await Promise.all([
     visibleIds.length ? db.select().from(columns).where(inArray(columns.objectId, visibleIds)).orderBy(columns.position) : Promise.resolve([]),
     db.select().from(semanticTables).where(eq(semanticTables.datasourceId, dsId)),
     db.select().from(semanticTerms).where(eq(semanticTerms.datasourceId, dsId)),
     db.select().from(qualityRules).where(eq(qualityRules.datasourceId, dsId)),
-    db.select().from(glossary),
   ]);
 
   const semByObject = new Map(semTables.map((s) => [s.objectId, s]));
@@ -166,9 +165,6 @@ export default async function Page({
             status: m.status,
             unit: m.unit,
           })),
-          terms: glos
-            .filter((g) => parseJson<{ object: string }[]>(g.bindings, []).some((b) => b.object === o.name || b.object === `${o.schemaName}.${o.name}`))
-            .map((g) => ({ id: g.id, term: g.term, definition: g.definition, status: g.status })),
           synonyms: termRows
             .filter((t) => (t.targetType === "table" ? t.targetRef === o.id : t.targetType === "column" && t.targetRef.startsWith(`${o.id}.`)))
             .map((t) => ({ id: t.id, term: t.term, targetType: t.targetType, targetRef: t.targetRef })),

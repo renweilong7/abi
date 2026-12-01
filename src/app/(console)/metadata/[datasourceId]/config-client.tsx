@@ -88,7 +88,6 @@ type TableNode = {
   defaultFilter: PredicateGroup;
   columns: Column[];
   metrics: { id: string; code: string; name: string; agg: string; metricColumn: string; status: string; unit: string }[];
-  terms: { id: string; term: string; definition: string; status: string }[];
   synonyms: { id: string; term: string; targetType: string; targetRef: string }[];
   quality: QualityRule[];
 };
@@ -1386,24 +1385,19 @@ function TablePanels({
         <div className="card-header">
           <div>
             <h2 className="card-title">业务术语</h2>
-            <p className="mt-0.5 text-[11.5px] text-slate-500">绑定到本表的术语会参与问数召回，定义会作为口径依据注入模型</p>
+            <p className="mt-0.5 text-[11.5px] text-slate-500">知识层预留：这里只放不可执行的解释（黑话、跨表规则），不承载计算口径</p>
           </div>
           <Link href="/glossary" className="text-[12px] font-medium text-brand-700 hover:underline">
             术语管理
           </Link>
         </div>
-        {table.terms.length === 0 ? (
-          <p className="px-4 py-6 text-center text-[12.5px] text-slate-400">没有绑定到本表的业务术语</p>
-        ) : (
-          <ul className="divide-y divide-slate-100">
-            {table.terms.map((g) => (
-              <li key={g.id} className="px-4 py-2.5">
-                <p className="text-[12.5px] font-medium text-slate-800">{g.term}</p>
-                <p className="line-clamp-2 text-[11.5px] leading-relaxed text-slate-500">{g.definition}</p>
-              </li>
-            ))}
-          </ul>
-        )}
+        <div className="px-4 py-4 text-[12px] leading-relaxed text-slate-500">
+          口径类需求请走：
+          <Link href="/metrics" className="mx-1 font-medium text-brand-700 hover:underline">指标中心</Link>
+          （可算的数）·
+          本表字段的取值限定（如「已支付」= status 已付）
+          请用下方的<strong className="mx-1 font-medium text-slate-700">表级默认筛选</strong>或字段级约束。
+        </div>
       </section>
 
       <section className="card">

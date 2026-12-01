@@ -207,7 +207,13 @@ export const glossary = sqliteTable("glossary", {
   domain: text("domain").notNull().default(""),
   owner: text("owner").notNull().default(""),
   status: text("status").notNull().default("draft"), // draft | approved | deprecated
-  /** 术语映射到的实际字段：JSON [{datasourceId, object, column}] */
+  /**
+   * **预留（知识层落地后启用）**：术语映射到的实际字段
+   * JSON [{datasourceId, object, column}]
+   *
+   * 当前不参与召回、不参与 SQL 生成。术语的职责已收窄为「不可执行的解释」，
+   * 计算口径归指标、字段取值限定归元数据层。见 docs/semantic-assets-concept.md。
+   */
   bindings: text("bindings").notNull().default("[]"),
   createdAt: integer("created_at").notNull().default(now),
 });

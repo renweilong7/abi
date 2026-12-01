@@ -453,18 +453,25 @@ async function seedPlatform(demoTables: number, demoOrders: number) {
   }
 
   /* 业务术语 */
+  //
+  // 定位（docs/semantic-assets-concept.md）：术语只承载**不可执行的解释**，
+  // 不再承载计算口径与字段绑定。
+  //   - 能算成一个数的（销售额、客单价）→ 指标（见下方 metricSeeds）
+  //   - 能当条件用的（有效订单、大区）   → 表级默认筛选 / 字段取值约束
+  //   - 只是解释的（履约、SKU）         → 术语
+  //
+  // 原先这里放了销售额/订单量/客单价/活跃客户/大区/有效订单六条，其中前四条与指标完全重复，
+  // 后两条本质是谓词。这正是"同一件事填两处、模型不知道按哪个算"的来源，已按新定义清理。
   const glossaryTerms = [
-    ["销售额", ["营收", "销售金额", "成交额", "GMV"], "已完成订单的订单金额合计（不含取消与退款），按 order_date 归期。", "销售交易", "approved", [{ datasourceId: dsId, object: "fact_orders", column: "amount" }]],
-    ["订单量", ["单量", "成交单数"], "已完成状态的订单笔数。", "销售交易", "approved", [{ datasourceId: dsId, object: "fact_orders", column: "order_id" }]],
-    ["客单价", ["平均订单金额", "AOV"], "销售额 ÷ 订单量，反映单笔成交规模。", "销售交易", "approved", [{ datasourceId: dsId, object: "fact_orders", column: "amount" }]],
-    ["活跃客户", ["活跃用户", "活跃客户数"], "统计周期内至少有一笔访问或下单的客户。", "客户主数据", "approved", [{ datasourceId: dsId, object: "fact_visits", column: "customer_id" }]],
-    ["大区", ["区域", "片区"], "销售管理口径：华东、华北、华南、西南、西北五个大区。", "客户主数据", "approved", [{ datasourceId: dsId, object: "dim_region", column: "region_name" }]],
-    ["有效订单", ["有效单"], "order_status 为「已完成」的订单，不含取消与退款。", "销售交易", "approved", [{ datasourceId: dsId, object: "fact_orders", column: "order_status" }]],
+    ["GMV", ["商品交易总额", "成交总额"], "含未支付订单、含退货前金额的商品交易总额，与「销售额」不同：销售额只统计已完成订单。", "销售交易", "approved"],
+    ["履约", ["履约完成", "履单"], "从商家发货到买家签收的完整过程。履约状态与订单状态不是一回事。", "物流履约", "approved"],
+    ["SKU", ["最小库存单位"], "库存管理的最小单位，一个商品可对应多个 SKU（如颜色/尺码）。", "商品主数据", "approved"],
+    ["退款与销售额的关系", ["退货口径"], "退款不计入销售额：销售额只统计 order_status = 「已完成」的订单，已取消与已退款订单均不参与计算。", "销售交易", "approved"],
   ];
-  for (const [term, syn, def, domain, status, bindings] of glossaryTerms) {
+  for (const [term, syn, def, domain, status] of glossaryTerms) {
     await db.execute({
-      sql: "INSERT INTO glossary SELECT ?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM glossary WHERE term = ?)",
-      args: [id(), term as string, JSON.stringify(syn), def as string, domain as string, "陈分析师", status as string, JSON.stringify(bindings), t, term as string],
+      sql: "INSERT INTO glossary (id, term, synonyms, definition, domain, owner, status, bindings, created_at) SELECT ?,?,?,?,?,?,?,'[]',? WHERE NOT EXISTS (SELECT 1 FROM glossary WHERE term = ?)",
+      args: [id(), term as string, JSON.stringify(syn), def as string, domain as string, "陈分析师", status as string, t, term as string],
     });
   }
 

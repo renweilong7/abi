@@ -177,13 +177,35 @@ raw-sources/<connection-id>/      # 库内省产物
 3. **指标定义进入词表**：`description` 里的业务表述也应参与匹配（当前只用名称与同义词）。
 4. **`get_metric_definition` 保留**，但定位改为「看完整口径与绑定的表」，不再是唯一口径来源。
 
-### 4.3 术语的处置
+### 4.3 术语的处置（已执行）
 
 - **取值约束类** → 拆到 ① 字段取值约束，不再作为术语存在。
 - **指标定义类**（GMV 等） → 并入 ② 指标的 `description`。
 - **纯解释类**（业务黑话、跨表规则） → ③ 知识层 roadmap，**本轮保留 `glossary` 表不动**，
   但在 UI 上明确标注「仅作解释，不参与 SQL 生成」，并修正误导性的表单提示文案。
 - **`semantic_terms`** 定位收窄为「表/列的中文别名」，不再承担业务术语职责（UI 与文案同步）。
+
+**执行记录（2026-12-01）**
+
+| # | 改动 | 位置 |
+| --- | --- | --- |
+| 1 | 删除术语表单的「绑定到表」字段与卡片上的绑定展示 | `glossary-client.tsx` |
+| 2 | 修掉误导性提示：原「写清楚计算口径与过滤条件」改为「只写这是什么」，并说明口径/取值限定应放哪里 | `glossary-client.tsx` |
+| 3 | 页面头部与空状态改为「知识层预留」定位，并给出“该放哪里”的判断引导 | `glossary-client.tsx` |
+| 4 | `bindings` 字段保留但标注预留；界面不再编辑，保存时原样回传避免误清空 | `glossary-client.tsx` / `schema.ts` |
+| 5 | 移除 `get_metric_definition` 的 `relatedGlossary`（按绑定关系找术语＝用术语兜底口径，与新定义冲突） | `tools/get-metric-def.ts` |
+| 6 | 移除 catalog API 的 `glossaryAll` / `glossary` 输出（均按绑定关系，且无前端消费方） | `api/catalog/[id]/route.ts` |
+| 7 | 元数据页的「业务术语」卡片从“列出绑定术语”改为“知识层预留说明 + 指路指标/默认筛选” | `metadata/[datasourceId]/page.tsx` · `config-client.tsx` |
+| 8 | 总览页文案改为「指标承载计算口径；术语只承载解释，二者不混用」 | `(console)/page.tsx` |
+| 9 | chat 示例问题从「术语对应哪些表和字段」改为「术语是什么意思」 | `chat/page.tsx` |
+| 10 | seed 的 6 条演示术语按新定义重写：删除与指标重复的 4 条、删除本质是谓词的 2 条，换成真正的纯解释（GMV 与销售额的区别、履约、SKU、退款口径） | `scripts/seed.ts` |
+| 11 | 注释同步：`lexicon.ts` / `search-assets.ts` 标明 metric 与 glossary 在词表里的作用不同 | `server/search/` · `server/tools/` |
+
+**保留未动（明确预留）**：`glossary` 表本身、`semantic_terms` 表、权限 `glossary:read/write`、审计动作 `glossary.*`。
+术语作为「知识层」的入口保留，等 roadmap 阶段再接 Wiki 摄入。
+
+**顺带发现（未修，记录备查）**：`scripts/seed.ts` 在全新库上会失败（`table objects has 20 columns but 19 values were supplied`），
+与本次改动无关，是既有问题，需单独修复。
 
 ### 4.4 明确不做（本轮）
 

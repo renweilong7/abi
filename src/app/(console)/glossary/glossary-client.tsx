@@ -20,7 +20,8 @@ type Item = {
   domain: string;
   owner: string;
   status: Status;
-  bindings: Binding[];
+  /** 预留：术语绑定（知识层落地后启用）。界面不再编辑，保存时原样回传，避免误清空 */
+  bindings?: Binding[];
 };
 
 const STATUS: Record<Status, { label: string; tone: "green" | "slate" | "amber" }> = {
@@ -29,13 +30,22 @@ const STATUS: Record<Status, { label: string; tone: "green" | "slate" | "amber" 
   deprecated: { label: "已废弃", tone: "amber" },
 };
 
-const EMPTY = {
+type FormState = {
+  term: string;
+  synonyms: string;
+  definition: string;
+  domain: string;
+  status: Status;
+  /** 预留：绑定（界面已不编辑，仅用于原样回传已有值） */
+  bindings?: Binding[];
+};
+
+const EMPTY: FormState = {
   term: "",
   synonyms: "",
   definition: "",
   domain: "",
-  status: "draft" as Status,
-  bindings: [] as Binding[],
+  status: "draft",
 };
 
 export function GlossaryPage({
@@ -63,7 +73,7 @@ export function GlossaryPage({
         i.term.toLowerCase().includes(kw) ||
         i.definition.toLowerCase().includes(kw) ||
         i.synonyms.some((s) => s.toLowerCase().includes(kw)) ||
-        i.bindings.some((b) => b.object.toLowerCase().includes(kw))
+        (i.bindings ?? []).some((b) => b.object.toLowerCase().includes(kw))
       );
     });
   }, [items, q, status]);
@@ -83,7 +93,7 @@ export function GlossaryPage({
     <div>
       <PageHeader
         title="业务术语"
-        description="把业务叫法与数据口径对齐。术语会在问数时注入提示词，让“销售额”“客单价”这类词被正确理解。"
+        description="解释业务黑话与跨表规则（例如“履约”“SKU 指什么”）。需要计算口径的，请到「指标中心」建指标；需要对字段取值做限定的，请到「元数据配置」配字段取值约束。"
         actions={
           canWrite && (
             <button type="button" className="btn-primary" onClick={() => setCreating(true)}>
@@ -118,7 +128,7 @@ export function GlossaryPage({
           <EmptyState
             icon={<BookMarked className="h-5 w-5" />}
             title="还没有业务术语"
-            description="录入第一批术语（例如：销售额 = 已完成订单的订单金额合计），问数时会自动应用。"
+            description="这里只放“解释”，不放计算。可算的请建指标，可按取值筛选的请配字段取值约束。"
             action={canWrite && <button type="button" className="btn-primary" onClick={() => setCreating(true)}>新增术语</button>}
           />
         </div>
@@ -142,23 +152,6 @@ export function GlossaryPage({
                   </div>
                 )}
                 <p className="mt-2 line-clamp-3 flex-1 text-[12.5px] leading-relaxed text-slate-600">{i.definition || "（未填写定义）"}</p>
-                {i.bindings.length > 0 && (
-                  <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
-                    <Link2 className="h-3 w-3" />
-                    {i.bindings.map((b, idx) =>
-                      b.objectId ? (
-                        <Link key={idx} href={`/metadata/${b.datasourceId}?table=${b.objectId}`} className="font-mono text-brand-700 hover:underline">
-                          {b.object}
-                          {b.column ? `.${b.column}` : ""}
-                        </Link>
-                      ) : (
-                        <span key={idx} className="font-mono">
-                          {b.object}
-                        </span>
-                      ),
-                    )}
-                  </div>
-                )}
                 <div className="mt-3 flex items-center justify-between border-t border-slate-100 pt-2.5">
                   <span className="text-[11.5px] text-slate-400">
                     {i.domain || "未分类"} · {i.owner || "未署名"}
@@ -188,7 +181,10 @@ export function GlossaryPage({
       <div className="mt-4 flex items-start gap-2 rounded-xl border border-blue-200 bg-blue-50/60 px-3.5 py-2.5 text-[12px] leading-relaxed text-blue-900">
         <Info className="mt-0.5 h-4 w-4 shrink-0 text-blue-600" />
         <span>
-          建议先为高频业务词（金额、订单、客户、区域等）建立术语并绑定到具体表字段；问数时召回命中的术语会以「必须按此定义理解」的形式注入模型。
+          <strong className="font-semibold">放这里之前先判断：</strong>
+          「销售额」「退货率」「客单价」这类能算出数的，属于<strong className="font-semibold">指标</strong>；
+          「已支付」「华东」这类限定字段取值的，属于<strong className="font-semibold">字段取值约束</strong>；
+          只有解释不清楚的<strong className="font-semibold">业务黑话和跨表规则</strong>才放这里。
         </span>
       </div>
 
@@ -237,7 +233,7 @@ function TermModal({
             definition: item.definition,
             domain: item.domain,
             status: item.status,
-            bindings: item.bindings.map(({ datasourceId, object, column }) => ({ datasourceId, object, column })),
+            bindings: item.bindings?.map(({ datasourceId, object, column }) => ({ datasourceId, object, column })),
           }
         : EMPTY,
     );
@@ -251,7 +247,8 @@ function TermModal({
       definition: form.definition,
       domain: form.domain,
       status: form.status,
-      bindings: form.bindings,
+      // 预留字段：界面已不编辑绑定，原样回传已有值；新建时为空
+      ...(form.bindings !== undefined && item ? { bindings: form.bindings } : {}),
     };
     try {
       if (item) await api("/api/glossary", { method: "PATCH", body: JSON.stringify({ id: item.id, ...payload }) });
@@ -290,13 +287,13 @@ function TermModal({
         <Field label="别名" hint="用逗号分隔，例如：营收，GMV">
           <input className="input" value={form.synonyms} onChange={(e) => setForm({ ...form, synonyms: e.target.value })} />
         </Field>
-        <Field label="定义" className="sm:col-span-2" hint="写清楚计算口径与过滤条件，模型会严格按此理解">
+        <Field label="定义" className="sm:col-span-2" hint="只写“这是什么”。计算口径请建指标，取值限定请配字段取值约束——写在定义里的口径不会被执行。">
           <textarea
             className="textarea"
             rows={3}
             value={form.definition}
             onChange={(e) => setForm({ ...form, definition: e.target.value })}
-            placeholder="例如：已完成订单的订单金额合计，不含取消与退款"
+            placeholder="例如：履约指商家发货到买家签收的完整过程；SKU 是最小库存单位"
           />
         </Field>
         <Field label="业务域">
@@ -311,19 +308,6 @@ function TermModal({
               { value: "approved", label: "已发布" },
               { value: "deprecated", label: "已废弃" },
             ]}
-          />
-        </Field>
-        <Field label="绑定到表" className="sm:col-span-2" hint="可选：绑定后该术语会强化对相关表的召回">
-          <Select
-            value={form.bindings[0] ? `${form.bindings[0].datasourceId}|${form.bindings[0].object}` : ""}
-            onChange={(v) => {
-              if (!v) return setForm({ ...form, bindings: [] });
-              const [datasourceId, object] = v.split("|");
-              setForm({ ...form, bindings: [{ datasourceId, object, column: "" }] });
-            }}
-            searchable
-            placeholder="选择关联的表（可不选）"
-            options={tables.map((t) => ({ value: `${t.datasourceId}|${t.key}`, label: `${t.displayName || t.name}`, hint: `${t.datasourceName} · ${t.key}` }))}
           />
         </Field>
       </div>

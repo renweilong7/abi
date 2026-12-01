@@ -30,8 +30,11 @@ export type LexiconEntry = {
    * 归属对象。
    *
    * 早期只有 column / table；MCP 的 search_assets（T2）把**指标**与**业务术语**也纳入同一个词表，
-   * 于是新增 metric / glossary 两种。旧调用方（retrieveContext）只产出前两种，
-   * 行为不变；新增类型只会出现在显式请求它们的工具输出里。
+   * 于是新增 metric / glossary 两种。
+   *
+   * 注意这两类在词表里的作用不同（见 docs/semantic-assets-concept.md）：
+   *   - metric：命中后应带出完整口径（这是"能算"的资产）
+   *   - glossary：只承载不可执行的解释，命中后仅作说明，**不生成 SQL 条件**
    */
   targetType: "column" | "table" | "metric" | "glossary";
   /** 该词作为匹配依据时的基础权重 */

@@ -3,11 +3,11 @@
  *
  * 意图：统一语义搜索 —— 把用户的业务概念（"退货率"、"客户名"、"GMV"）映射到治理资产。
  *
- * 与旧 `retrieveContext` 的关系：
- *   - 复用同一套 Gazetteer 词表与打分规则（lexicon.ts），保证治理口径一致
- *   - **扩展**：词表里加入 指标（metric.name / synonyms）与业务术语（glossary.term / synonyms），
- *     这两类资产过去被查出来却没有随召回结果输出（设计文档 §10 L1），在问数链路里等同于不可见
- *   - **新增**：给每个条目附带 `matchReasons`，让 Agent 能解释「为什么推荐这张表」
+ * 词表与打分规则见 lexicon.ts。四类资产的定位不同（见 docs/semantic-assets-concept.md）：
+ *   - 表 / 列：主体，命中决定「查哪张表」
+ *   - 指标（metric）：**能算**的资产，命中后应带出完整口径
+ *   - 业务术语（glossary）：**只能解释**的资产，命中后仅作说明，不生成 SQL 条件
+ * 每个条目都附带 `matchReasons`，让 Agent 能解释「为什么推荐这张表」。
  *
  * 一个工具返回四类资产，而不是拆成 search_tables / search_columns / search_metrics / search_glossary：
  * Agent 无法预判业务概念落在哪个注册表，拆开只会让它盲猜式地连调 4 次（设计文档 §2）。

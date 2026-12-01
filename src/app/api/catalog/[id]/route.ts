@@ -1,6 +1,6 @@
 import { NextRequest } from "next/server";
 import { db } from "@/server/db";
-import { objects, columns, datasources, metrics, glossary, semanticTables, qualityRules, qualityResults } from "@/server/db/schema";
+import { objects, columns, datasources, metrics, semanticTables, qualityRules, qualityResults } from "@/server/db/schema";
 import { and, desc, eq, inArray } from "drizzle-orm";
 import { requireUser, requirePermission, can } from "@/server/auth";
 import { handle, json, fail } from "@/server/http";
@@ -33,7 +33,6 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
     const metricRows = await db.select().from(metrics);
     const semTables = await db.select().from(semanticTables).where(eq(semanticTables.objectId, id));
     const semIds = new Set(semTables.map((s) => s.id));
-    const glos = await db.select().from(glossary);
 
     const maskRules = plan.scope.scopes.flatMap((s) => s.columnRules.filter((r) => r.datasourceId === ds.id));
 
@@ -130,20 +129,6 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
           ? conditionTreeSql(normalizeDefaultFilter(obj.defaultFilter), "", true, ds.type as "clickhouse" | "mysql" | "postgres" | "sqlite")
           : "",
       },
-      // 绑定到本表的业务术语（含字段绑定）
-      glossaryAll: glos
-        .filter((g) => parseJson<{ object: string }[]>(g.bindings, []).some((b) => b.object === obj.name || b.object === `${obj.schemaName}.${obj.name}`))
-        .map((g) => ({
-          id: g.id,
-          term: g.term,
-          definition: g.definition,
-          status: g.status,
-          synonyms: parseJson<string[]>(g.synonyms, []),
-          columns: parseJson<{ object: string; column: string }[]>(g.bindings, [])
-            .filter((b) => b.object === obj.name || b.object === `${obj.schemaName}.${obj.name}`)
-            .map((b) => b.column)
-            .filter(Boolean),
-        })),
       // 本表的质量规则 + 最近一次结果
       quality: await db
         .select()
@@ -180,12 +165,6 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
       metrics: metricRows
         .filter((m) => m.semanticTableId && semIds.has(m.semanticTableId))
         .map((m) => ({ id: m.id, code: m.code, name: m.name, agg: m.agg, metricColumn: m.metricColumn, status: m.status, unit: m.unit })),
-      glossary: glos
-        .filter((g) => {
-          const b = parseJson<{ object: string }[]>(g.bindings, []);
-          return b.some((x) => x.object === obj.name || x.object === `${obj.schemaName}.${obj.name}`);
-        })
-        .map((g) => ({ id: g.id, term: g.term, definition: g.definition, status: g.status })),
       inSemanticLayer: semTables.length > 0,
       sample,
       policy: {

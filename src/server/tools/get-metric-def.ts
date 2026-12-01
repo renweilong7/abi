@@ -10,7 +10,7 @@
  */
 import { z } from "zod";
 import { db } from "@/server/db";
-import { glossary, metrics, objects, semanticTables } from "@/server/db/schema";
+import { metrics, objects, semanticTables } from "@/server/db/schema";
 import { inArray } from "drizzle-orm";
 import { parseJson } from "@/lib/utils";
 import { tableAllowed } from "@/server/policy/access";
@@ -45,8 +45,6 @@ export type GetMetricDefinitionOutput = {
     schemaName: string;
     displayName: string;
   } | null;
-  /** 相关的业务术语（同表或同列绑定的术语条目） */
-  relatedGlossary: { term: string; definition: string }[];
   status: "draft" | "certified" | "deprecated";
   /**
    * 给 Agent 的聚合提示：把 agg 翻成可直接抄的 SQL 骨架。
@@ -99,22 +97,6 @@ export async function getMetricDefinition(input: GetMetricDefinitionInput, ctx: 
     ]);
   }
 
-  // 相关术语：绑定到同一张表或同一列的术语
-  const glossaryRows = (await db.select().from(glossary)).filter((g) => g.status !== "deprecated");
-  const relatedGlossary = glossaryRows
-    .filter((g) => {
-      const bindings = parseJson<{ datasourceId: string; object: string; column: string }[]>(g.bindings, []);
-      return bindings.some(
-        (b) =>
-          b.object === boundObject!.name &&
-          (!b.datasourceId || b.datasourceId === boundObject!.datasourceId) &&
-          // 同列优先；表级绑定（column 为空）也算相关
-          (!b.column || b.column === metric.metricColumn),
-      );
-    })
-    .slice(0, 8)
-    .map((g) => ({ term: g.term, definition: g.definition }));
-
   return {
     id: metric.id,
     code: metric.code,
@@ -128,7 +110,6 @@ export async function getMetricDefinition(input: GetMetricDefinitionInput, ctx: 
     format: (metric.format as GetMetricDefinitionOutput["format"]) ?? "number",
     unit: metric.unit,
     boundTable,
-    relatedGlossary,
     status: (metric.status as GetMetricDefinitionOutput["status"]) ?? "draft",
     aggregationHint: aggregationHint(metric.agg, metric.metricColumn),
   };
