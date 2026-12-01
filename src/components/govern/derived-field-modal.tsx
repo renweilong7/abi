@@ -38,22 +38,56 @@ type TableOption = {
   fields: FieldOption[];
 };
 
-type FormulaKind = "agg" | "binary";
 type AggFn = "sum" | "count" | "count_distinct" | "avg" | "max" | "min";
 type BinaryOp = "add" | "sub" | "mul" | "div";
 
-/** 简化后供 UI 编辑的公式：只支持「聚合」或「两个聚合相运算」两种形态，覆盖绝大多数指标 */
-type SimpleFormula =
-  | { kind: "agg"; fn: AggFn; alias: string } // count(*) 时 alias 可为空
-  | { kind: "binary"; op: BinaryOp; left: SimpleFormula; right: SimpleFormula };
+/**
+ * 计算项：一个聚合作用在一个输入上。
+ *
+ * 指标可以是**一个**项（销售额 = sum(amount)），也可以是**多个**项通过运算符连接
+ * （毛利 = 销售额 − 成本额；占比 = 销售额 ÷ 订单量）。UI 用「项列表 + 运算符」表达，
+ * 项的数量不设上限，与服务端的公式树能力一致。
+ */
+type Term = { id: string; fn: AggFn; alias: string };
 
-function toServerFormula(f: SimpleFormula): unknown {
-  if (f.kind === "agg") {
-    if (f.fn === "count" && !f.alias) return { op: "agg", fn: "count" };
-    return { op: "agg", fn: f.fn, arg: { op: "ref", alias: f.alias } };
-  }
-  return { op: f.op, left: toServerFormula(f.left), right: toServerFormula(f.right) };
+/** 相邻两项之间的运算符：ops[i] 连接 terms[i] 与 terms[i+1] */
+type SimpleFormula = { terms: Term[]; ops: BinaryOp[] };
+
+let termSeq = 0;
+function newTerm(fn: AggFn = "sum", alias = ""): Term {
+  termSeq += 1;
+  return { id: `t${Date.now()}_${termSeq}`, fn, alias };
 }
+
+/** 项列表 → 服务端公式树（左结合：a - b - c = (a - b) - c） */
+function toServerFormula(f: SimpleFormula): unknown {
+  const toNode = (t: Term) => {
+    if (t.fn === "count" && !t.alias) return { op: "agg", fn: "count" };
+    return { op: "agg", fn: t.fn, arg: { op: "ref", alias: t.alias } };
+  };
+  if (f.terms.length === 0) return { op: "agg", fn: "count" };
+  let node: Record<string, unknown> = toNode(f.terms[0]) as Record<string, unknown>;
+  for (let i = 1; i < f.terms.length; i++) {
+    node = { op: f.ops[i - 1] ?? "add", left: node, right: toNode(f.terms[i]) };
+  }
+  return node;
+}
+
+const OP_SYMBOL: Record<BinaryOp, string> = { add: "+", sub: "−", mul: "×", div: "÷" };
+
+/** 项列表 → 可读的预览文案 */
+function describeFormula(f: SimpleFormula): string {
+  const one = (t: Term) =>
+    t.fn === "count" && !t.alias ? "COUNT(*)" : `${t.fn}(${t.alias || "?"})`;
+  if (f.terms.length === 0) return "—";
+  let out = one(f.terms[0]);
+  for (let i = 1; i < f.terms.length; i++) {
+    const sym = OP_SYMBOL[f.ops[i - 1] ?? "add"];
+    out += ` ${sym} ${one(f.terms[i])}`;
+  }
+  return out;
+}
+
 
 const AGG_LABEL: Record<AggFn, string> = {
   sum: "求和 SUM",
@@ -105,7 +139,7 @@ export function DerivedFieldModal({
   const [status, setStatus] = useState<"draft" | "certified" | "deprecated">("draft");
   const [formatOverride, setFormatOverride] = useState("");
   const [inputs, setInputs] = useState<InputSpec[]>([]);
-  const [formula, setFormula] = useState<SimpleFormula>({ kind: "agg", fn: "sum", alias: "" });
+  const [formula, setFormula] = useState<SimpleFormula>({ terms: [newTerm()], ops: [] });
 
   // 输出预览：由服务端推导，保证与写库时一致
   const [preview, setPreview] = useState<{ type: string; format: string; crossTable: boolean } | null>(null);
@@ -129,7 +163,7 @@ export function DerivedFieldModal({
     setStatus("draft");
     setFormatOverride("");
     setInputs([]);
-    setFormula({ kind: "agg", fn: "sum", alias: "" });
+    setFormula({ terms: [newTerm()], ops: [] });
     setInputTable({});
     setPickedTableId("");
     setPreview(null);
@@ -163,7 +197,7 @@ export function DerivedFieldModal({
   }
 
   const usedAliases = inputs.map((i) => i.alias);
-  const canPreview = inputs.length > 0 || formula.kind === "binary";
+  const canPreview = inputs.length > 0 && formula.terms.length > 0;
 
   // 变更即预检（防抖由依赖变化天然触发）
   useEffect(() => {
@@ -337,55 +371,88 @@ export function DerivedFieldModal({
           </div>
         </section>
 
-        {/* ② 公式 */}
+        {/* ② 计算：项列表，数量不限 */}
         <section className="rounded-xl border border-slate-200 p-3.5">
-          <h3 className="mb-2 text-[13px] font-semibold text-slate-800">② 计算</h3>
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-            <Field label="聚合方式" hint="count(*) 不需要选输入">
-              <Select
-                value={formula.kind === "agg" ? formula.fn : "sum"}
-                onChange={(v) => setFormula({ kind: "agg", fn: v as AggFn, alias: formula.kind === "agg" ? formula.alias : "" })}
-                options={Object.entries(AGG_LABEL).map(([value, label]) => ({ value, label }))}
-              />
-            </Field>
-            <Field label="作用于" hint={formula.kind === "agg" && formula.fn === "count" ? "COUNT(*) 不需要" : undefined}>
-              <Select
-                value={formula.kind === "agg" ? formula.alias : ""}
-                onChange={(v) => setFormula({ kind: "agg", fn: formula.kind === "agg" ? formula.fn : "sum", alias: v })}
-                options={aliasOptions}
-                placeholder={aliasOptions.length ? "选择输入" : "先添加输入"}
-              />
-            </Field>
-            <Field label="再多一步（可选）">
-              <Select
-                value=""
-                onChange={(v) => {
-                  const second = inputs.find((i) => i.alias !== (formula.kind === "agg" ? formula.alias : undefined));
-                  if (!second || formula.kind !== "agg") return;
-                  setFormula({
-                    kind: "binary",
-                    op: v as BinaryOp,
-                    left: formula,
-                    right: { kind: "agg", fn: "sum", alias: second.alias },
-                  });
-                }}
-                options={Object.entries(OP_LABEL).map(([value, label]) => ({ value, label }))}
-                placeholder="与另一个输入运算"
-              />
-            </Field>
-          </div>
-          {formula.kind === "binary" && (
-            <div className="mt-2 flex items-center gap-2 rounded-lg bg-slate-50 px-2.5 py-1.5 text-[12px]">
-              <Calculator className="h-3.5 w-3.5 text-slate-400" />
-              <span className="font-mono text-slate-700">
-                {formula.left.kind === "agg" ? `${formula.left.fn}(${formula.left.alias})` : "…"} {OP_LABEL[formula.op]}
-                {formula.right.kind === "agg" ? ` ${formula.right.fn}(${formula.right.alias})` : "…"}
-              </span>
-              <button type="button" className="ml-auto text-[11.5px] text-slate-500 hover:text-slate-800" onClick={() => setFormula(formula.left)}>
-                改回单聚合
-              </button>
+          <div className="mb-2 flex items-center justify-between">
+            <div>
+              <h3 className="text-[13px] font-semibold text-slate-800">② 计算</h3>
+              <p className="text-[11.5px] text-slate-500">
+                每一项是「聚合 + 输入」。可以只有一个（求和），也可以多个做加减乘除。
+              </p>
             </div>
-          )}
+            <button
+              type="button"
+              className="btn-ghost btn-sm"
+              onClick={() => setFormula({ terms: [...formula.terms, newTerm("sum", "")], ops: [...formula.ops, "add"] })}
+            >
+              <Plus className="h-3.5 w-3.5" />
+              再加一项
+            </button>
+          </div>
+
+          <div className="space-y-2">
+            {formula.terms.map((term, idx) => (
+              <div key={term.id}>
+                {idx > 0 && (
+                  <div className="my-1 flex items-center gap-2">
+                    <Select
+                      width="w-[120px]"
+                      value={formula.ops[idx - 1] ?? "add"}
+                      onChange={(v) => {
+                        const ops = [...formula.ops];
+                        ops[idx - 1] = v as BinaryOp;
+                        setFormula({ ...formula, ops });
+                      }}
+                      options={Object.entries(OP_LABEL).map(([value, label]) => ({ value, label }))}
+                    />
+                    <span className="h-px flex-1 bg-slate-100" />
+                  </div>
+                )}
+                <div className="flex items-center gap-2">
+                  <Select
+                    width="w-[180px]"
+                    value={term.fn}
+                    onChange={(v) => {
+                      const terms = formula.terms.map((t) => (t.id === term.id ? { ...t, fn: v as AggFn } : t));
+                      setFormula({ ...formula, terms });
+                    }}
+                    options={Object.entries(AGG_LABEL).map(([value, label]) => ({ value, label }))}
+                  />
+                  <Select
+                    value={term.alias}
+                    onChange={(v) => {
+                      const terms = formula.terms.map((t) => (t.id === term.id ? { ...t, alias: v } : t));
+                      setFormula({ ...formula, terms });
+                    }}
+                    options={aliasOptions}
+                    placeholder={term.fn === "count" ? "COUNT(*) 不需要输入" : aliasOptions.length ? "选择输入" : "先添加输入"}
+                  />
+                  {formula.terms.length > 1 && (
+                    <button
+                      type="button"
+                      className="text-red-500 hover:text-red-700"
+                      onClick={() => {
+                        const i = formula.terms.findIndex((t) => t.id === term.id);
+                        const terms = formula.terms.filter((t) => t.id !== term.id);
+                        const ops = i === 0 ? formula.ops.slice(1) : [...formula.ops.slice(0, i - 1), ...formula.ops.slice(i)];
+                        setFormula({ terms, ops: ops.slice(0, Math.max(0, terms.length - 1)) });
+                      }}
+                      aria-label="移除这一项"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div className="mt-2.5 flex items-center gap-2 rounded-lg bg-slate-50 px-2.5 py-1.5 text-[12px]">
+            <Calculator className="h-3.5 w-3.5 text-slate-400" />
+            <span className="text-slate-500">公式：</span>
+            <code className="font-mono text-slate-800">{describeFormula(formula)}</code>
+          </div>
+
           <Field label="说明" className="mt-2.5" hint="自然语言，给人看，不参与执行">
             <textarea className="textarea" rows={2} value={description} onChange={(e) => setDescription(e.target.value)} placeholder="已完成订单的订单金额合计，不含取消与退款" />
           </Field>
