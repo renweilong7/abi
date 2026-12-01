@@ -21,8 +21,9 @@ import { datasources, objects, columns as cols, queryRuns } from "@/server/db/sc
 import { and, eq, inArray } from "drizzle-orm";
 import { newId, nowSeconds } from "@/lib/utils";
 import { tableAllowed } from "@/server/policy/access";
-import { applyRowRules } from "@/server/policy/scope";
+import { applyRowRules, scanFromTables } from "@/server/policy/scope";
 import { guardSql } from "@/server/sql/guard";
+import { expandDerivedFields } from "@/server/fields/expand";
 import { fixChineseIdentifiers } from "@/server/sql/fixup";
 import { buildSchemaIndex, qualifyTableRefs } from "@/server/sql/qualify";
 import { loadDefaultFilters } from "@/server/govern/default-filter";
@@ -129,6 +130,30 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
   const schemaIndex = buildSchemaIndex(allowedTables);
   const qualified = qualifyTableRefs(sql, dialect, schemaIndex);
   if (qualified.added.length > 0) sql = qualified.sql;
+
+  /* ================================================================ ②.5 派生字段展开
+   *
+   * 模型可能直接引用指标名（SELECT 客单价 / ORDER BY avg_order_value）。
+   * 在这里把它改写成治理口径的表达式，**放在安全闸门之前**：
+   * 于是闸门校验的是展开后的真实列与真实表，权限与白名单都不会被绕过。
+   */
+  const tableNames = scanFromTables(sql).map((r) => ({ raw: r.raw, alias: r.alias }));
+  const aliasByTable = new Map<string, string>();
+  for (const t of tableNames) {
+    const bare = t.raw.replace(/["`\[\]]/g, "").split(".").pop() ?? t.raw;
+    aliasByTable.set(bare.toLowerCase(), t.alias);
+  }
+  const expand = await expandDerivedFields(
+    sql,
+    dialect,
+    visible.map((o) => o.id),
+    (_column, objectId) => {
+      const o = visible.find((x) => x.id === objectId);
+      if (!o) return null;
+      return aliasByTable.get(o.name.toLowerCase()) ?? null;
+    },
+  );
+  if (expand.expanded.length > 0) sql = expand.sql;
 
   /* ================================================================ ③ 安全闸门 */
 

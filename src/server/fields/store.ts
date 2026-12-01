@@ -12,7 +12,6 @@ import { db } from "@/server/db";
 import { columns, fields, nativeFields, derivedFields, metrics } from "@/server/db/schema";
 import {
   compileFormula,
-  findCycle,
   inferType,
   validateFormula,
   type DerivedInput,

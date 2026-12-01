@@ -14,8 +14,8 @@
  */
 import { z } from "zod";
 import { db } from "@/server/db";
-import { datasources, objects, columns as cols, glossary, metrics, semanticTables, semanticTerms, fieldTags } from "@/server/db/schema";
-import { and, eq, inArray } from "drizzle-orm";
+import { datasources, objects, columns as cols, glossary, semanticTerms, fieldTags } from "@/server/db/schema";
+import { inArray } from "drizzle-orm";
 import { parseJson } from "@/lib/utils";
 import { tableAllowed } from "@/server/policy/access";
 import { loadFieldsOfTables, type Field } from "@/server/fields/store";
@@ -60,40 +60,26 @@ export type SearchAssetsOutput = {
   /**
    * 指标：命中后会带出**完整口径**，模型无需再单独调 get_metric_definition。
    *
-   * 两种形态并存（过渡期）：
-   *   - kind = "derived"：新模型，指标是派生字段，带结构化公式与输入
-   *   - 无 kind / 旧字段：历史 metrics 表的指标，只带 agg
+   * 指标是「派生字段」（docs/field-entity-design.md）：命中即带出完整口径，
+   * 模型不必再单独调 get_metric_definition。
    */
-  metrics: (
-    | {
-        id: string;
-        kind: "derived";
-        code: string;
-        name: string;
-        key: string;
-        description: string;
-        inputs: { alias: string; fieldId: string; tableName?: string; resolvedAlias: string }[];
-        formula: unknown;
-        dataType: string;
-        format: string;
-        unit: string;
-        status: string;
-        tableName?: string;
-        score: number;
-        matchReasons: MatchReason[];
-      }
-    | {
-        id: string;
-        kind?: undefined;
-        code: string;
-        name: string;
-        description: string;
-        agg: string;
-        tableName?: string;
-        score: number;
-        matchReasons: MatchReason[];
-      }
-  )[];
+  metrics: {
+    id: string;
+    kind: "derived";
+    code: string;
+    name: string;
+    key: string;
+    description: string;
+    inputs: { alias: string; fieldId: string; tableName?: string; resolvedAlias: string }[];
+    formula: unknown;
+    dataType: string;
+    format: string;
+    unit: string;
+    status: string;
+    tableName?: string;
+    score: number;
+    matchReasons: MatchReason[];
+  }[];
   glossary: {
     id: string;
     term: string;
@@ -137,11 +123,6 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
   const visibleIds = new Set(visible.map((o) => o.id));
   const visibleById = new Map(visible.map((o) => [o.id, o]));
 
-  const semTables = visible.length
-    ? await db.select().from(semanticTables).where(and(inArray(semanticTables.objectId, [...visibleIds]), eq(semanticTables.enabled, 1)))
-    : [];
-  const semByObject = new Map(semTables.map((s) => [s.objectId, s]));
-
   const allCols = visible.length ? await db.select().from(cols).where(inArray(cols.objectId, [...visibleIds])) : [];
   const enabledCols = allCols.filter((c) => c.enabled === 1);
 
@@ -172,10 +153,6 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
   const matchableCols = enabledCols.filter((c) => actionFor(c.objectId, c.name) !== "deny");
 
   /* ---------------------------------------------------------------- 指标与术语 */
-
-  const semIds = semTables.map((s) => s.id);
-  const metricRows = semIds.length ? await db.select().from(metrics).where(inArray(metrics.semanticTableId, semIds)) : [];
-  const metricList = metricRows.filter((m) => m.status !== "deprecated");
 
   const glossaryRows = (await db.select().from(glossary)).filter((g) => g.status !== "deprecated");
 
@@ -226,18 +203,6 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
     if (d?.description) entries.push({ term: d.description, kind: "comment", targetId: f.id, targetType: "column", weight: 0.4 });
   }
 
-  /**
-   * 旧 metrics 表（历史兼容）：过渡期内仍作为 metric 进词表，
-   * 等全部指标重建为派生字段后即可删除。
-   */
-  const metricById = new Map(metricList.map((m) => [m.id, m]));
-  for (const m of metricList) {
-    entries.push({ term: m.name, kind: "name", targetId: m.id, targetType: "metric", weight: 1.3 });
-    for (const s of parseJson<string[]>(m.synonyms, [])) {
-      entries.push({ term: s, kind: "alias", targetId: m.id, targetType: "metric", weight: 1.1 });
-    }
-    if (m.code) entries.push({ term: m.code, kind: "keyword", targetId: m.id, targetType: "metric", weight: 0.9 });
-  }
   const glossaryById = new Map(glossaryRows.map((g) => [g.id, g]));
   for (const g of glossaryRows) {
     entries.push({ term: g.term, kind: "name", targetId: g.id, targetType: "glossary", weight: 1.1 });
@@ -253,8 +218,6 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
     if (!inScope) continue;
     if (t.targetType === "table" && visibleIds.has(t.targetRef)) {
       entries.push({ term: t.term, kind: "alias", targetId: t.targetRef, targetType: "table", weight: t.weight ?? 1 });
-    } else if (t.targetType === "metric" && metricById.has(t.targetRef)) {
-      entries.push({ term: t.term, kind: "alias", targetId: t.targetRef, targetType: "metric", weight: t.weight ?? 1 });
     } else if (t.targetType === "column") {
       const [objectId] = t.targetRef.split(".");
       if (objectId && visibleIds.has(objectId)) {
@@ -273,11 +236,10 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
 
   const colHits = new Map<string, LexiconHit[]>();
   const tableHits = new Map<string, LexiconHit[]>();
-  const metricHits = new Map<string, LexiconHit[]>();
   const glossaryHits = new Map<string, LexiconHit[]>();
   for (const h of hits) {
     const bucket =
-      h.entry.targetType === "column" ? colHits : h.entry.targetType === "table" ? tableHits : h.entry.targetType === "metric" ? metricHits : glossaryHits;
+      h.entry.targetType === "column" ? colHits : h.entry.targetType === "table" ? tableHits : glossaryHits;
     const arr = bucket.get(h.entry.targetId) ?? [];
     arr.push(h);
     bucket.set(h.entry.targetId, arr);
@@ -285,7 +247,6 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
 
   /* ---------------------------------------------------------------- 列级打分 */
 
-  const colById = new Map(allCols.map((c) => [c.id, c]));
 
   /**
    * 统一的可打分集合：原生列 + 派生字段（指标）。
@@ -501,27 +462,6 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
     .sort((a, b) => b.score - a.score)
     .slice(0, topK);
 
-  const metricItems = [...metricHits.keys()]
-    .map((id) => {
-      const m = metricById.get(id);
-      if (!m) return null;
-      const st = semTables.find((s) => s.id === m.semanticTableId);
-      const obj = st ? visibleById.get(st.objectId) : undefined;
-      return {
-        id: m.id,
-        code: m.code,
-        name: m.name,
-        description: m.description,
-        agg: m.agg,
-        tableName: obj?.name,
-        score: Number(scoreOf(metricHits, id).toFixed(3)),
-        matchReasons: dedupeReasons((metricHits.get(id) ?? []).map(toReason)),
-      };
-    })
-    .filter((x): x is NonNullable<typeof x> => Boolean(x))
-    .sort((a, b) => b.score - a.score)
-    .slice(0, topK);
-
   const glossaryItems = [...glossaryHits.keys()]
     .map((id) => {
       const g = glossaryById.get(id);
@@ -543,7 +483,7 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
     .slice(0, topK);
 
   // 派生字段（新）排在前，旧 metrics 表（历史兼容）排在后
-  return { tables, metrics: [...derivedMetricItems, ...metricItems], glossary: glossaryItems, unmatchedTokens };
+  return { tables, metrics: derivedMetricItems, glossary: glossaryItems, unmatchedTokens };
 }
 
 /* ------------------------------------------------------------------ 辅助 */

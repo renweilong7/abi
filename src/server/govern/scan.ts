@@ -11,6 +11,7 @@ import { db } from "@/server/db";
 import { objects, columns, scanRuns, datasources } from "@/server/db/schema";
 import { and, eq, inArray } from "drizzle-orm";
 import { newId, nowSeconds, parseJson, toJson } from "@/lib/utils";
+import { upsertNativeField, deleteNativeFieldOfColumn } from "@/server/fields/sync";
 import { isNoiseTable, qualify, type Dialect, type TableMeta } from "@/server/connectors";
 import { getDriver } from "@/server/connectors/pool";
 import { classifyColumn, guessColumnRole, guessSemanticType, nameFromComment, type SemanticType } from "./profile";
@@ -133,17 +134,24 @@ export async function scanDatasource(datasourceId: string, opts: ScanOptions = {
           isPk: c.isPk ? 1 : 0,
           isNullable: c.nullable ? 1 : 0,
         };
+        let colId = prevCol?.id;
         if (prevCol) {
           await db.update(columns).set(values).where(eq(columns.id, prevCol.id));
         } else {
-          await db.insert(columns).values({ id: newId("col"), objectId: objectId!, stats: "{}", ...values });
+          colId = newId("col");
+          await db.insert(columns).values({ id: colId, objectId: objectId!, stats: "{}", ...values });
         }
+        // 同步到统一字段实体（fields + native_fields）：派生字段依赖它存在
+        if (colId) await upsertNativeField(objectId!, colId, values);
         colCount++;
       }
       // 源端已删除的字段
       const currentNames = new Set(t.columns.map((c) => c.name));
       for (const pc of prevCols) {
-        if (!currentNames.has(pc.name)) await db.delete(columns).where(eq(columns.id, pc.id));
+        if (!currentNames.has(pc.name)) {
+          await db.delete(columns).where(eq(columns.id, pc.id));
+          await deleteNativeFieldOfColumn(pc.id);
+        }
       }
     }
 
