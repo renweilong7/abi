@@ -394,7 +394,7 @@ function MetricModal({
         const t = tables.find((x) => x.name === sem.tableName);
         if (!t) return setCols([]);
         return api<{ name: string; dataType: string; semanticType: string; role: string; comment: string }[]>(`/api/lookup?objectId=${t.id}`)
-          .then((r) => setCols(r.filter((c) => c.role === "metric")))
+          .then((r) => setCols(r.filter((c) => c.role === "measure")))
           .catch(() => setCols([]));
       })
       .catch(() => setCols([]));

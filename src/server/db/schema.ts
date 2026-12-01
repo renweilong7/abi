@@ -159,6 +159,106 @@ export const objects = sqliteTable(
   (t) => [uniqueIndex("objects_uq").on(t.datasourceId, t.schemaName, t.name)],
 );
 
+/* ------------------------------------------------------------------ 统一字段实体 */
+
+/**
+ * 字段（Field）—— 原生列与指标的**共同父实体**。
+ *
+ * 设计动机（docs/field-entity-design.md）：
+ *   智能问数的检索召回完全建立在「列」上。指标若是一个独立对象，就必须另起一套召回、
+ *   另一套别名/标签/权限，且它的命中不会让所属表排到前面。
+ *   把指标定义为**字段的子类（派生字段）**，两者同构：
+ *
+ *     字段
+ *     ├── 原生字段 native  = 数据库里真实存在的列
+ *     └── 派生字段 derived = 指标，由字段计算得出
+ *
+ *   两者都有：别名 / 关键词 / 标签 / 确定性类型 / 语义角色 / 敏感级 / 启用开关，
+ *   差别只有一处——原生字段是**存的**，派生字段是**算的**。
+ *
+ * 子类型特有属性分别存在 native_fields / derived_fields，这里的表只放共有属性。
+ */
+export const fields = sqliteTable(
+  "fields",
+  {
+    id: id(),
+    /** 所属表（两种字段都挂在某张表上，跨表指标也以「主表」归属） */
+    objectId: text("object_id").notNull(),
+    /** 表内的唯一标识：原生字段 = 物理列名；派生字段 = 用户指定的 key */
+    key: text("key").notNull(),
+    /** native | derived */
+    kind: text("kind").notNull().default("native"),
+    displayName: text("display_name").notNull().default(""),
+    comment: text("comment").notNull().default(""),
+    /** 展示顺序（派生字段排在原生字段之后，用大偏移） */
+    position: integer("position").notNull().default(0),
+    /** 确定性类型：string | integer | decimal | timestamp | boolean | percentage */
+    dataType: text("data_type").notNull().default(""),
+    /** measure | dimension | time | id | text | boolean | unknown */
+    semanticType: text("semantic_type").notNull().default("unknown"),
+    /**
+     * 业务角色：measure（可被聚合的度量）| dimension（可作分组依据）| none
+     *
+     * 注意：**不再有 metric 这个取值**。旧 columns.role 的 "metric" 表示
+     * 「这一列可作为度量被聚合」，与「指标（派生字段）」是两回事，已统一改名为 measure。
+     */
+    role: text("role").notNull().default("none"),
+    enabled: integer("enabled").notNull().default(1),
+    classification: text("classification").notNull().default("none"), // none | pii | sensitive | financial
+    /** 别名（保义，与字段名可互换） */
+    aliases: text("aliases").notNull().default("[]"),
+    /** 关键词（不保义，只提召回） */
+    keywords: text("keywords").notNull().default("[]"),
+    /** 标签：field_tags 的 key 列表 */
+    tags: text("tags").notNull().default("[]"),
+    createdAt: integer("created_at").notNull().default(now),
+  },
+  (t) => [uniqueIndex("fields_uq").on(t.objectId, t.key), index("fields_kind_idx").on(t.kind)],
+);
+
+/** 原生字段：数据库里真实存在的列 */
+export const nativeFields = sqliteTable(
+  "native_fields",
+  {
+    fieldId: text("field_id").primaryKey(),
+    /** 物理列名（与 fields.key 一致，这里冗余一份便于 SQL 直查） */
+    name: text("name").notNull(),
+    isPk: integer("is_pk").notNull().default(0),
+    isNullable: integer("is_nullable").notNull().default(1),
+    /** 采样统计：{ nullRatio, distinct, min, max, samples[] } */
+    stats: text("stats").notNull().default("{}"),
+    /** 源库同步来的注释（与人工维护的 comment 分开，避免互相覆盖） */
+    syncedComment: text("synced_comment").notNull().default(""),
+  },
+  (t) => [index("native_fields_name_idx").on(t.name)],
+);
+
+/**
+ * 派生字段（指标）—— 三项配置：
+ *   ① inputs   输入：引用哪些字段（必须存在于 fields 中，带别名供公式使用）
+ *   ② formula  计算逻辑：结构化可解析的表达式树（聚合写在公式里）
+ *   ③ 输出格式 由公式与输入类型**推导**，用户可覆盖
+ *
+ * 公式里只允许：输入别名 / 字段引用 / 四则运算 / 聚合函数 / 括号。
+ * **不允许**自由 SQL 片段、子查询、JOIN——否则依赖图与类型推导都无从建立。
+ */
+export const derivedFields = sqliteTable("derived_fields", {
+  fieldId: text("field_id").primaryKey(),
+  /** ① 输入：[{ alias, fieldId }]，fieldId 可指向原生字段，也可指向另一个派生字段（父子指标） */
+  inputs: text("inputs").notNull().default("[]"),
+  /** ② 计算逻辑：结构化表达式树（JSON），见 lib 里的 FormulaNode 类型 */
+  formula: text("formula").notNull().default("{}"),
+  /** 自然语言描述：给人看/给模型解释用，**不参与执行** */
+  description: text("description").notNull().default(""),
+  /** 用户覆盖的输出格式；为空表示由类型推导 */
+  formatOverride: text("format_override").notNull().default(""),
+  unit: text("unit").notNull().default(""),
+  code: text("code").notNull().default(""),
+  folder: text("folder").notNull().default(""),
+  owner: text("owner").notNull().default(""),
+  status: text("status").notNull().default("draft"), // draft | certified | deprecated
+});
+
 export const columns = sqliteTable(
   "columns",
   {

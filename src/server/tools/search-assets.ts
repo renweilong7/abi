@@ -18,6 +18,7 @@ import { datasources, objects, columns as cols, glossary, metrics, semanticTable
 import { and, eq, inArray } from "drizzle-orm";
 import { parseJson } from "@/lib/utils";
 import { tableAllowed } from "@/server/policy/access";
+import { loadFieldsOfTables, type Field } from "@/server/fields/store";
 import { buildLexicon, matchLexicon, significantTokens, splitQuestion, type LexiconEntry, type LexiconHit } from "@/server/search/lexicon";
 import { columnRuleAction } from "./policy";
 import type { ColumnRule } from "@/server/db/schema";
@@ -56,17 +57,43 @@ export type SearchAssetsOutput = {
     /** 未归一的原始分，便于 Agent 判断强弱差异 */
     rawScore: number;
   }[];
-  metrics: {
-    id: string;
-    code: string;
-    name: string;
-    description: string;
-    agg: string;
-    /** 绑定到哪张语义表（物理表名） */
-    tableName?: string;
-    score: number;
-    matchReasons: MatchReason[];
-  }[];
+  /**
+   * 指标：命中后会带出**完整口径**，模型无需再单独调 get_metric_definition。
+   *
+   * 两种形态并存（过渡期）：
+   *   - kind = "derived"：新模型，指标是派生字段，带结构化公式与输入
+   *   - 无 kind / 旧字段：历史 metrics 表的指标，只带 agg
+   */
+  metrics: (
+    | {
+        id: string;
+        kind: "derived";
+        code: string;
+        name: string;
+        key: string;
+        description: string;
+        inputs: { alias: string; fieldId: string; tableName?: string; resolvedAlias: string }[];
+        formula: unknown;
+        dataType: string;
+        format: string;
+        unit: string;
+        status: string;
+        tableName?: string;
+        score: number;
+        matchReasons: MatchReason[];
+      }
+    | {
+        id: string;
+        kind?: undefined;
+        code: string;
+        name: string;
+        description: string;
+        agg: string;
+        tableName?: string;
+        score: number;
+        matchReasons: MatchReason[];
+      }
+  )[];
   glossary: {
     id: string;
     term: string;
@@ -118,6 +145,16 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
   const allCols = visible.length ? await db.select().from(cols).where(inArray(cols.objectId, [...visibleIds])) : [];
   const enabledCols = allCols.filter((c) => c.enabled === 1);
 
+  /**
+   * 派生字段（指标）：与原生列同一批可见表。
+   *
+   * 它们是字段的子类（docs/field-entity-design.md），所以**走同一条召回通路**：
+   * 命中派生字段 = 命中它所属表的"相关列"，表级打分自然生效。
+   * 已废弃的派生字段不参与召回。
+   */
+  const derivedFieldList: Field[] = (await loadFieldsOfTables([...visibleIds]))
+    .filter((f) => f.kind === "derived" && f.enabled && f.derived?.status !== "deprecated");
+
   const tagRows = await db.select().from(fieldTags);
   const tagMap = new Map(tagRows.filter((t) => t.enabled === 1).map((t) => [t.key, t]));
 
@@ -168,10 +205,30 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
     if (c.comment) entries.push({ term: c.comment, kind: "comment", targetId: c.id, targetType: "column", weight: 0.35 });
   }
   /**
-   * 扩展：指标与业务术语进词表。
+   * 派生字段（指标）：**作为列**进词表，与原生列共用同一套打分与 matchReasons。
    *
-   * 这两类资产过去不参与匹配（见设计文档 §10 L1），于是「退货率」这种问题
-   * 只能靠字段名碰运气。它们用独立的 targetType，命中后分别落到 metrics / glossary 输出里。
+   * 这是本轮统一的核心：指标不再是一套独立的 targetType / 权重 / 输出分支，
+   * 而是字段的一种。命中它，就等于命中它所属表的列 → 表级打分自然得到加分。
+   */
+  const derivedById = new Map(derivedFieldList.map((f) => [f.id, f]));
+  for (const f of derivedFieldList) {
+    const d = f.derived;
+    entries.push({ term: f.key, kind: "name", targetId: f.id, targetType: "column", weight: 1.3 });
+    if (f.displayName) entries.push({ term: f.displayName, kind: "name", targetId: f.id, targetType: "column", weight: 1.35 });
+    if (d?.code) entries.push({ term: d.code, kind: "keyword", targetId: f.id, targetType: "column", weight: 0.9 });
+    for (const a of f.aliases) entries.push({ term: a, kind: "alias", targetId: f.id, targetType: "column", weight: 1.15 });
+    for (const k of f.keywords) entries.push({ term: k, kind: "keyword", targetId: f.id, targetType: "column", weight: 0.55 });
+    for (const key of f.tags) {
+      const t = tagMap.get(key);
+      if (!t) continue;
+      entries.push({ term: t.name, kind: "tag", targetId: f.id, targetType: "column", weight: 0.45, domain: t.domain });
+    }
+    if (d?.description) entries.push({ term: d.description, kind: "comment", targetId: f.id, targetType: "column", weight: 0.4 });
+  }
+
+  /**
+   * 旧 metrics 表（历史兼容）：过渡期内仍作为 metric 进词表，
+   * 等全部指标重建为派生字段后即可删除。
    */
   const metricById = new Map(metricList.map((m) => [m.id, m]));
   for (const m of metricList) {
@@ -229,10 +286,56 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
   /* ---------------------------------------------------------------- 列级打分 */
 
   const colById = new Map(allCols.map((c) => [c.id, c]));
+
+  /**
+   * 统一的可打分集合：原生列 + 派生字段（指标）。
+   *
+   * 派生字段被适配成「列的形状」，好让它走完全相同的打分段与表级加分：
+   *   - id / objectId / stats 语义与列一致
+   *   - 它没有采样统计，stats 为空即可
+   * 这样「指标命中不参与表排序」这个老问题在结构上就不存在了。
+   */
+  type ScorableField = {
+    id: string;
+    objectId: string;
+    name: string;
+    displayName: string;
+    semanticType: string;
+    role: string;
+    tags: string;
+    stats: string;
+    /** 派生字段专用：命中后输出到 metrics 段 */
+    derived?: Field;
+  };
+  const scorable: ScorableField[] = [
+    ...matchableCols.map((c) => ({
+      id: c.id,
+      objectId: c.objectId,
+      name: c.name,
+      displayName: c.displayName,
+      semanticType: c.semanticType,
+      role: c.role,
+      tags: c.tags,
+      stats: c.stats,
+    })),
+    // 派生字段（指标）：适配成列的形状，走完全相同的打分与表级加分
+    ...derivedFieldList.map((f) => ({
+      id: f.id,
+      objectId: f.objectId,
+      name: f.key,
+      displayName: f.displayName,
+      semanticType: f.semanticType,
+      role: f.role,
+      tags: JSON.stringify(f.tags),
+      stats: "{}",
+      derived: f,
+    })),
+  ];
+
   const columnScore = new Map<string, number>();
   const columnReasons = new Map<string, MatchReason[]>();
 
-  const sampleHits = (c: (typeof allCols)[number]): MatchReason[] => {
+  const sampleHits = (c: ScorableField): MatchReason[] => {
     const stats = parseJson<{ samples?: unknown[] }>(c.stats, {});
     const out: MatchReason[] = [];
     for (const raw of stats.samples ?? []) {
@@ -244,7 +347,7 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
     return out;
   };
 
-  for (const c of matchableCols) {
+  for (const c of scorable) {
     const reasons: MatchReason[] = [];
     let score = 0;
     let tagBonus = 0;
@@ -270,8 +373,9 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
 
   /* ---------------------------------------------------------------- 表级打分 */
 
-  const colsByObject = new Map<string, typeof allCols>();
-  for (const c of enabledCols) {
+  // 表级加分按「这张表下所有可打分字段」聚合：原生列 + 派生字段一并计入
+  const colsByObject = new Map<string, ScorableField[]>();
+  for (const c of scorable) {
     const arr = colsByObject.get(c.objectId) ?? [];
     arr.push(c);
     colsByObject.set(c.objectId, arr);
@@ -347,6 +451,56 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
   const scoreOf = (bucket: Map<string, LexiconHit[]>, id: string) =>
     (bucket.get(id) ?? []).reduce((sum, h) => sum + h.entry.weight * h.strength, 0);
 
+  /**
+   * 派生字段（指标）命中 → 输出**完整口径**。
+   *
+   * 这里把公式、输入、推导类型一起给出去，模型拿到就能直接写 SQL，
+   * 不必再单独调一次 get_metric_definition（旧设计里口径不随召回下发，是最大缺口）。
+   */
+  const derivedMetricItems = [...colHits.keys()]
+    .map((id) => {
+      const f = derivedById.get(id);
+      if (!f || !f.derived) return null;
+      const obj = visibleById.get(f.objectId);
+      const typeOfRef = (fieldId: string) => {
+        const alias = f.derived!.inputs.find((i) => i.fieldId === fieldId)?.alias;
+        return alias ?? "(未命名)";
+      };
+      return {
+        id: f.id,
+        kind: "derived" as const,
+        code: f.derived.code || f.key,
+        name: f.displayName || f.key,
+        key: f.key,
+        description: f.derived.description,
+        /** 输入：公式里引用到的字段（别名 → 真实字段） */
+        inputs: f.derived.inputs.map((i) => ({
+          alias: i.alias,
+          fieldId: i.fieldId,
+          /** 跨表时这里会指向别的表，模型据此决定是否 JOIN */
+          tableName: (() => {
+            const inputField = derivedFieldList.find((x) => x.id === i.fieldId);
+            const inputObj = inputField ? visibleById.get(inputField.objectId) : undefined;
+            return inputObj?.name;
+          })(),
+          resolvedAlias: typeOfRef(i.fieldId),
+        })),
+        /** 结构化公式（可直接展开成 SQL） */
+        formula: f.derived.formula,
+        /** 输出类型与格式：由公式推导，用户可覆盖 */
+        dataType: f.dataType,
+        format: f.derived.formatOverride || (f.dataType === "percentage" ? "percent" : f.dataType === "integer" ? "integer" : "number"),
+        unit: f.derived.unit,
+        status: f.derived.status,
+        tableName: obj?.name,
+        score: Number(scoreOf(colHits, id).toFixed(3)),
+        matchReasons: dedupeReasons((columnReasons.get(id) ?? [])),
+      };
+    })
+    .filter((x): x is NonNullable<typeof x> => Boolean(x))
+    .sort((a, b) => b.score - a.score)
+    .slice(0, topK);
+
   const metricItems = [...metricHits.keys()]
     .map((id) => {
       const m = metricById.get(id);
@@ -388,7 +542,8 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
     .sort((a, b) => b.score - a.score)
     .slice(0, topK);
 
-  return { tables, metrics: metricItems, glossary: glossaryItems, unmatchedTokens };
+  // 派生字段（新）排在前，旧 metrics 表（历史兼容）排在后
+  return { tables, metrics: [...derivedMetricItems, ...metricItems], glossary: glossaryItems, unmatchedTokens };
 }
 
 /* ------------------------------------------------------------------ 辅助 */

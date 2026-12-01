@@ -117,6 +117,48 @@ export const DDL: string[] = [
     tags TEXT NOT NULL DEFAULT '[]'
   )`,
   `CREATE UNIQUE INDEX IF NOT EXISTS columns_uq ON columns(object_id, name)`,
+  /* ---- 统一字段实体（见 docs/field-entity-design.md）—— 原生列与指标的共同父实体 ---- */
+  `CREATE TABLE IF NOT EXISTS fields (
+    id TEXT PRIMARY KEY,
+    object_id TEXT NOT NULL,
+    key TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'native',
+    display_name TEXT NOT NULL DEFAULT '',
+    comment TEXT NOT NULL DEFAULT '',
+    position INTEGER NOT NULL DEFAULT 0,
+    data_type TEXT NOT NULL DEFAULT '',
+    semantic_type TEXT NOT NULL DEFAULT 'unknown',
+    role TEXT NOT NULL DEFAULT 'none',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    classification TEXT NOT NULL DEFAULT 'none',
+    aliases TEXT NOT NULL DEFAULT '[]',
+    keywords TEXT NOT NULL DEFAULT '[]',
+    tags TEXT NOT NULL DEFAULT '[]',
+    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS fields_uq ON fields(object_id, key)`,
+  `CREATE INDEX IF NOT EXISTS fields_kind_idx ON fields(kind)`,
+  `CREATE TABLE IF NOT EXISTS native_fields (
+    field_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    is_pk INTEGER NOT NULL DEFAULT 0,
+    is_nullable INTEGER NOT NULL DEFAULT 1,
+    stats TEXT NOT NULL DEFAULT '{}',
+    synced_comment TEXT NOT NULL DEFAULT ''
+  )`,
+  `CREATE INDEX IF NOT EXISTS native_fields_name_idx ON native_fields(name)`,
+  `CREATE TABLE IF NOT EXISTS derived_fields (
+    field_id TEXT PRIMARY KEY,
+    inputs TEXT NOT NULL DEFAULT '[]',
+    formula TEXT NOT NULL DEFAULT '{}',
+    description TEXT NOT NULL DEFAULT '',
+    format_override TEXT NOT NULL DEFAULT '',
+    unit TEXT NOT NULL DEFAULT '',
+    code TEXT NOT NULL DEFAULT '',
+    folder TEXT NOT NULL DEFAULT '',
+    owner TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'draft'
+  )`,
   `CREATE TABLE IF NOT EXISTS glossary (
     id TEXT PRIMARY KEY,
     term TEXT NOT NULL UNIQUE,

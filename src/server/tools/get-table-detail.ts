@@ -114,8 +114,8 @@ export async function getTableDetail(input: GetTableDetailInput, ctx: ToolContex
   const order: Record<string, number> = { time: 0, measure: 1, id: 2, text: 3, boolean: 4, unknown: 5 };
   shownColumns.sort((a, b) => {
     if (a.isPk !== b.isPk) return a.isPk ? -1 : 1;
-    const ra = a.role === "metric" ? 0 : a.role === "dimension" ? 1 : 2;
-    const rb = b.role === "metric" ? 0 : b.role === "dimension" ? 1 : 2;
+    const ra = a.role === "measure" ? 0 : a.role === "dimension" ? 1 : 2;
+    const rb = b.role === "measure" ? 0 : b.role === "dimension" ? 1 : 2;
     if (ra !== rb) return ra - rb;
     return (order[a.semanticType] ?? 9) - (order[b.semanticType] ?? 9);
   });
