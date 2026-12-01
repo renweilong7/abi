@@ -3,8 +3,8 @@
  * 背景：ClickHouse 连接 database 为空、表在 pd_shanxi 库，裸表名会被解析到 default 并报错。
  */
 import assert from "node:assert/strict";
-import { buildSchemaIndex, qualifyTableRefs } from "../src/server/semantic/qualify-tables";
-import { guardSql } from "../src/server/semantic/guard";
+import { buildSchemaIndex, qualifyTableRefs } from "../src/server/sql/qualify";
+import { guardSql } from "../src/server/sql/guard";
 
 let passed = 0, failed = 0;
 function test(name: string, fn: () => void) {

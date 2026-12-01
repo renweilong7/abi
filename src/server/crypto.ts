@@ -1,8 +1,26 @@
 import { createHash, randomBytes, scryptSync, timingSafeEqual, createCipheriv, createDecipheriv } from "node:crypto";
 
-/** 密钥：ABI_SECRET，未配置时使用开发默认值（生产部署务必设置） */
+/**
+ * 密钥：ABI_SECRET
+ *
+ * 生产环境（NODE_ENV=production）**必须**显式配置：缺失时直接抛错，而不是回落到一个
+ * 写在源码里的默认值——那个默认值是公开的，等于所有数据源密码、API Key 与登录会话
+ * 都能被任何人离线解出来。
+ *
+ * 开发环境保留默认值，避免本地 `npm run dev` 前还要先配环境变量。
+ */
+const DEV_SECRET = "abi-dev-secret-change-me-in-production";
+
 export function secret(): string {
-  return process.env.ABI_SECRET ?? "abi-dev-secret-change-me-in-production";
+  const configured = process.env.ABI_SECRET?.trim();
+  if (configured) return configured;
+  if (process.env.NODE_ENV === "production") {
+    throw new Error(
+      "生产环境必须设置 ABI_SECRET（用于加密数据源密码 / 模型 API Key 与签名登录会话）。" +
+        "请生成一段足够长的随机字符串，例如：openssl rand -base64 48",
+    );
+  }
+  return DEV_SECRET;
 }
 
 function keyOf(salt: string): Buffer {

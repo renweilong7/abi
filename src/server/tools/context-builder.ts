@@ -1,10 +1,10 @@
 /**
  * 工具上下文的构造。
  *
- * 三个入口共用同一份构造逻辑：
+ * 两个入口共用同一份构造逻辑：
  *   - MCP Server（外部 Agent 经 /api/mcp 接入）
- *   - ABI 内置 Agent SDK（/api/agent）
- *   - 评测脚本（直接调用工具函数）
+ *   - ABI 内置 Agent（/api/conversations/turn → runTask）
+ * 评测脚本也直接复用本模块。
  *
  * 这里不做鉴权：调用方已经拿到了 SessionUser（MCP 走 Bearer token，内置走会话 Cookie），
  * 本模块只负责「把用户变成可用的工具上下文」。

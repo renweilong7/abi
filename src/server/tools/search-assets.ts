@@ -18,7 +18,7 @@ import { datasources, objects, columns as cols, glossary, metrics, semanticTable
 import { and, eq, inArray } from "drizzle-orm";
 import { parseJson } from "@/lib/utils";
 import { tableAllowed } from "@/server/policy/access";
-import { buildLexicon, matchLexicon, significantTokens, splitQuestion, type LexiconEntry, type LexiconHit } from "@/server/semantic/lexicon";
+import { buildLexicon, matchLexicon, significantTokens, splitQuestion, type LexiconEntry, type LexiconHit } from "@/server/search/lexicon";
 import { columnRuleAction } from "./policy";
 import type { ColumnRule } from "@/server/db/schema";
 import type { MatchReason, ToolContext } from "./context";

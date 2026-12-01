@@ -5,7 +5,7 @@
  *   - 条件的解析 / 校验 / 求值
  *   - SQL 改写：子查询、CTE、JOIN、自关联、UNION、多种方言、幂等
  *   - 宽表引擎把条件下推到源表
- *   - prompt 里的硬约束说明
+ *   - 默认筛选与行级规则的叠加组合
  */
 import assert from "node:assert/strict";
 import {
@@ -27,9 +27,6 @@ import {
   applyRowRules,
   type DefaultFilterSpec,
 } from "../src/server/policy/scope";
-import { buildWideSql } from "../src/server/semantic/wide-plan/sql";
-import { buildSystemPrompt } from "../src/server/semantic/prompt";
-import type { RetrievedContext } from "../src/server/semantic/retrieve";
 
 let passed = 0;
 let failed = 0;
@@ -308,107 +305,6 @@ test("外层投影 + 已注入子查询：外层不应再被重复包装", () =>
 });
 
 /* ------------------------------------------------------------------ 宽表 */
-
-console.log("\n[默认筛选：宽表引擎下推到源表]");
-test("宽表 CTE 里每张源表都带上了自己的默认筛选", () => {
-  const built = buildWideSql(
-    {
-      plan: {
-        base: "o",
-        refs: [
-          { ref: "o", table: "fact_orders", columns: ["id", "customer_id"] },
-          { ref: "c", table: "dim_customer", columns: ["name"] },
-        ],
-      },
-      steps: [
-        {
-          edge: {
-            id: "e",
-            leftTable: "fact_orders",
-            leftColumns: ["customer_id"],
-            rightTable: "dim_customer",
-            rightColumns: ["id"],
-            conditions: [],
-            joinType: "left",
-            cardinality: "many_to_one",
-          },
-          fromTable: "fact_orders",
-          toTable: "dim_customer",
-          manyToOne: true,
-          fromRef: "o",
-          toRef: "c",
-        },
-      ],
-      bridges: [],
-      defaultFilters: new Map<string, PredicateGroup>([
-        ["fact_orders", { items: [p("status", "=", ["paid"])] }],
-        ["dim_customer", { items: [num("deleted", "=", ["0"])] }],
-      ]),
-    },
-    "postgres",
-  );
-  assert.match(built.sql, /FROM \(SELECT \* FROM "fact_orders" WHERE \("status" = 'paid'\)\) o/);
-  // 数字字面量不加引号（deleted = 0）
-  assert.match(built.sql, /JOIN \(SELECT \* FROM "dim_customer" WHERE \("deleted" = 0\)\) c/);
-  // 主体查询固定是 SELECT * FROM w，所以筛选只能在源表层 —— 这正是这里要保证的
-  assert.match(built.sql, /^WITH w AS \(/);
-});
-
-/* ------------------------------------------------------------------ Prompt */
-
-console.log("\n[默认筛选：进入提示词]");
-const ctx: RetrievedContext = {
-  datasourceId: "ds",
-  datasourceName: "演示库",
-  dialect: "postgres",
-  tables: [
-    {
-      id: "o1",
-      datasourceId: "ds",
-      schema: "dw",
-      name: "fact_orders",
-      displayName: "",
-      comment: "",
-      domain: "",
-      certified: false,
-      columns: [
-        {
-          name: "status",
-          dataType: "text",
-          semanticType: "text",
-          role: "dimension",
-          displayName: "",
-          comment: "",
-          aliases: [],
-          keywords: [],
-          tags: [],
-          score: 1,
-          matchedBy: [],
-        },
-      ],
-      score: 3,
-      matchedBy: [],
-    },
-  ],
-  notes: [],
-  confidence: "high",
-  unmatchedTokens: [],
-};
-
-test("命中候选表时写进系统提示词，并标明是硬约束", () => {
-  const prompt = buildSystemPrompt(ctx, "postgres", index);
-  assert.match(prompt, /表级默认筛选（硬约束/);
-  assert.match(prompt, /dw\.fact_orders/);
-  assert.match(prompt, /"status" = 'paid'/);
-});
-test("候选表没有默认筛选时不出现该段", () => {
-  const other = buildDefaultFilterIndex([{ schema: "dw", name: "unrelated", predicates: [p("x", "=", ["1"])] }]);
-  const prompt = buildSystemPrompt(ctx, "postgres", other);
-  assert.doesNotMatch(prompt, /表级默认筛选/);
-});
-test("未传筛选项时提示词与旧版一致（不受影响）", () => {
-  assert.doesNotMatch(buildSystemPrompt(ctx, "postgres"), /表级默认筛选/);
-});
 
 console.log(`\n${failed === 0 ? "全部通过" : "存在失败"}：${passed} passed, ${failed} failed\n`);
 process.exit(failed === 0 ? 0 : 1);

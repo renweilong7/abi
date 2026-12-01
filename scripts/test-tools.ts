@@ -23,8 +23,8 @@ import { listDatasourcesInput } from "../src/server/tools/list-datasources";
 import { searchAssetsInput } from "../src/server/tools/search-assets";
 import { executeSqlInput } from "../src/server/tools/execute-sql";
 import { getRun, saveRun } from "../src/server/tools/result-cache";
-import { fixChineseIdentifiers } from "../src/server/semantic/sql-fixup";
-import { guardSql } from "../src/server/semantic/guard";
+import { fixChineseIdentifiers } from "../src/server/sql/fixup";
+import { guardSql } from "../src/server/sql/guard";
 import type { SessionUser } from "../src/server/auth";
 
 let passed = 0;

@@ -173,9 +173,8 @@ function parseStats(raw: string): ColumnStats | null {
 /**
  * 方言相关的 SQL 编写提示。
  *
- * 与 `semantic/prompt.ts` 里的 `dialectHints` 同源（那边是 prompt 专用、含「表名只写裸名」这类
- * 与旧管线耦合的叮嘱）。这里改成面向**外部 Agent** 的版本：直接说清标识符引号、日期截断、
- * 百分比写法，这些是写错频率最高的三处。
+ * 面向**外部 Agent** 的版本：直接说清标识符引号、日期截断、百分比写法，
+ * 这三处是写错频率最高的地方。
  */
 export function dialectHints(dialect: Dialect): string {
   switch (dialect) {

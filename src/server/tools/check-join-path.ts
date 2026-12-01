@@ -16,9 +16,9 @@ import { and, eq, inArray } from "drizzle-orm";
 import { tableAllowed } from "@/server/policy/access";
 import { parseCols } from "@/server/govern/relation-cols";
 import { onCondition, parseConditions } from "@/server/govern/relation-conditions";
-import { assemble, detectFanout, type PathStep } from "@/server/semantic/wide-plan/graph";
-import { planLookups, type LookupEdge } from "@/server/semantic/wide-plan/lookup";
-import type { GraphEdge, WideFailCode, WidePlan } from "@/server/semantic/wide-plan/ir";
+import { assemble, detectFanout, type PathStep } from "@/server/graph/graph";
+import { planLookups, type LookupEdge } from "@/server/graph/lookup";
+import type { GraphEdge, WideFailCode, WidePlan } from "@/server/graph/ir";
 import { parseJson } from "@/lib/utils";
 import { ToolError, type ToolContext } from "./context";
 

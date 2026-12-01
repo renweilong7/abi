@@ -1,9 +1,9 @@
 /**
  * 工具层共用的权限判定。
  *
- * 与 semantic/retrieve.ts 里的实现保持**同一口径**：表级看 grant，列级看 columnRules
- * （deny 不可见 / mask 脱敏）。这里抽出来是因为多个工具（T2/T3/T7）都要用，
- * 各处自己拼正则很容易出现「检索时看得到、详情时看不到」的不一致。
+ * 口径：表级看 grant，列级看 columnRules（deny 不可见 / mask 脱敏）。
+ * 这里抽出来是因为多个工具（T2/T3/T7）都要用，各处自己拼正则很容易出现
+ * 「检索时看得到、详情时看不到」的不一致。
  */
 import type { ColumnRule, RowRule } from "@/server/db/schema";
 import type { EffectiveScope } from "@/server/policy/scope";

@@ -11,7 +11,7 @@ import { applyRowRules, buildDefaultFilterIndex } from "@/server/policy/scope";
 import { loadDefaultFilters, normalizeDefaultFilter } from "@/server/govern/default-filter";
 import { checkPredicates, conditionTreeSql, groupSize, parseConditionTree, type PredicateGroup } from "@/server/govern/predicate";
 import { logAudit } from "@/server/audit";
-import { guardSql } from "@/server/semantic/guard";
+import { guardSql } from "@/server/sql/guard";
 import { classifyColumn, guessColumnRole, guessSemanticType } from "@/server/govern/profile";
 
 /** 表详情 + 字段 + 关联治理资产 + 样例数据 */

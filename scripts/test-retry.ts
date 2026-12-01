@@ -2,7 +2,7 @@
  * 执行失败重试的判定单测：npx tsx scripts/test-retry.ts
  */
 import assert from "node:assert/strict";
-import { shouldRetryExecution } from "../src/server/semantic/sql-retry";
+import { shouldRetryExecution } from "../src/server/sql/retry";
 
 let passed = 0, failed = 0;
 function test(name: string, fn: () => void) {
