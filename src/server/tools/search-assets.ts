@@ -77,6 +77,8 @@ export type SearchAssetsOutput = {
     unit: string;
     status: string;
     tableName?: string;
+    /** 跨表指标涉及的全部表 */
+    tableNames: string[];
     score: number;
     matchReasons: MatchReason[];
   }[];
@@ -133,8 +135,10 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
    * 命中派生字段 = 命中它所属表的"相关列"，表级打分自然生效。
    * 已废弃的派生字段不参与召回。
    */
-  const derivedFieldList: Field[] = (await loadFieldsOfTables([...visibleIds]))
-    .filter((f) => f.kind === "derived" && f.enabled && f.derived?.status !== "deprecated");
+  const allFieldList: Field[] = await loadFieldsOfTables([...visibleIds]);
+  const derivedFieldList = allFieldList.filter((f) => f.kind === "derived" && f.enabled && f.derived?.status !== "deprecated");
+  /** 字段 id → 字段（含原生），用于解析指标的输入来自哪张表 */
+  const fieldById = new Map(allFieldList.map((f) => [f.id, f]));
 
   const tagRows = await db.select().from(fieldTags);
   const tagMap = new Map(tagRows.filter((t) => t.enabled === 1).map((t) => [t.key, t]));
@@ -256,9 +260,25 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
    *   - 它没有采样统计，stats 为空即可
    * 这样「指标命中不参与表排序」这个老问题在结构上就不存在了。
    */
+  /**
+   * 指标涉及哪些表：指标不归属单张表，它的"归属"由输入的字段决定。
+   * 命中指标时，涉及的**每一张表**都应获得加分（跨表指标两边都算相关）。
+   */
+  const derivedTables = new Map<string, string[]>();
+  for (const f of derivedFieldList) {
+    const objs = new Set<string>();
+    for (const inp of f.derived?.inputs ?? []) {
+      const src = fieldById.get(inp.fieldId);
+      if (src?.objectId) objs.add(src.objectId);
+    }
+    derivedTables.set(f.id, [...objs]);
+  }
+
   type ScorableField = {
     id: string;
     objectId: string;
+    /** 指标可能跨表：命中后这些表都该加分（原生字段只有它自己那张表） */
+    bonusObjectIds: string[];
     name: string;
     displayName: string;
     semanticType: string;
@@ -272,6 +292,7 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
     ...matchableCols.map((c) => ({
       id: c.id,
       objectId: c.objectId,
+      bonusObjectIds: [c.objectId],
       name: c.name,
       displayName: c.displayName,
       semanticType: c.semanticType,
@@ -282,7 +303,8 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
     // 派生字段（指标）：适配成列的形状，走完全相同的打分与表级加分
     ...derivedFieldList.map((f) => ({
       id: f.id,
-      objectId: f.objectId,
+      objectId: f.objectId ?? "",
+      bonusObjectIds: [...new Set(derivedTables.get(f.id) ?? [])],
       name: f.key,
       displayName: f.displayName,
       semanticType: f.semanticType,
@@ -337,9 +359,12 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
   // 表级加分按「这张表下所有可打分字段」聚合：原生列 + 派生字段一并计入
   const colsByObject = new Map<string, ScorableField[]>();
   for (const c of scorable) {
-    const arr = colsByObject.get(c.objectId) ?? [];
-    arr.push(c);
-    colsByObject.set(c.objectId, arr);
+    // 一个指标可能给多张表加分
+    for (const oid of c.bonusObjectIds) {
+      const arr = colsByObject.get(oid) ?? [];
+      if (!arr.some((x) => x.id === c.id)) arr.push(c);
+      colsByObject.set(oid, arr);
+    }
   }
 
   const tableScored = visible.map((o) => {
@@ -422,7 +447,7 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
     .map((id) => {
       const f = derivedById.get(id);
       if (!f || !f.derived) return null;
-      const obj = visibleById.get(f.objectId);
+      const involved = (derivedTables.get(f.id) ?? []).map((oid) => visibleById.get(oid)?.name).filter(Boolean) as string[];
       const typeOfRef = (fieldId: string) => {
         const alias = f.derived!.inputs.find((i) => i.fieldId === fieldId)?.alias;
         return alias ?? "(未命名)";
@@ -440,8 +465,8 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
           fieldId: i.fieldId,
           /** 跨表时这里会指向别的表，模型据此决定是否 JOIN */
           tableName: (() => {
-            const inputField = derivedFieldList.find((x) => x.id === i.fieldId);
-            const inputObj = inputField ? visibleById.get(inputField.objectId) : undefined;
+            const inputField = fieldById.get(i.fieldId);
+            const inputObj = inputField?.objectId ? visibleById.get(inputField.objectId) : undefined;
             return inputObj?.name;
           })(),
           resolvedAlias: typeOfRef(i.fieldId),
@@ -453,7 +478,9 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
         format: f.derived.formatOverride || (f.dataType === "percentage" ? "percent" : f.dataType === "integer" ? "integer" : "number"),
         unit: f.derived.unit,
         status: f.derived.status,
-        tableName: obj?.name,
+        tableName: involved[0],
+        /** 跨表指标涉及的全部表 */
+        tableNames: involved,
         score: Number(scoreOf(colHits, id).toFixed(3)),
         matchReasons: dedupeReasons((columnReasons.get(id) ?? [])),
       };

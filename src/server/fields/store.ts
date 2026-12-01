@@ -7,7 +7,7 @@
  *
  * 设计依据：docs/field-entity-design.md
  */
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import { db } from "@/server/db";
 import { columns, fields, nativeFields, derivedFields, metrics } from "@/server/db/schema";
 import {
@@ -36,7 +36,8 @@ export type DerivedSpec = {
 
 export type Field = {
   id: string;
-  objectId: string;
+  /** 原生字段：所在表；派生字段（指标）：null（它是一组字段的组合，不归属单张表） */
+  objectId: string | null;
   key: string;
   kind: FieldKind;
   displayName: string;
@@ -142,7 +143,31 @@ export async function loadFieldsOfTable(objectId: string): Promise<Field[]> {
 /** 批量读多张表的字段（召回用） */
 export async function loadFieldsOfTables(objectIds: string[]): Promise<Field[]> {
   if (objectIds.length === 0) return [];
-  const rows = await db.select().from(fields).where(inArray(fields.objectId, objectIds));
+  let rows = await db.select().from(fields).where(inArray(fields.objectId, objectIds));
+  /**
+   * 派生字段（指标）不归属单张表（objectId 为 null），但它的输入一定落在某些表上。
+   * 只把「输入涉及本批表」的指标带回来——不能把所有指标都塞给每张表，
+   * 否则任意问题都会命中全部指标。
+   */
+  const tableless = await db.select().from(fields).where(and(eq(fields.kind, "derived"), isNull(fields.objectId)));
+  if (tableless.length) {
+    const allowed = new Set(objectIds);
+    const ids = tableless.map((f) => f.id);
+    const dRows = await db.select().from(derivedFields).where(inArray(derivedFields.fieldId, ids));
+    const inputsOf = new Map<string, string[]>();
+    for (const d of dRows) {
+      const parsed = parse<{ fieldId?: string }[]>(d.inputs, []);
+      inputsOf.set(d.fieldId, parsed.map((i) => i.fieldId).filter(Boolean) as string[]);
+    }
+    // 递归展开到原生字段，判断它的输入是否落在本批表里
+    const related: typeof tableless = [];
+    for (const f of tableless) {
+      const sub = await resolveNativeInputs(f.id);
+      if (sub.natives.some((n) => n.objectId && allowed.has(n.objectId))) related.push(f);
+    }
+    void inputsOf;
+    rows = [...rows, ...related];
+  }
   if (rows.length === 0) return [];
   const ids = rows.map((r) => r.id);
   const nativeRows = await db.select().from(nativeFields).where(inArray(nativeFields.fieldId, ids));
@@ -221,7 +246,6 @@ export function deriveFieldType(field: Field, inputsByAlias: Map<string, Field>)
 /* ------------------------------------------------------------------ 写入 */
 
 export type DerivedDraft = {
-  objectId: string;
   key: string;
   displayName: string;
   comment: string;
@@ -237,7 +261,7 @@ export type DerivedDraft = {
  *   2) 不形成循环依赖
  *   3) key 在表内唯一
  */
-export async function createDerivedField(draft: DerivedDraft): Promise<{ id: string; type: FieldType }> {
+export async function createDerivedField(draft: DerivedDraft): Promise<{ id: string; type: FieldType; involvedTables: string[] }> {
   const issues = validateFormula(draft.derived.formula, draft.derived.inputs);
   if (issues.length) throw new Error(`公式不合法：${issues.map((i) => i.message).join("；")}`);
 
@@ -269,7 +293,8 @@ export async function createDerivedField(draft: DerivedDraft): Promise<{ id: str
   const position = 10000 + Math.floor(Math.random() * 90000);
   await db.insert(fields).values({
     id,
-    objectId: draft.objectId,
+    // 指标不归属单张表：它是一组字段的组合（跨表时表之间平等）
+    objectId: null,
     key: draft.key,
     kind: "derived",
     displayName: draft.displayName,
@@ -296,7 +321,9 @@ export async function createDerivedField(draft: DerivedDraft): Promise<{ id: str
     owner: draft.derived.owner,
     status: draft.derived.status,
   });
-  return { id, type };
+  // 这个指标涉及哪些表（决定问数时是否需要 JOIN）
+  const involvedTables = [...new Set([...inputs.values()].map((f) => f.objectId).filter(Boolean))] as string[];
+  return { id, type, involvedTables };
 }
 
 /** 建立「派生字段 → 它引用的字段」依赖图，用于循环检测 */

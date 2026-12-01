@@ -120,7 +120,7 @@ export const DDL: string[] = [
   /* ---- 统一字段实体（见 docs/field-entity-design.md）—— 原生列与指标的共同父实体 ---- */
   `CREATE TABLE IF NOT EXISTS fields (
     id TEXT PRIMARY KEY,
-    object_id TEXT NOT NULL,
+    object_id TEXT,
     key TEXT NOT NULL,
     kind TEXT NOT NULL DEFAULT 'native',
     display_name TEXT NOT NULL DEFAULT '',
@@ -136,7 +136,8 @@ export const DDL: string[] = [
     tags TEXT NOT NULL DEFAULT '[]',
     created_at INTEGER NOT NULL DEFAULT (unixepoch())
   )`,
-  `CREATE UNIQUE INDEX IF NOT EXISTS fields_uq ON fields(object_id, key)`,
+  // 原生字段在同表内 key 唯一；派生字段不归属表，不参与该约束
+  `CREATE UNIQUE INDEX IF NOT EXISTS fields_uq ON fields(object_id, key) WHERE object_id IS NOT NULL`,
   `CREATE INDEX IF NOT EXISTS fields_kind_idx ON fields(kind)`,
   `CREATE TABLE IF NOT EXISTS native_fields (
     field_id TEXT PRIMARY KEY,

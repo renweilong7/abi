@@ -19,14 +19,23 @@ import { api, useToast } from "@/components/ui/toast";
 
 type InputSpec = { alias: string; fieldId: string };
 
-type Candidate = {
+type FieldOption = {
   id: string;
   key: string;
   displayName: string;
   kind: "native" | "derived";
   dataType: string;
   role: string;
-  comment: string;
+};
+
+type TableOption = {
+  objectId: string;
+  schemaName: string;
+  name: string;
+  displayName: string;
+  datasourceId: string;
+  datasourceName: string;
+  fields: FieldOption[];
 };
 
 type FormulaKind = "agg" | "binary";
@@ -68,20 +77,23 @@ const TYPE_LABEL: Record<string, string> = {
 
 export function DerivedFieldModal({
   open,
-  objectId,
-  objectName,
+  datasourceId,
   onClose,
   onSaved,
 }: {
   open: boolean;
-  objectId: string;
-  objectName: string;
+  /** 可选：限定只在某个数据源里选表 */
+  datasourceId?: string;
   onClose: () => void;
   onSaved: () => void;
 }) {
   const toast = useToast();
-  const [candidates, setCandidates] = useState<Candidate[]>([]);
+  const [tables, setTables] = useState<TableOption[]>([]);
   const [loading, setLoading] = useState(false);
+  /** 每个输入所属表（用于展示与确定归属表） */
+  const [inputTable, setInputTable] = useState<Record<string, string>>({});
+  /** ① 输入 的「当前选中的表」 */
+  const [pickedTableId, setPickedTableId] = useState("");
   const [saving, setSaving] = useState(false);
 
   const [key, setKey] = useState("");
@@ -100,11 +112,12 @@ export function DerivedFieldModal({
   const [issue, setIssue] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!open || !objectId) return;
+    if (!open) return;
     setLoading(true);
-    api<{ items: Candidate[] }>(`/api/fields?objectId=${objectId}&forInput=1`)
-      .then((r) => setCandidates(r.items))
-      .catch(() => setCandidates([]))
+    const q = datasourceId ? `&datasourceId=${datasourceId}` : "";
+    api<{ items: TableOption[] }>(`/api/fields?mode=inputTables${q}`)
+      .then((r) => setTables(r.items))
+      .catch(() => setTables([]))
       .finally(() => setLoading(false));
     // 重置表单
     setKey("");
@@ -117,18 +130,34 @@ export function DerivedFieldModal({
     setFormatOverride("");
     setInputs([]);
     setFormula({ kind: "agg", fn: "sum", alias: "" });
+    setInputTable({});
+    setPickedTableId("");
     setPreview(null);
     setIssue(null);
-  }, [open, objectId]);
+  }, [open, datasourceId]);
 
-  /** 把手填的输入别名补进 inputs（用户选字段时自动生成别名） */
-  function addInput(c: Candidate) {
-    const base = c.key.replace(/[^A-Za-z0-9_]/g, "_");
-    let alias = base || "x";
+  /**
+   * 选中一个字段后自动生成别名并加入输入。
+   *
+   * 别名必须全局唯一：跨表时两张表很可能都有 `status` / `bd_delete` 这类同名列，
+   * 直接用列名会撞车（服务端会以"输入别名重复"拒绝）。
+   * 规则：第一个输入直接用列名（单表最常见的场景读起来最顺）；
+   *       后续如果撞名，用「列名_表名」区分，便于在公式里辨认来源。
+   */
+  function addInput(c: FieldOption, tableName: string) {
+    const base = c.key.replace(/[^A-Za-z0-9_]/g, "_") || "x";
+    const free = (a: string) => !inputs.some((x) => x.alias.toLowerCase() === a.toLowerCase());
+    let alias = base;
+    if (!free(alias)) {
+      const suffix = tableName.replace(/[^A-Za-z0-9_]/g, "_").replace(/_+/g, "_").replace(/^_|_$/g, "").slice(0, 20);
+      alias = suffix ? `${base}_${suffix}` : base;
+    }
     let i = 2;
-    while (inputs.some((x) => x.alias === alias)) alias = `${base}${i++}`;
+    while (!free(alias)) alias = `${base}_${i++}`;
     setInputs([...inputs, { alias, fieldId: c.id }]);
+    setInputTable((m) => ({ ...m, [c.id]: tableName }));
   }
+
   function removeInput(idx: number) {
     setInputs(inputs.filter((_, i) => i !== idx));
   }
@@ -173,7 +202,6 @@ export function DerivedFieldModal({
       await api("/api/fields", {
         method: "POST",
         body: JSON.stringify({
-          objectId,
           key: key.trim(),
           displayName: displayName.trim(),
           comment: "",
@@ -200,18 +228,18 @@ export function DerivedFieldModal({
     }
   }
 
-  const aliasOptions = useMemo(
-    () => inputs.map((i) => ({ value: i.alias, label: `${i.alias}（${candidates.find((c) => c.id === i.fieldId)?.displayName ?? ""}）` })),
-    [inputs, candidates],
-  );
+  const aliasOptions = useMemo(() => {
+    const all = tables.flatMap((t) => t.fields);
+    return inputs.map((i) => ({ value: i.alias, label: `${i.alias}（${all.find((c) => c.id === i.fieldId)?.displayName ?? ""}）` }));
+  }, [inputs, tables]);
 
   return (
     <Modal
       open={open}
       onClose={onClose}
       size="lg"
-      title={`新增指标 · ${objectName}`}
-      description="指标是「派生字段」：由本表已有字段计算得出，可参与检索召回与问数。"
+      title="新增指标"
+      description="指标是「派生字段」：由已有字段计算得出。可以选 A 表的列和 B 表的列作为输入，指标本身不归属任何单张表。"
       footer={
         <>
           <button type="button" className="btn-secondary" onClick={onClose}>
@@ -243,22 +271,22 @@ export function DerivedFieldModal({
           </Field>
         </div>
 
-        {/* ① 输入 */}
+        {/* ① 输入：表 → 字段 两级选择 */}
         <section className="rounded-xl border border-slate-200 p-3.5">
-          <div className="mb-2 flex items-center justify-between">
-            <div>
-              <h3 className="text-[13px] font-semibold text-slate-800">① 输入</h3>
-              <p className="text-[11.5px] text-slate-500">从本表已有字段中选取。别名是公式里引用它的名字。</p>
-            </div>
-          </div>
+          <h3 className="text-[13px] font-semibold text-slate-800">① 输入</h3>
+          <p className="mb-2 text-[11.5px] text-slate-500">
+            先选表、再选字段。别名是公式里引用它的名字；指标可以引用其他表的字段。
+          </p>
           {inputs.length > 0 && (
             <ul className="mb-2 space-y-1.5">
               {inputs.map((inp, idx) => {
-                const c = candidates.find((x) => x.id === inp.fieldId);
+                const c = tables.flatMap((t) => t.fields).find((x) => x.id === inp.fieldId);
                 return (
-                  <li key={idx} className="flex items-center gap-2 rounded-lg bg-slate-50 px-2.5 py-1.5 text-[12px]">
+                  <li key={idx} className="flex flex-wrap items-center gap-2 rounded-lg bg-slate-50 px-2.5 py-1.5 text-[12px]">
                     <code className="rounded bg-white px-1.5 py-0.5 font-mono text-brand-700">{inp.alias}</code>
                     <span className="text-slate-400">←</span>
+                    <span className="text-slate-500">{inputTable[inp.fieldId] ?? "—"}</span>
+                    <span className="text-slate-300">.</span>
                     <span className="font-mono text-slate-700">{c?.key}</span>
                     {c?.kind === "derived" && <span className="rounded bg-amber-100 px-1 text-[10px] text-amber-700">指标</span>}
                     <span className="text-slate-400">{TYPE_LABEL[c?.dataType ?? ""] ?? c?.dataType}</span>
@@ -270,22 +298,43 @@ export function DerivedFieldModal({
               })}
             </ul>
           )}
-          <Select
-            value=""
-            onChange={(v) => {
-              const c = candidates.find((x) => x.id === v);
-              if (c) addInput(c);
-            }}
-            searchable
-            placeholder={loading ? "加载字段…" : candidates.length ? "添加一个输入字段" : "本表没有可用字段"}
-            options={candidates
-              .filter((c) => !inputs.some((i) => i.fieldId === c.id))
-              .map((c) => ({
-                value: c.id,
-                label: `${c.displayName || c.key}${c.kind === "derived" ? "（指标）" : ""}`,
-                hint: `${c.key} · ${TYPE_LABEL[c.dataType] ?? c.dataType}`,
+          {/* 两级选择：表下拉 → 字段下拉 */}
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            <Select
+              value={pickedTableId}
+              onChange={(v) => setPickedTableId(v)}
+              searchable
+              placeholder={loading ? "加载表…" : tables.length ? "① 选择表" : "没有可用的表"}
+              options={tables.map((t) => ({
+                value: t.objectId,
+                label: t.displayName || t.name,
+                hint: `${t.datasourceName} · ${t.name}`,
               }))}
-          />
+            />
+            <Select
+              value=""
+              onChange={(v) => {
+                const t = tables.find((x) => x.objectId === pickedTableId);
+                const f = t?.fields.find((x) => x.id === v);
+                if (t && f) addInput(f, t.displayName || t.name);
+              }}
+              searchable
+              placeholder={
+                !pickedTableId
+                  ? "② 先选表"
+                  : (tables.find((t) => t.objectId === pickedTableId)?.fields.filter((f) => !inputs.some((i) => i.fieldId === f.id)).length ?? 0) > 0
+                    ? "② 选择字段"
+                    : "该表字段已全部添加"
+              }
+              options={(tables.find((t) => t.objectId === pickedTableId)?.fields ?? [])
+                .filter((f) => !inputs.some((i) => i.fieldId === f.id))
+                .map((f) => ({
+                  value: f.id,
+                  label: `${f.displayName || f.key}${f.kind === "derived" ? "（指标）" : ""}`,
+                  hint: `${f.key} · ${TYPE_LABEL[f.dataType] ?? f.dataType}`,
+                }))}
+            />
+          </div>
         </section>
 
         {/* ② 公式 */}

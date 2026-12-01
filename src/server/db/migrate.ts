@@ -90,6 +90,9 @@ export async function migrate(): Promise<string[]> {
 
   const seededTags = await seedFieldTags();
   if (seededTags > 0) applied.push(`field_tags(基线词表 ${seededTags} 条)`);
+
+  const freed = await makeFieldsObjectIdNullable();
+  if (freed) applied.push("fields.object_id(改为可空：指标不再归属单张表)");
   return applied;
 }
 
@@ -223,4 +226,43 @@ export async function cleanMachineTranslatedNames(dryRun = false): Promise<{ id:
     }
   }
   return cleaned;
+}
+
+/**
+ * 把 `fields.object_id` 从 NOT NULL 改为可空。
+ *
+ * 指标是「派生字段」，由多个表的字段组合计算得出，**不归属任何单张表**，
+ * 所以它的 object_id 为 null。SQLite 不支持直接改列约束，只能重建表。
+ * 该迁移幂等：已是可空时直接返回 false。
+ */
+async function makeFieldsObjectIdNullable(): Promise<boolean> {
+  const info = await client.execute("PRAGMA table_info(fields)");
+  const col = info.rows.find((r) => String(r.name) === "object_id");
+  if (!col || Number(col.notnull) === 0) return false;
+
+  await client.execute("ALTER TABLE fields RENAME TO fields_old");
+  await client.execute(`CREATE TABLE fields (
+    id TEXT PRIMARY KEY,
+    object_id TEXT,
+    key TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'native',
+    display_name TEXT NOT NULL DEFAULT '',
+    comment TEXT NOT NULL DEFAULT '',
+    position INTEGER NOT NULL DEFAULT 0,
+    data_type TEXT NOT NULL DEFAULT '',
+    semantic_type TEXT NOT NULL DEFAULT 'unknown',
+    role TEXT NOT NULL DEFAULT 'none',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    classification TEXT NOT NULL DEFAULT 'none',
+    aliases TEXT NOT NULL DEFAULT '[]',
+    keywords TEXT NOT NULL DEFAULT '[]',
+    tags TEXT NOT NULL DEFAULT '[]',
+    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+  )`);
+  await client.execute("INSERT INTO fields SELECT * FROM fields_old");
+  await client.execute("DROP TABLE fields_old");
+  // 原生字段在同表内 key 唯一；派生字段不归属表，不参与该约束
+  await client.execute("CREATE UNIQUE INDEX IF NOT EXISTS fields_uq ON fields(object_id, key) WHERE object_id IS NOT NULL");
+  await client.execute("CREATE INDEX IF NOT EXISTS fields_kind_idx ON fields(kind)");
+  return true;
 }

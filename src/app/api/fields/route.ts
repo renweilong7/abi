@@ -38,7 +38,6 @@ const inputSchema: z.ZodType<InputSpec> = z.object({
 });
 
 const derivedBody = z.object({
-  objectId: z.string().min(1, "请选择所属表"),
   key: z.string().min(1, "请填写字段标识").regex(/^[A-Za-z_][A-Za-z0-9_]*$/, "标识只能用字母、数字、下划线"),
   displayName: z.string().min(1, "请填写指标名称"),
   comment: z.string().default(""),
@@ -67,6 +66,65 @@ export async function GET(req: NextRequest) {
     const url = new URL(req.url);
     const objectId = url.searchParams.get("objectId");
     const forInput = url.searchParams.get("forInput") === "1";
+
+    /**
+     * 新增指标时用：列出可以作为「输入来源」的表及其字段。
+     *
+     * 不做「先选表再建指标」——指标不一定只依赖一张表（允许跨表），
+     * 所以归属表由**第一个输入**决定，这里一次性把可选的表与字段给全。
+     */
+    if (url.searchParams.get("mode") === "inputTables") {
+      const dsId = url.searchParams.get("datasourceId");
+      const objs = await db.select().from(objects);
+      const dsRows = await db.select().from(datasources);
+      const dsById = new Map(dsRows.map((d) => [d.id, d]));
+      const visible = objs.filter((o) => {
+        if (o.missing) return false;
+        if (dsId && o.datasourceId !== dsId) return false;
+        const ds = dsById.get(o.datasourceId);
+        return Boolean(ds);
+      });
+      // 只返回每张表里"启用且非废弃"的字段
+      const fieldRows = visible.length
+        ? await db.select().from(fields).where(inArray(fields.objectId, visible.map((o) => o.id)))
+        : [];
+      const derivedRows = fieldRows.length
+        ? await db.select().from(derivedFields).where(inArray(derivedFields.fieldId, fieldRows.map((f) => f.id)))
+        : [];
+      const derivedById = new Map(derivedRows.map((d) => [d.fieldId, d]));
+      const byObj = new Map<string, typeof fieldRows>();
+      for (const f of fieldRows) {
+        if (f.enabled !== 1) continue;
+        const d = derivedById.get(f.id);
+        if (d?.status === "deprecated") continue;
+        if (!f.objectId) continue;
+        const arr = byObj.get(f.objectId) ?? [];
+        arr.push(f);
+        byObj.set(f.objectId, arr);
+      }
+      return Response.json({
+        items: visible
+          .filter((o) => (byObj.get(o.id) ?? []).length > 0)
+          .map((o) => ({
+            objectId: o.id,
+            schemaName: o.schemaName,
+            name: o.name,
+            displayName: o.displayName || o.name,
+            datasourceId: o.datasourceId,
+            datasourceName: dsById.get(o.datasourceId)?.name ?? "",
+            fields: (byObj.get(o.id) ?? [])
+              .sort((a, b) => a.position - b.position || a.key.localeCompare(b.key))
+              .map((f) => ({
+                id: f.id,
+                key: f.key,
+                displayName: f.displayName || f.key,
+                kind: f.kind,
+                dataType: f.dataType,
+                role: f.role,
+              })),
+          })),
+      });
+    }
 
     if (objectId) {
       const fs = await loadFieldsOfTable(objectId);
@@ -103,7 +161,8 @@ export async function GET(req: NextRequest) {
     const rows = await db.select().from(fields).where(eq(fields.kind, "derived"));
     if (rows.length === 0) return Response.json({ items: [] });
     const derivedRows = await db.select().from(derivedFields).where(inArray(derivedFields.fieldId, rows.map((r) => r.id)));
-    const objRows = await db.select().from(objects).where(inArray(objects.id, [...new Set(rows.map((r) => r.objectId))]));
+    const objIds = [...new Set(rows.map((r) => r.objectId).filter((x): x is string => Boolean(x)))];
+    const objRows = objIds.length ? await db.select().from(objects).where(inArray(objects.id, objIds)) : [];
     const dsRows = await db.select().from(datasources);
     const objById = new Map(objRows.map((o) => [o.id, o]));
     const dsById = new Map(dsRows.map((d) => [d.id, d]));
@@ -112,10 +171,10 @@ export async function GET(req: NextRequest) {
       items: rows
         .map((f) => {
           const d = dById.get(f.id);
-          const o = objById.get(f.objectId);
+          const o = f.objectId ? objById.get(f.objectId) : undefined;
           return {
             id: f.id,
-            objectId: f.objectId,
+            objectId: f.objectId ?? null,
             key: f.key,
             displayName: f.displayName,
             dataType: f.dataType,
@@ -129,6 +188,8 @@ export async function GET(req: NextRequest) {
             format: d?.formatOverride || formatOfType(f.dataType as FieldType),
             tableName: o?.name ?? "",
             datasourceName: o ? dsById.get(o.datasourceId)?.name ?? "" : "",
+            /** 指标涉及的表（跨表时有多个） */
+            tableNames: [] as string[],
             formula: d ? JSON.parse(d.formula || "{}") : null,
             inputs: d ? JSON.parse(d.inputs || "[]") : [],
           };
@@ -155,17 +216,18 @@ export async function POST(req: NextRequest) {
     if (missing.length) return fail(400, `输入字段不存在：${missing.map((m) => m.alias).join("、")}`);
 
     // 3) 跨表校验：输入字段必须属于当前用户可见的表（沿用既有授权）
-    const objIds = [...new Set([...inputs.values()].map((f) => f.objectId))];
-    const objs = await db.select().from(objects).where(inArray(objects.id, objIds));
+    const inputObjIds = [...new Set([...inputs.values()].map((f) => f.objectId).filter((x): x is string => Boolean(x)))];
+    const objs = inputObjIds.length ? await db.select().from(objects).where(inArray(objects.id, inputObjIds)) : [];
     const allowed = new Map(objs.map((o) => [o.id, o]));
     for (const f of inputs.values()) {
-      if (!allowed.has(f.objectId)) return fail(400, `输入字段所属的表不可访问：${f.key}`);
+      if (f.objectId && !allowed.has(f.objectId)) return fail(400, `输入字段所属的表不可访问：${f.key}`);
     }
 
     // 4) key 在同表内唯一
-    const existing = await db.select().from(fields).where(eq(fields.objectId, body.objectId));
+    // 指标不归属表，key 全局唯一（便于在 SQL 里直接引用指标名）
+    const existing = await db.select().from(fields).where(eq(fields.kind, "derived"));
     if (existing.some((e) => e.key.toLowerCase() === body.key.toLowerCase())) {
-      return fail(409, `该表下已存在字段标识 ${body.key}`);
+      return fail(409, `已存在同名字段标识 ${body.key}`);
     }
 
     // 5) 推导输出类型（用于写库与前端展示）
@@ -180,7 +242,6 @@ export async function POST(req: NextRequest) {
       inferType(formula, (a) => aliasToField.get(a)?.dataType ?? "decimal");
 
     const created = await createDerivedField({
-      objectId: body.objectId,
       key: body.key,
       displayName: body.displayName,
       comment: body.comment,
@@ -205,9 +266,9 @@ export async function POST(req: NextRequest) {
       action: "fields.create",
       targetType: "field",
       targetId: created.id,
-      detail: JSON.stringify({ key: body.key, displayName: body.displayName, type, objectId: body.objectId }),
+      detail: JSON.stringify({ key: body.key, displayName: body.displayName, type, tables: created.involvedTables }),
     });
-    return Response.json({ id: created.id, type: created.type, format: formatOfType(created.type) });
+    return Response.json({ id: created.id, type: created.type, format: formatOfType(created.type), involvedTables: created.involvedTables });
   });
 }
 
@@ -328,7 +389,7 @@ export async function PUT(req: NextRequest) {
     const tables = new Set<string>();
     for (const f of aliasToField.values()) {
       const sub = await resolveNativeInputs(f.id);
-      for (const n of sub.natives) tables.add(n.objectId);
+      for (const n of sub.natives) if (n.objectId) tables.add(n.objectId);
     }
     void semanticTables;
     void json;

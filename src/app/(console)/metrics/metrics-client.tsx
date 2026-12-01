@@ -76,9 +76,6 @@ export function MetricsPage({
   const [q, setQ] = useState("");
   const [editing, setEditing] = useState<Item | null>(null);
   const [creating, setCreating] = useState(false);
-  /** 新增指标前先选表：指标是表上的派生字段，必须先确定归属 */
-  const [pickingTable, setPickingTable] = useState(false);
-  const [targetTable, setTargetTable] = useState<{ id: string; name: string } | null>(null);
   const [suggestions, setSuggestions] = useState<{ name: string; semanticTableId: string; metricColumn: string; tableName: string; agg: string; format: string; unit: string }[] | null>(null);
   const [loadingSuggest, setLoadingSuggest] = useState(false);
 
@@ -144,7 +141,7 @@ export function MetricsPage({
               </button>
             )}
             {canWrite && (
-              <button type="button" className="btn-primary" onClick={() => setPickingTable(true)}>
+              <button type="button" className="btn-primary" onClick={() => setCreating(true)}>
                 <Plus className="h-4 w-4" />
                 新增指标
               </button>
@@ -166,7 +163,7 @@ export function MetricsPage({
             description="建议先维护语义层，再一键推荐指标，最后人工校验口径并认证。"
             action={
               canWrite && (
-                <button type="button" className="btn-primary" onClick={() => setPickingTable(true)}>
+                <button type="button" className="btn-primary" onClick={() => setCreating(true)}>
                   新增指标
                 </button>
               )
@@ -278,45 +275,15 @@ export function MetricsPage({
         }}
       />
 
-      {/* 新增派生字段：先选归属表 */}
-      <Modal
-        open={pickingTable}
-        onClose={() => setPickingTable(false)}
-        title="新增指标"
-        description="指标是表上的「派生字段」，由该表已有字段计算得出。先选择归属表。"
-      >
-        <Field label="归属表" hint="只列出已纳入问数召回的表">
-          <Select
-            value=""
-            onChange={(v) => {
-              const t = semanticTables.find((x) => x.id === v);
-              if (!t) return;
-              setPickingTable(false);
-              setTargetTable({ id: v, name: t.name });
-            }}
-            searchable
-            placeholder="选择一张表"
-            options={semanticTables.map((t) => ({ value: t.id, label: `${t.name}（${t.tableName}）`, hint: t.datasourceName }))}
-          />
-        </Field>
-        {semanticTables.length === 0 && (
-          <p className="mt-2 text-[12px] text-slate-500">还没有纳入问数召回的表。请先到「数据源 → 元数据配置」把表纳入召回。</p>
-        )}
-      </Modal>
-
-      {/* 新增派生字段（三段式） */}
-      {targetTable && (
-        <DerivedFieldModal
-          open={Boolean(targetTable)}
-          objectId={targetTable.id}
-          objectName={targetTable.name}
-          onClose={() => setTargetTable(null)}
-          onSaved={() => {
-            setTargetTable(null);
-            router.refresh();
-          }}
-        />
-      )}
+      {/* 新增派生字段（三段式）：不再先选表，归属表由第一个输入决定 */}
+      <DerivedFieldModal
+        open={creating}
+        onClose={() => setCreating(false)}
+        onSaved={() => {
+          setCreating(false);
+          router.refresh();
+        }}
+      />
 
       <Modal
         open={suggestions !== null}

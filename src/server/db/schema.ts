@@ -182,8 +182,13 @@ export const fields = sqliteTable(
   "fields",
   {
     id: id(),
-    /** 所属表（两种字段都挂在某张表上，跨表指标也以「主表」归属） */
-    objectId: text("object_id").notNull(),
+    /**
+     * 所属表。
+     *   - 原生字段：必填，就是它所在的表
+     *   - 派生字段（指标）：**可空**。指标是两个（或多个）表字段的组合，
+     *     不归属任何单张表，表之间是平等关系，没有"主表"概念
+     */
+    objectId: text("object_id"),
     /** 表内的唯一标识：原生字段 = 物理列名；派生字段 = 用户指定的 key */
     key: text("key").notNull(),
     /** native | derived */

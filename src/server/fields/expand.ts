@@ -102,16 +102,16 @@ export async function expandDerivedFields(
   const seen = new Set<string>();
   for (const occ of occurrences.sort((a, b) => b.start - a.start)) {
     const field = byName.get(occ.name.toLowerCase())!;
-    const objId = field.objectId;
     const compiled = await compileDerived(field, (nf) => {
       // 原生列：能拿到别名就加别名前缀（避免多表同名列歧义），拿不到就只写列名
-      const alias = tableAliases(nf.key, nf.objectId);
+      const alias = nf.objectId ? tableAliases(nf.key, nf.objectId) : null;
       return alias ? `${alias}."${nf.key}"` : `"${nf.key}"`;
     }, dialects);
     result = result.slice(0, occ.start) + compiled.sql + result.slice(occ.end);
     if (!seen.has(field.id)) {
       seen.add(field.id);
-      out.push({ key: field.key, table: objId, sql: compiled.sql, type: compiled.type });
+      // 指标不再归属单张表：table 记它涉及的第一张表（跨表时展开记录里另有 natives 可查）
+      out.push({ key: field.key, table: compiled.natives[0]?.objectId ?? "", sql: compiled.sql, type: compiled.type });
     }
   }
   return { sql: result, expanded: out, unknown };
