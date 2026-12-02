@@ -45,6 +45,23 @@ const COLUMNS: { table: string; column: string; ddl: string }[] = [
   { table: "semantic_relations", column: "updated_at", ddl: "ALTER TABLE semantic_relations ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0" },
   // 轨迹：模型与工具调用的完整记录（DSH 风格轨迹面板的数据源）
   { table: "turns", column: "trace", ddl: "ALTER TABLE turns ADD COLUMN trace TEXT NOT NULL DEFAULT '[]'" },
+
+  /* ---- 多步分析：结果表台账（docs/multi-step-analysis-landing.md §2.1） ----
+   * 每次 execute_sql 成功都会把结果物化成 mcp_workspace.run_cache.<runId>，
+   * 这些列描述那张表的形状与生命周期。老库补列后 cache_active 默认 0 ——
+   * 语义即「没有结果表」，历史页与查询照常。 */
+  { table: "query_runs", column: "source_run_ids", ddl: "ALTER TABLE query_runs ADD COLUMN source_run_ids TEXT NOT NULL DEFAULT '[]'" },
+  { table: "query_runs", column: "label", ddl: "ALTER TABLE query_runs ADD COLUMN label TEXT NOT NULL DEFAULT ''" },
+  { table: "query_runs", column: "columns_json", ddl: "ALTER TABLE query_runs ADD COLUMN columns_json TEXT NOT NULL DEFAULT '[]'" },
+  { table: "query_runs", column: "masked_columns", ddl: "ALTER TABLE query_runs ADD COLUMN masked_columns TEXT NOT NULL DEFAULT '[]'" },
+  // 未被 maxRows 截断；0 表示原库还有更多数据没取（语义护栏 TRUNCATED_SOURCE 依赖它）
+  { table: "query_runs", column: "is_complete", ddl: "ALTER TABLE query_runs ADD COLUMN is_complete INTEGER NOT NULL DEFAULT 1" },
+  { table: "query_runs", column: "error_code", ddl: "ALTER TABLE query_runs ADD COLUMN error_code TEXT NOT NULL DEFAULT ''" },
+  // 结果表是否仍在 PG 里（降级/失败/过期 GC 后置 0）
+  { table: "query_runs", column: "cache_active", ddl: "ALTER TABLE query_runs ADD COLUMN cache_active INTEGER NOT NULL DEFAULT 0" },
+  { table: "query_runs", column: "expires_at", ddl: "ALTER TABLE query_runs ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0" },
+  // 调用凭证（pat:<last4> / conv:<id>），仅观测用，不参与访问判定
+  { table: "query_runs", column: "scope_key", ddl: "ALTER TABLE query_runs ADD COLUMN scope_key TEXT NOT NULL DEFAULT ''" },
 ];
 
 /**
@@ -88,6 +105,9 @@ export async function migrate(): Promise<string[]> {
     "CREATE INDEX IF NOT EXISTS rel_left_idx ON semantic_relations(left_table_id)",
     "CREATE INDEX IF NOT EXISTS rel_right_idx ON semantic_relations(right_table_id)",
     "CREATE INDEX IF NOT EXISTS field_tags_domain_idx ON field_tags(domain)",
+    // 多步分析：按数据源列历史（list_query_runs）、按过期时间做 GC
+    "CREATE INDEX IF NOT EXISTS run_user_list_idx ON query_runs(user_id, datasource_id, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS run_gc_idx ON query_runs(expires_at) WHERE cache_active = 1",
   ]) {
     try {
       await client.execute(stmt);

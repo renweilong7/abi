@@ -612,6 +612,25 @@ export const queryRuns = sqliteTable(
     contextUsed: text("context_used").notNull().default("{}"), // JSON
     errorMessage: text("error_message").notNull().default(""),
     createdAt: integer("created_at").notNull().default(now),
+    /* ---- 多步分析：结果表台账（docs/multi-step-analysis-landing.md §2.1） ---- */
+    /** workspace 查询时记录上游 runId 列表（JSON string[]） */
+    sourceRunIds: text("source_run_ids").notNull().default("[]"),
+    /** 查询意图备注，纯展示 */
+    label: text("label").notNull().default(""),
+    /** [{ name, dataType, role? }]：与 run_cache 表里的列名 100% 一致 */
+    columnsJson: text("columns_json").notNull().default("[]"),
+    /** 被替换成 '******' 的列名（JSON string[]） */
+    maskedColumns: text("masked_columns").notNull().default("[]"),
+    /** 未被 maxRows 截断（1）／原库还有更多数据没取（0） */
+    isComplete: integer("is_complete").notNull().default(1),
+    /** 失败分类码（SYNTAX_ERROR / CACHE_EXPIRED / TIMEOUT …） */
+    errorCode: text("error_code").notNull().default(""),
+    /** 结果表是否仍在 PG 里（降级 / 失败 / 过期 GC 后为 0） */
+    cacheActive: integer("cache_active").notNull().default(0),
+    /** 秒级时间戳；非缓存行一律 0 */
+    expiresAt: integer("expires_at").notNull().default(0),
+    /** 调用凭证（pat:<last4> / conv:<id>），仅观测用 */
+    scopeKey: text("scope_key").notNull().default(""),
   },
   (t) => [index("run_user_idx").on(t.userId, t.createdAt)],
 );

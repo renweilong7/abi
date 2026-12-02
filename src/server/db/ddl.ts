@@ -322,9 +322,21 @@ export const DDL: string[] = [
     tokens INTEGER NOT NULL DEFAULT 0,
     context_used TEXT NOT NULL DEFAULT '{}',
     error_message TEXT NOT NULL DEFAULT '',
-    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    -- 多步分析：结果表台账（见 docs/multi-step-analysis-landing.md §2.1）
+    source_run_ids TEXT NOT NULL DEFAULT '[]',
+    label TEXT NOT NULL DEFAULT '',
+    columns_json TEXT NOT NULL DEFAULT '[]',
+    masked_columns TEXT NOT NULL DEFAULT '[]',
+    is_complete INTEGER NOT NULL DEFAULT 1,
+    error_code TEXT NOT NULL DEFAULT '',
+    cache_active INTEGER NOT NULL DEFAULT 0,
+    expires_at INTEGER NOT NULL DEFAULT 0,
+    scope_key TEXT NOT NULL DEFAULT ''
   )`,
   `CREATE INDEX IF NOT EXISTS run_user_idx ON query_runs(user_id, created_at)`,
+  `CREATE INDEX IF NOT EXISTS run_user_list_idx ON query_runs(user_id, datasource_id, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS run_gc_idx ON query_runs(expires_at) WHERE cache_active = 1`,
   `CREATE TABLE IF NOT EXISTS audit_logs (
     id TEXT PRIMARY KEY,
     user_id TEXT,
