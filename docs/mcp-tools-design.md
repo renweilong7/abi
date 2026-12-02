@@ -72,7 +72,9 @@
 └──────────────────────────────────────────────────────────────┘
 ```
 
-**9 个工具** = 9 个独立函数，每个对应一个**决策意图**或**安全边界**。
+**10 个工具** = 10 个独立函数，每个对应一个**决策意图**或**安全边界**。
+
+> T1–T9 是一期设计；**T2b `browse_catalog`** 是补充的「浏览模态」入口（见下方 §2.1）。
 
 ---
 
@@ -82,6 +84,7 @@
 |---|------|---------|--------|---------|
 | T1 | `list_datasources` | "我能问哪些数据源？" | 无 | grant 过滤 |
 | T2 | `search_assets` | "这个业务概念在哪里？" | 无 | grant 过滤 |
+| T2b | `browse_catalog` | "系统里都有哪些数据？" | 无 | grant 过滤（不可见表只给数量） |
 | T3 | `get_table_detail` | "这张表怎么用？" | 无 | column deny/mask |
 | T4 | `get_metric_definition` | "这个指标怎么算？" | 无 | 无 |
 | T5 | `get_table_relations` | "这张表能关联谁？" | 无 | grant 过滤 |
@@ -99,6 +102,33 @@
 反例：如果把 `get_table_relations` 和 `check_join_path` 合并成一个工具，Agent 需要在"浏览邻居"和"验证路径"之间做模态切换——这会增加 prompt 复杂度和误调率。
 
 反例：如果把 `search_assets` 按资产类型拆成 `search_tables`、`search_columns`、`search_metrics`、`search_glossary`，Agent 无法预判业务概念落在哪个注册表——需要盲猜调 4 次。
+
+### §2.1 浏览 vs 搜索：为什么 `browse_catalog` 不并进 `search_assets`
+
+`search_assets` 要求 `query` 必填，且**按词表打分召回、score=0 的资产不返回**。这决定了它只能回答
+「这个业务概念落在哪」，回答不了「这个库里有什么」：
+
+| 用户问法 | 问题特征 | `search_assets` 的行为 | 结论 |
+| --- | --- | --- | --- |
+| 「上月各品类退货率」 | 有具体业务概念 | 「退货率」「品类」命中词表，返回带 matchReasons 的候选 | ✅ 搜索模态 |
+| 「你们系统里有哪些数据可以查？」 | **没有关键词** | 只能拿「数据」「表」去撞：要么泛词误命中全库，要么返回空 | ❌ |
+| 「销售域有哪些核心表？」 | 有**结构化条件**（业务域 + 认证），没有业务概念 | 「销售域」不是资产名，`domain` 过滤无从表达 | ❌ |
+| 「库里已经认证了哪些指标？」 | 结构化条件（类型 + 认证状态） | 同上 | ❌ |
+
+所以两者是**模态**的分工，而不是「同一个工具的两种参数」：
+
+- `search_assets`：**给定 query，回答「像什么」**。输出按相关度排序，带 `matchReasons`，`unmatchedTokens` 表达能力缺口。
+- `browse_catalog`：**不给 query，回答「有什么」**。输出是某个过滤范围内的**全集视图**（分页），外加各业务域的计数（数据地图）。
+
+这与 `get_table_relations`（浏览邻居）↔ `check_join_path`（验证路径）的拆分是同一个逻辑：
+浏览负责**发现**，决策负责**验证**。
+
+不合并的另外两个理由：
+
+1. **输出形状不同**。搜索结果必须带命中原因才能解释「为什么是它」；浏览结果刻意只给极轻的索引（一句话描述 + objectId），
+   否则「看看库里有什么」会变成一次 10 万 token 的响应。把两种形状塞进一个工具，模型很难知道该读哪个分支。
+2. **提示词语义不同**。`search_assets` 的 `unmatchedTokens` 语义是「库里可能没有这个概念」；
+   浏览范式下没有「未命中」这回事，只有「范围内为空」，需要的是分页与过滤建议。
 
 ---
 
@@ -217,6 +247,82 @@ type SearchAssetsOutput = {
 - **修复 consumed 数组同名列抑制 bug**：同名列跨表时，第一张表命中不应消耗位置导致后续表被跳过
 - **扩展**：当前 `retrieveContext` 只返回 tables/columns，不返回 metrics/glossary；本工具需要在词表中加入 metric.name/synonyms 和 glossary.term/synonyms
 - **扩展**：为每个返回条目附带 `matchReasons`，让 Agent 能解释"为什么推荐这张表"
+
+---
+
+### T2b · `browse_catalog`
+
+**意图**：无关键词的**冷启动 / 全景浏览**——「你们系统里有哪些数据可以查？」「销售域有哪些核心表？」
+「库里已经认证了哪些指标？」只做**结构化过滤 + 分页**，不做语义匹配（语义匹配是 T2 的职责）。
+
+**输入 Schema**（除 `assetType` 外全部可选——冷启动时 Agent 可能什么都不传）：
+
+```typescript
+type BrowseCatalogInput = {
+  /** 资产类型，默认 "table" */
+  assetType?: "table" | "metric" | "glossary";
+  /** 限定数据源；省略则浏览全部可访问的数据源 */
+  datasourceId?: string;
+  /** 业务域过滤；"(未分类)" 表示只看没有业务域的表；省略则不过滤 */
+  domain?: string;
+  /** 只看已认证（表：certified；指标：status=certified；术语：status=approved） */
+  certifiedOnly?: boolean;
+  offset?: number;
+  limit?: number;       // 默认 50，最大 200
+  /** 是否附带各业务域的资产计数（数据地图），默认 true */
+  includeDomains?: boolean;
+};
+```
+
+**输出 Schema**（刻意极轻：只给定位下一步所需的最小摘要）：
+
+```typescript
+type BrowseCatalogOutput = {
+  /** 一句话结论：范围 / 数量 / 主要业务域 / 未分类提示 */
+  hint: string;
+  assetType: "table" | "metric" | "glossary";
+  filters: { datasourceId?: string; domain?: string; certifiedOnly: boolean };
+  items: {
+    /** 下一步调 get_table_detail / get_metric_definition 用 */
+    objectId: string;
+    name: string;          // 物理表名 / 指标 code / 术语本身
+    displayName: string;
+    domain: string;        // 空字符串 = 未分类
+    certified: boolean;
+    description: string;   // 截断到 80 字
+    schemaName?: string;   // table
+    tableNames?: string[]; // metric：涉及的表
+  }[];
+  page: { offset: number; limit: number; total: number; hasMore: boolean };
+  /** 数据地图（按数量降序，含 (未分类)）；一张表属于多个域时逐域计入 */
+  domains?: { domain: string; count: number; certifiedCount: number }[];
+  /** 三类资产的可见总数，不受本次过滤影响：省掉「这里有没有指标」的二次调用 */
+  totals: { tables: number; metrics: number; glossary: number };
+  /** 命中数据源但不在访问范围内的表**数量**（不泄露表名） */
+  inaccessibleTableCount?: number;
+  /** 结果为空时的下一步建议 */
+  nextStep?: string;
+};
+```
+
+**安全**：
+- 只返回当前账号可访问且未删除（`missing=0`）的对象；不可见的表只计入 `inaccessibleTableCount`
+- `datasourceId` 不存在返回 `not_found`（不静默返回空——否则 Agent 以为「这个库没数据」而去猜别的库）
+- 指标按其**输入字段所在的表**判权：涉及的表都不可见，则该指标不出现
+
+**内部逻辑**：
+- 可见范围（可见对象 + 访问计划）与业务域推导抽到 `tools/access-scope.ts`，与 T2 **共用同一份实现**，
+  避免「搜索说能看、浏览说不能看」
+- **业务域口径与目录页 `/api/catalog` 一致**：`tableDomains()` 由**启用列的标签**单向推导；
+  `objects.domain` 已关闭写入口、仅作历史值，**不参与**过滤（否则 Agent 会按一个只在库里残留的旧值去过滤）
+- **指标（派生字段）不归属单张表**：它在哪个业务域 / 数据源，由「输入字段所在的表」决定；
+  跨表指标归入其涉及各表的业务域并集。涉及的表用 `loadFieldsOfTables` 的展开逻辑得出
+- 排序统一「已认证优先，其次按名称」，保证分页稳定（同一页不重复、不漏项）
+
+**已知限制**：
+- 指标「涉及哪些表」按**输入直接指向的字段**求（与 `createDerivedField` 记录 `involvedTables` 同口径）。
+  父子指标（派生字段输入指向另一个派生字段）时，`resolveNativeInputs` 存在展开不到底的问题，
+  此处不做递归，宁可少算一张表也不误报
 
 ---
 
@@ -781,6 +887,8 @@ src/server/tools/
 ├── schemas.ts            # Zod schema 定义（与 types.ts 对应）
 ├── list-datasources.ts   # T1
 ├── search-assets.ts      # T2
+├── browse-catalog.ts     # T2b
+├── access-scope.ts       # T2 / T2b 共用：可见对象 + 业务域推导（必须同一口径）
 ├── get-table-detail.ts   # T3
 ├── get-metric-def.ts     # T4
 ├── get-table-relations.ts# T5
@@ -849,6 +957,21 @@ Agent 思考 → 调 probe_column_values(dim_customer, "region", filter="华东"
 Agent 思考 → 确认 region = '华东'
 Agent 思考 → 写 SQL + execute
 ```
+
+### 7.4 冷启动：不知道有什么可问
+
+```
+用户：你们系统里有哪些数据可以查？
+
+Agent 思考 → 问题里没有业务概念，「数据」「表」这类词拿去 search_assets 只会撞空
+Agent 思考 → 调 browse_catalog({})                     # 什么条件都不给
+Agent 思考 → 拿到 domains 数据地图：销售交易 42、能源能耗 31、(未分类) 155 …
+Agent 思考 → 调 browse_catalog({ domain: "销售交易", certifiedOnly: true })
+Agent 思考 → 按「已认证优先」列出核心表，向用户说明
+Agent 思考 → 用户追问某张表 → 继续走 7.1（get_table_detail → execute_sql）
+```
+
+工具调用 2 次。**对比**：若只有 `search_assets`，模型只能反复换词去撞，且无法表达「销售域」「已认证」这类**结构化条件**。
 
 ---
 
@@ -978,6 +1101,7 @@ scripts/
 | Phase 3 | T6–T9 | 同上 |
 | Phase 4 | MCP Server `/api/mcp` + stdio、Pi SDK Agent、`/api/agent` | HTTP/stdio 实测 + L3 |
 | Phase 5 | L1 工具评测、L3 端到端 | `npm test` / `npm run test:agent` |
+| Phase 6 | **T2b `browse_catalog`**（浏览模态）+ `access-scope.ts`（T2/T2b 共用可见范围） | `scripts/test-tools.ts`（真实库 + 临时库夹具 `scripts/fixtures/browse-catalog-tempdb.ts`） |
 
 ### 12.2 安全前置修复（§4.2）
 
@@ -996,6 +1120,12 @@ scripts/
 3. **模型注入方式**：Pi 会按本机 `models.json` 挑默认模型，拿不到平台配置里的 key。实现对 `ModelRuntime` 直接 `registerProvider("abi", …)` 注册平台模型，并在建会话时显式传 `model`。
 4. **结果缓存**：`read_query_result` 用**进程内缓存**（TTL 1h、最多 30 个结果集、单集上限 5 万行），不落库。多实例部署时需要换成共享存储——`result-cache.ts` 顶部已注明。
 5. **`search_assets` 分数**：`score` 按本次结果最高分**归一化到 0~1**，另给 `rawScore` 供 Agent 判断强弱差异（设计的 0~1 语义保留）。
+6. **`browse_catalog` 的业务域口径**：`objects.domain` 已关闭写入口（业务域改为由列标签推导），
+   所以浏览/搜索的业务域都按 `tableDomains()` 推导，与目录页 `/api/catalog` 一致。
+   这带来一个现实后果：**没给字段打标签的库，所有表都会落在 `(未分类)`**——
+   `hint` 会明确提示这一点，让模型知道不是「没数据」，而是「没治理」，而不是让它在空结果里反复试。
+7. **`access-scope.ts`**：T2 与 T2b 的可见范围必须同一口径，抽成共享函数；
+   `search_assets` 原有的可见性过滤随之改为调用它（行为不变，`test-tools.ts` 的 self-recall 用例覆盖）。
 
 ### 12.4 §11 开放问题的决策
 

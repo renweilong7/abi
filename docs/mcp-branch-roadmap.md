@@ -170,6 +170,20 @@ test-retry.ts · test-settings.ts + 新增 test-mcp-server.ts / test-check-join-
 | P2 | 匹配到的列固定返回 5 条，与内部 `TOP_FIELD_HITS=4` 不一致 | 统一为常量 |
 | P2 | `tableRefByTerm`（`:193/207`）疑似死变量 | 确认后删除 |
 
+### 4.2b T2b `browse_catalog`（新增 · 浏览模态）
+
+> 定位见 `mcp-tools-design.md` §2.1：**浏览 vs 搜索**。解决「无关键词冷启动 / 全景浏览」，
+> 即「系统里有哪些数据可查」「销售域有哪些核心表」「已认证的指标有哪些」。
+
+| 优先级 | 问题 | 修法 |
+| --- | --- | --- |
+| P1 | 指标「涉及哪些表」用输入字段**直接**解析（`browse-catalog.ts` 的 `metricAssets`），父子指标（派生字段输入指向派生字段）时少算表 → 跨表指标可能漏掉业务域 | 与 T2 一起改：给 `resolveNativeInputs` 补派生→派生的递归，之后两边都改用它 |
+| P1 | T2 与 T2b 的可见范围已收敛到 `access-scope.ts`，但 **T5/T6/T7 仍各自算一次** | 全部改调 `loadVisibleScope`，保证「能看哪些表」全库一个答案 |
+| P1 | `search_assets` 改为走 `loadVisibleScope` 后**不再返回 `missing=1` 的表**（此前会返回，Agent 据此写 SQL 会在源库报「表不存在」）。这是更正，但属于行为变化：若下游依赖「搜得到但查不到」，需要在 `search_assets` 里显式提示「N 张表已在源端删除」 | 与 X4 一起做：查不到时明确提示「源端已删除」，而不是静默消失 |
+| P2 | 浏览结果里 `domain` 只给并集的第一个（`domains[0]`），Agent 看不到该表的其它业务域 | `items[]` 增加 `domains: string[]`（体积可控，最多几个词） |
+| P2 | `assetType="metric"` 只列派生字段，不含旧 `metrics` 表（零行，`get_metric_definition` 也只读旧表） | 旧指标模型整体下线时一并处理，不在本工具里做兼容 |
+| P2 | `(未分类)` 是魔法字符串 | 若外部 Agent 需要，改成 `domain: null` 表示未分类 |
+
 ### 4.3 T3 `get_table_detail`
 
 | 优先级 | 问题 | 修法 |
@@ -319,7 +333,7 @@ test-retry.ts · test-settings.ts + 新增 test-mcp-server.ts / test-check-join-
 
 ## 9. 不做的事（明确排除）
 
-1. **不重新设计工具边界**——9 个工具的拆分是对的，保持。
+1. **不重新设计工具边界**——T1–T9 的拆分是对的，保持；T2b `browse_catalog` 是按同一原则（浏览 vs 搜索）新增，**不**并进 T2。
 2. **不回退到旧管线**——`ask.ts` 直接删，不保留开关。
 3. **不在本阶段做多实例部署**——先解决结果缓存共享存储。
 4. **不引入新的语义层格式（YAML/dbt）**——那是后续独立课题，与本轮清理无关。

@@ -133,7 +133,8 @@ function initializeResult(params: Record<string, unknown> | undefined) {
     serverInfo: { name: "abi-mcp", title: "ABI 数据治理问数", version: "1.0.0" },
     instructions:
       "ABI 是带数据治理的智能问数平台。推荐顺序：list_datasources 确认环境 → search_assets 定位资产 → " +
-      "get_table_detail 拿字段与表级默认筛选 → （多表）check_join_path 验证 JOIN 路径 → execute_sql 执行。" +
+      "get_table_detail 拿字段、业务粒度与表级默认筛选 → （多表）check_join_path 验证 JOIN 路径 → execute_sql 执行。" +
+      "问题里没有具体业务概念、只想了解「有哪些数据」时，用 browse_catalog 按业务域 / 认证状态浏览资产目录。" +
       "所有查询都会自动套用当前账号的数据权限（行级过滤 / 列级脱敏 / 表级默认筛选），不要试图绕过。",
   };
 }
