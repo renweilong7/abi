@@ -30,6 +30,8 @@ import { searchAssetsInput } from "../src/server/tools/search-assets";
 import { browseCatalogInput, UNCLASSIFIED_DOMAIN } from "../src/server/tools/browse-catalog";
 import { executeSqlInput } from "../src/server/tools/execute-sql";
 import { getRun, saveRun } from "../src/server/tools/result-cache";
+import { truncateRows } from "../src/server/connectors";
+import { initializeResult } from "../src/server/mcp/server";
 import { fixChineseIdentifiers } from "../src/server/sql/fixup";
 import { guardSql } from "../src/server/sql/guard";
 import type { SessionUser } from "../src/server/auth";
@@ -89,6 +91,32 @@ await test("10 个工具全部注册，名称与设计文档一致", () => {
 await test("每个工具都有非空描述（模型靠它决定调不调）", () => {
   for (const t of ALL_TOOLS) {
     assert.ok(t.description.length > 30, `${t.name} 的描述太短`);
+  }
+});
+
+/**
+ * 防回归：工具编排交给模型，别又在给模型看的文案里写回固定流程。
+ * 硬约束（如「必须带上默认筛选」「不要越权」）允许保留 —— 这里只禁「跨工具的顺序规定」。
+ */
+const ORDERING_PHRASES = ["第一步", "推荐顺序", "必须先调用", "之前必须调用", "必须再用", "然后再用", "按以下顺序"];
+
+await test("MCP instructions 不规定调用顺序，只声明事实与边界", () => {
+  const { instructions } = initializeResult({ protocolVersion: "2025-06-18" }) as { instructions: string };
+  for (const p of ORDERING_PHRASES) {
+    assert.ok(!instructions.includes(p), `instructions 里仍规定顺序：「${p}」`);
+  }
+  // 必须保留的两条绝对边界
+  assert.ok(instructions.includes("数据权限"), "instructions 应说明权限自动套用");
+  assert.ok(instructions.includes("execute_sql"), "instructions 应指明 SQL 执行入口");
+  // 明确把编排权交给模型
+  assert.ok(instructions.includes("自行规划"), "instructions 应把调用顺序交还给模型");
+});
+
+await test("工具描述里不夹带跨工具的顺序规定", () => {
+  for (const t of ALL_TOOLS) {
+    for (const p of ORDERING_PHRASES) {
+      assert.ok(!t.description.includes(p), `${t.name} 的描述里仍规定顺序：「${p}」`);
+    }
   }
 });
 
@@ -171,6 +199,34 @@ await test("闸门自动补 LIMIT 且尊重已有 LIMIT", () => {
 await test("入参上限被 schema 收紧（maxRows 最大 5000）", () => {
   assert.equal(executeSqlInput.safeParse({ datasourceId: "d", sql: "SELECT 1", maxRows: 5001 }).success, false);
   assert.equal(executeSqlInput.safeParse({ datasourceId: "d", sql: "SELECT 1", maxRows: 5000 }).success, true);
+});
+
+console.log("\n[驱动 maxRows 硬上界（roadmap X1）]");
+
+const mkRows = (n: number) => Array.from({ length: n }, (_, i) => ({ i }));
+
+test("truncateRows：超过 maxRows 时截断并标记 truncated", () => {
+  const r = truncateRows([], mkRows(101), Date.now(), 100);
+  assert.equal(r.rows.length, 100);
+  assert.equal(r.truncated, true);
+});
+
+test("truncateRows：恰好等于 maxRows 不算截断", () => {
+  const r = truncateRows([], mkRows(100), Date.now(), 100);
+  assert.equal(r.rows.length, 100);
+  assert.equal(r.truncated, undefined);
+});
+
+test("truncateRows：未传 maxRows 时全量返回、不标截断", () => {
+  const r = truncateRows([], mkRows(5000), Date.now(), undefined);
+  assert.equal(r.rows.length, 5000);
+  assert.equal(r.truncated, undefined);
+});
+
+test("truncateRows：maxRows<=0 视作不限", () => {
+  const r = truncateRows([], mkRows(10), Date.now(), 0);
+  assert.equal(r.rows.length, 10);
+  assert.equal(r.truncated, undefined);
 });
 
 console.log("\n[结果缓存：runId 归属]");

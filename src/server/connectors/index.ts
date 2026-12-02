@@ -153,6 +153,30 @@ export function withTimeout<T>(promise: Promise<T>, ms: number, label = "查询�
   ]);
 }
 
+/**
+ * 把结果集收敛到 `maxRows` 的**硬上界**（roadmap X1）。
+ *
+ * 约定：调用方传 `maxRows` 时希望「最多拿这么多行」，而不是「先全量读回再 slice」。
+ * 三个驱动里 ClickHouse 由 `max_result_rows` 在服务端截断、PG 用游标只取 N 行；
+ * MySQL / SQLite 没有服务端可见的游标接口（mysql2 的游标只对 prepared statement 可用，
+ * 而我们的 SQL 是动态文本），只能读完之后截断 —— 此时**内存峰值仍是全量**，
+ * 但**返回值**受控，`totalRows / is_complete` 的语义才成立。
+ *
+ * `truncated` 的含义：**源库可能还有更多行**（我们取到了 maxRows+1 或更多）。
+ * 多取的那一行在这里被丢掉，由调用方用它判断「是否完整」。
+ */
+export function truncateRows(
+  columns: QueryResult["columns"],
+  rows: Record<string, unknown>[],
+  startedAt: number,
+  maxRows?: number,
+): QueryResult {
+  if (!maxRows || maxRows <= 0 || rows.length <= maxRows) {
+    return { columns, rows, durationMs: Date.now() - startedAt };
+  }
+  return { columns, rows: rows.slice(0, maxRows), durationMs: Date.now() - startedAt, truncated: true };
+}
+
 function pick<T>(v: unknown, fallback: T): T {
   if (v === undefined || v === null || v === "") return fallback;
   return v as T;
@@ -379,7 +403,15 @@ async function mysqlDriver(cfg: ConnectionConfig): Promise<Driver> {
         name: f.name,
         type: String(f.type ?? ""),
       }));
-      return { columns, rows: list, durationMs: Date.now() - start };
+      /**
+       * X1：`maxRows` 必须是**硬上界**。
+       *
+       * mysql2 的 `query()` 会把整个结果集读进内存后才返回，没有游标模式（游标只在
+       * `execute()` 的 prepared statement 上才有）。所以这里只能「读完之后截断」——
+       * 内存峰值依然是全量，但**返回值**受控，`totalRows / is_complete` 的语义才是对的。
+       * 超过上限时 `truncated=true`，调用方据此判定「源库还有更多数据」。
+       */
+      return truncateRows(columns, list, start, opts?.maxRows);
     },
     close() {
       void pool.end();
@@ -526,17 +558,43 @@ async function postgresDriver(cfg: ConnectionConfig): Promise<Driver> {
     async execute(sql, opts) {
       const start = Date.now();
       const client = await pool.connect();
+      /**
+       * X1：`maxRows` 必须是**硬上界**，且 PG 上要真的少传。
+       *
+       * 不能用 `client.query()` —— 那会把结果集全部预取到内存。这里改用**游标**：
+       * `DECLARE … CURSOR FOR` 把执行推迟到 `FETCH`，`FETCH FORWARD n` 只取 n 行，
+       * `CLOSE` 之后服务端不再往下算。多取 1 行用来判定「是否还有更多」。
+       *
+       * 游标只在事务里有效，且 `BEGIN READ ONLY` 已经在下面开好了。
+       */
       try {
         await client.query("BEGIN READ ONLY");
-        const r = (await client.query(sql)) as unknown as {
+        const limit = opts?.maxRows;
+        if (!limit || limit <= 0) {
+          const r = (await client.query(sql)) as unknown as {
+            fields?: { name: string; dataTypeID?: number }[];
+            rows: Record<string, unknown>[];
+          };
+          return {
+            columns: (r.fields ?? []).map((f) => ({ name: f.name, type: String(f.dataTypeID ?? "") })),
+            rows: r.rows ?? [],
+            durationMs: Date.now() - start,
+          };
+        }
+        // 游标名是随机的：同一连接池里可能并发复用，固定名会互相覆盖
+        const cursor = `abi_c${Math.random().toString(36).slice(2, 10)}`;
+        await client.query(`DECLARE ${cursor} NO SCROLL CURSOR FOR ${sql}`);
+        const r = (await client.query(`FETCH FORWARD ${limit + 1} FROM ${cursor}`)) as unknown as {
           fields?: { name: string; dataTypeID?: number }[];
           rows: Record<string, unknown>[];
         };
-        return {
-          columns: (r.fields ?? []).map((f) => ({ name: f.name, type: String(f.dataTypeID ?? "") })),
-          rows: r.rows ?? [],
-          durationMs: Date.now() - start,
-        };
+        await client.query(`CLOSE ${cursor}`);
+        return truncateRows(
+          (r.fields ?? []).map((f) => ({ name: f.name, type: String(f.dataTypeID ?? "") })),
+          r.rows ?? [],
+          start,
+          limit,
+        );
       } finally {
         await client.query("ROLLBACK").catch(() => {});
         client.release();
@@ -640,12 +698,13 @@ async function sqliteDriver(cfg: ConnectionConfig): Promise<Driver> {
         });
         return o;
       });
-      return {
-        columns: rs.columns.map((c) => ({ name: String(c), type: "" })),
-        rows: objects,
-        durationMs: Date.now() - start,
-        truncated: opts?.maxRows ? objects.length > opts.maxRows : false,
-      };
+      // X1：libSQL 同样没有服务端游标，只能在组装后截断（与 MySQL 同一口径）
+      return truncateRows(
+        rs.columns.map((c) => ({ name: String(c), type: "" })),
+        objects,
+        start,
+        opts?.maxRows,
+      );
     },
     close() {
       void client.close();
