@@ -49,6 +49,7 @@ import {
 } from "./refs";
 import { resolveRunMeta } from "./result-runs";
 import { CACHE_SCHEMA } from "./refs";
+import { gcExpiredRuns, reserveSlot } from "@/server/workspace/gc";
 import { rankError, type RankedError } from "./error-codes";
 import {
   bulkInsert,
@@ -455,6 +456,12 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
 
   /* ================================================================ ⑦ 执行 */
 
+  /**
+   * lazy GC：每次真正执行前顺手清一批过期表（fire-and-forget）。
+   * 单实例部署靠它就够了；多实例另有 `/api/cron/gc`。
+   */
+  void gcExpiredRuns({ limit: 20 }).catch(() => {});
+
   const runId = newId("run").slice(0, 14); // run_[0-9a-z]{10}
   try {
     const result = driver
@@ -609,6 +616,15 @@ async function persistResult(args: {
     return false;
   }
   try {
+    /**
+     * 容量闸门：全库饱和 / 单用户超配额时在这里处理。
+     * 超配额会淘汰该用户最旧的结果表（不拒服务），全库饱和才会拒绝落盘。
+     */
+    const slot = await reserveSlot(args.userId);
+    if (!slot.allowed) {
+      args.warnings.push(`本次结果缓存失败（${slot.reason}），无法翻页也无法用 abi:// 引用`);
+      return false;
+    }
     const created = await createResultTable(args.runId, args.columns, args.userId);
     if (!created.ok) {
       /**

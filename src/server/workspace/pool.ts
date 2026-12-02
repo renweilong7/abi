@@ -74,6 +74,16 @@ function getPools(): Pools | null {
   return pools;
 }
 
+/**
+ * 只要 writer 就能做的事（建表 / 写入 / GC / 配额）。
+ * 与 `workspaceStatus()` 的区别：后者要求 runner 也在（模型 SQL 要跑）。
+ */
+export function writerEnabled(): WorkspaceStatus {
+  const p = getPools();
+  if (!p) return { enabled: false, reason: "未配置 ABI_WORKSPACE_URL" };
+  return { enabled: true };
+}
+
 /** 当前工作区是否可用（用于工具层决定「落盘 / 降级」） */
 export function workspaceStatus(): WorkspaceStatus {
   const p = getPools();
