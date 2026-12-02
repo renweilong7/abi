@@ -10,6 +10,7 @@
  */
 import type { Dialect } from "@/server/connectors";
 import { referencedTables, scanFromTables, stripStrings } from "@/server/policy/scope";
+import { parseSql, supportsAst } from "./ast";
 
 /**
  * 被禁用的字段。
@@ -24,6 +25,17 @@ import { referencedTables, scanFromTables, stripStrings } from "@/server/policy/
  */
 export type GuardScope = {
   allowedTables: { schema: string; name: string }[];
+  /**
+   * 额外放行的 schema 前缀（默认不放行任何前缀）。
+   *
+   * 唯一的用途是结果工作区：`execute_sql` 在闸门**之前**（步骤 ②.5）已经
+   * 把 `abi://<runId>` 解析并校验过注册表，到闸门这里只剩 `run_cache."<runId>"`。
+   * 那些表不在业务白名单里，不放行就会被误判成越权。
+   *
+   * **这不是「跳过校验」**：放行的是前缀，而进入这里的每个结果表引用都已通过
+   * `resolveRunMeta`（存在 + 归属 + 状态 + 过期）。
+   */
+  allowSchemaPrefixes?: string[];
   /** 被治理人员取消勾选的字段：`表名.列名`（也接受 `schema.表名.列名`），或裸列名 */
   blockedColumns?: string[];
 };
@@ -115,7 +127,18 @@ export function guardSql(rawSql: string, dialect: Dialect, scope: GuardScope, ma
 
   const bare = stripStrings(sql).replace(/--[^\n]*/g, " ").replace(/\/\*[\s\S]*?\*\//g, " ");
   if (bare.includes(";")) return { ok: false, reason: "只允许单条 SQL 语句" };
-  if (!/^(select|with)\b/i.test(bare)) return { ok: false, reason: "只允许 SELECT 查询" };
+
+  /**
+   * 语句类型：能解析成 AST 时以 AST 为准（`WITH … UPDATE` 这类靠 `^select|with` 判不出来的写法
+   * 会被正则放行）；解析失败（ClickHouse / 罕见语法）回退到原有正则判断。
+   */
+  const ast = supportsAst(dialect) ? parseSql(sql, dialect) : null;
+  if (ast) {
+    if (ast.type !== "select") return { ok: false, reason: `只允许 SELECT 查询（实际是 ${ast.type.toUpperCase()}）` };
+  } else if (!/^(select|with)\b/i.test(bare)) {
+    return { ok: false, reason: "只允许 SELECT 查询" };
+  }
+
   const hits = bare.match(FORBIDDEN);
   if (hits) return { ok: false, reason: `SQL 含禁止的关键字：${hits[0].toUpperCase()}` };
   if (SYSTEM_SCHEMAS.test(bare)) return { ok: false, reason: "禁止访问系统库" };
@@ -132,9 +155,33 @@ export function guardSql(rawSql: string, dialect: Dialect, scope: GuardScope, ma
    * 对「没有表可访问的用户」来说，任何涉及物理表的查询都是越权。
    * 纯常量查询（`SELECT 1`）不引用物理表，仍然放行。
    */
+  /**
+   * CTE 名优先从 AST 拿（能正确区分「CTE 叫 t」与「真有一张表叫 t」）；
+   * 拿不到时退回「`xxx AS (`」这条正则。
+   */
+  const cteNames = ast ? ast.ctes : null;
+  const prefixes = (scope.allowSchemaPrefixes ?? []).map((p) => `${p.toLowerCase()}.`);
+  /**
+   * `referencedTables()` 对 `run_cache."run_x"` 会**同时**返回 `run_cache.run_x` 与裸名 `run_x`
+   * （它对带 schema 的引用一向两种都返回，便于调用方按任意口径匹配）。
+   * 前缀放行只能认出带前缀的那条，裸名那条会被判成未授权（实测踩过）。
+   * 所以这里把「带前缀引用的裸名部分」也视为已放行 —— 裸名本身不构成越权：
+   * 真正决定能不能读的是 ②.5 已做完的注册表校验。
+   */
+  const bareAllowed = new Set<string>();
+  for (const t of referencedTables(sql)) {
+    const key = t.toLowerCase();
+    for (const p of prefixes) {
+      if (key.startsWith(p)) bareAllowed.add(key.slice(p.length));
+    }
+  }
   const unknown = referencedTables(sql).filter((t) => {
     const key = t.toLowerCase();
     if (allowed.has(key)) return false;
+    // 结果表：前缀放行（注册表校验在 ②.5 已做完）
+    if (prefixes.some((p) => key.startsWith(p))) return false;
+    if (bareAllowed.has(key)) return false;
+    if (cteNames) return !cteNames.has(key.split(".").pop() ?? key);
     // CTE 名称（WITH xxx AS）视作合法
     return !new RegExp(`\\b${escapeRe(key)}\\s+as\\s*\\(`, "i").test(bare);
   });
@@ -153,8 +200,12 @@ export function guardSql(rawSql: string, dialect: Dialect, scope: GuardScope, ma
   }
 
   const warnings: string[] = [];
-  // 自动补 LIMIT
-  const hasLimit = /\blimit\s+\d+/i.test(bare);
+  /**
+   * 自动补 LIMIT。
+   * AST 可用时看**顶层** limit 节点：正则会被子查询里的 `LIMIT` 骗过去，
+   * 于是外层全表扫描却不追加 LIMIT —— 这正是原来最危险的一类漏判。
+   */
+  const hasLimit = ast ? ast.hasLimit : /\blimit\s+\d+/i.test(bare);
   if (!hasLimit) {
     const dialectLimit = dialect === "clickhouse" ? `LIMIT ${maxRows}` : `LIMIT ${maxRows}`;
     sql = `${sql}\n${dialectLimit}`;

@@ -39,6 +39,16 @@ import { shouldRetryExecution } from "@/server/sql/retry";
 import { withTimeout, type Dialect, type Driver } from "@/server/connectors";
 import type { AppliedFilters, AppliedMasks } from "@/server/policy/scope";
 import { ToolError, type ToolContext } from "./context";
+import {
+  expandSelectStar,
+  findMaskedMisuse,
+  hasAggregate,
+  hasJoin,
+  replaceResultRefs,
+  scanResultRefs,
+} from "./refs";
+import { resolveRunMeta } from "./result-runs";
+import { CACHE_SCHEMA } from "./refs";
 import { rankError, type RankedError } from "./error-codes";
 import {
   bulkInsert,
@@ -227,6 +237,73 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
   );
   if (expand.expanded.length > 0) sql = expand.sql;
 
+  /* ================================================================ ②.5b 结果表引用
+   *
+   * 把 `abi://<runId>` / `run_cache."<runId>"` / 裸 `run_xxx` 统一改写为 `run_cache."<runId>"`。
+   *
+   * **为什么必须在 guard 之前**：`referencedTables()` 会在 `:` 处把 `abi://run_x` 截成表名 `abi`，
+   * 闸门随即报「引用了未授权的表：abi」。改写之后闸门只会看到 `run_cache.<runId>`，
+   * 而那个前缀是显式放行的（放行前提：这里已经做完注册表校验）。
+   *
+   * 注册表校验（存在 / 归属 / 状态 / 过期）在下面逐条做，**比白名单更严**。
+   */
+  const resultRefs = scanResultRefs(sql, { workspace: isWorkspace });
+  if (resultRefs.length > 0) {
+    if (!isWorkspace) {
+      /**
+       * 物理源查询里出现结果表引用 = 跨源。不允许：
+       * 结果表在 workspace 库，物理源是另一套方言（ClickHouse / MySQL），根本连不上。
+       */
+      throw new ToolError(
+        `不能在这里引用中间结果（${resultRefs[0]!.raw}）：本查询走的是物理数据源 ${input.datasourceId}`,
+        "guard_blocked",
+        [
+          "对中间结果做二次计算时，datasourceId 必须填 'workspace'",
+          "跨数据源的多步计算请拆成两次 execute_sql",
+        ],
+      );
+    }
+    const resolved: string[] = [];
+    for (const ref of resultRefs) {
+      const hit = await resolveRunMeta(ref.runId, ctx.user.id);
+      if (!hit.ok) {
+        // 不区分「不存在」与「别人的」：防枚举
+        throw new ToolError(`找不到结果 ${ref.runId}（可能已过期或不属于当前用户）`, "not_found", [
+          "runId 必须来自 execute_sql 的返回",
+          "用 list_query_runs 可以找回最近的 runId",
+        ]);
+      }
+      if (hit.expired) {
+        // 过期是可修复的：带上原 SQL，模型可以立刻重跑恢复
+        return {
+          runId: "",
+          status: "error",
+          error: {
+            code: "CACHE_EXPIRED",
+            message: `引用的结果 ${ref.runId} 已过期被清理`,
+            verdict: "FIXABLE",
+            hints: [
+              `先重新执行上一步（datasourceId=${hit.run.datasourceId}），再用新的 runId 引用`,
+              "重跑时保持同样的 SQL，不要改口径",
+            ],
+            expiredRun: {
+              runId: hit.run.runId,
+              datasourceId: hit.run.datasourceId,
+              inputSql: hit.run.inputSql,
+              sourceRunIds: hit.run.sourceRunIds,
+            },
+          },
+          appliedRewrites: rewrites,
+          executedSql: sql,
+          warnings: [],
+        };
+      }
+      resolved.push(ref.runId);
+    }
+    sql = replaceResultRefs(sql, resultRefs);
+    rewrites.resolvedRefs = [...new Set(resolved)];
+  }
+
   /* ================================================================ ②.6 JOIN 治理校验
    *
    * 「这条 SQL 的 JOIN 是否落在治理关系内」。放在闸门之前、用改写后的 SQL（表名已限定、派生字段已展开），
@@ -238,7 +315,7 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
 
   /* ================================================================ ③ 安全闸门 */
 
-  const guarded = guardSql(sql, dialect, { allowedTables, blockedColumns }, maxRows);
+  const guarded = guardSql(sql, dialect, { allowedTables, blockedColumns, allowSchemaPrefixes: [CACHE_SCHEMA] }, maxRows);
   if (!guarded.ok) {
     // 闸门拦截是确定性拒绝：重试同一写法没有意义
     throw new ToolError(`SQL 安全检查未通过：${guarded.reason}`, "guard_blocked", [
@@ -270,6 +347,75 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
     throw new ToolError(`字段 ${rewritten.blocked.join("、")} 受数据范围保护，不允许查询`, "forbidden", [
       "用 get_table_detail 查看该表可用的列",
     ]);
+  }
+
+  /* ================================================================ ⑥.5 语义护栏
+   *
+   * 引用中间结果时，有两类错误是「SQL 语法完全正确、结果却一定错」的：
+   *   1. 拿**被截断**的中间表做全量聚合 / JOIN —— 数对不上，而且没人看得出
+   *   2. 拿**被脱敏**的列做关联键 / 分组键 —— 全部 `'******'`，直接笛卡尔积
+   * 这两种必须在执行前拦下，否则给用户的是「看着很像真的」的错答案。
+   */
+  if (isWorkspace && rewrites.resolvedRefs && rewrites.resolvedRefs.length > 0) {
+    const upstream = await Promise.all(rewrites.resolvedRefs.map((id) => resolveRunMeta(id, ctx.user.id)));
+    const truncated = upstream.filter((u) => u.ok && !u.expired && !u.run.isComplete).map((u) => (u.ok ? u.run : null));
+    const wantsFullScan = hasAggregate(sql) || hasJoin(sql);
+    if (truncated.length > 0 && wantsFullScan) {
+      const first = truncated[0]!;
+      return {
+        runId: "",
+        status: "error",
+        error: {
+          code: "TRUNCATED_SOURCE",
+          message:
+            `中间结果 ${first.runId} 只保存了前 ${first.totalRows} 行（原库还有更多数据），` +
+            `不能直接拿它做聚合或关联，否则结果会偏小。`,
+          verdict: "UNFIXABLE",
+          hints: [
+            "全量聚合 / 跨表关联请回到原物理数据源，用一条 SQL 直接算（不要经过中间结果）",
+            `如果只是要看前 ${first.totalRows} 行的分布，去掉聚合与 JOIN 后再查`,
+          ],
+        },
+        appliedRewrites: rewrites,
+        executedSql: sql,
+        warnings: [],
+      };
+    }
+
+    const masked = [...new Set(upstream.flatMap((u) => (u.ok ? u.run.maskedColumns : [])))];
+    const misuse = findMaskedMisuse(sql, masked);
+    if (misuse) {
+      return {
+        runId: "",
+        status: "error",
+        error: {
+          code: "MASKED_KEY_JOIN",
+          message: `脱敏列 ${misuse} 不能用作关联键、分组键或聚合对象：它的值全部是 '******'，结果会失真。`,
+          verdict: "FIXABLE",
+          hints: [
+            "换一个未脱敏的键（如订单号、客户 id、日期）做关联或分组",
+            "如果确实需要按该维度统计，请回原库用单条 SQL 计算，不要经过中间结果",
+          ],
+        },
+        appliedRewrites: rewrites,
+        executedSql: sql,
+        warnings: [],
+      };
+    }
+  }
+
+  /* ================================================================ ⑥.6 workspace 的 SELECT *
+   *
+   * 结果表里有 `_abi_user` 租户列。`SELECT *` 会把它吐给模型，既暴露内部结构，
+   * 也让返回列与 columns[] 对不上。能安全展开时就展开（只处理单表简单形态）。
+   */
+  if (isWorkspace && rewrites.resolvedRefs && rewrites.resolvedRefs.length > 0) {
+    const colMap = new Map<string, string[]>();
+    for (const id of rewrites.resolvedRefs) {
+      const hit = await resolveRunMeta(id, ctx.user.id);
+      if (hit.ok) colMap.set(id, hit.run.columns.map((c) => c.name));
+    }
+    sql = expandSelectStar(sql, colMap);
   }
 
   /* ================================================================ ⑥.5 dryRun */
