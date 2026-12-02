@@ -7,7 +7,7 @@
  * 用户就会拿过期数据当实时结果看——那是展示层最严重的一类错误。
  */
 import assert from "node:assert/strict";
-import { assetStatus, canPageMore, formatExpiry, shownRatio } from "../src/app/(console)/chat/asset-logic";
+import { assetStatus, canPageMore, evidenceTableKey, formatExpiry, shownRatio } from "../src/app/(console)/chat/asset-logic";
 
 let passed = 0;
 let failed = 0;
@@ -81,6 +81,25 @@ test("服务端说没有更多 → 不能翻", () => {
 test("已显示完 totalRows → 不能翻（防重复请求）", () => {
   const a = { runId: "run_x", cached: true, expiresAt: future, rows: [], totalRows: 100 };
   assert.equal(canPageMore(a, 100, true, NOW), false);
+});
+
+console.log("\n[evidenceTableKey · 防重复 key]");
+
+test("不同表即使 objectId 与 schema 边界粘连也不会撞 key（真实回归）", () => {
+  const a = { objectId: "obj_cca50280b84d4d0492d4", schemaName: "pd_shanxi", name: "public_da_tie_line_plan" };
+  const b = { objectId: "obj_d85c3f08197348629c30", schemaName: "pd_shanxi", name: "public_da_ne_load_forecast" };
+  assert.notEqual(evidenceTableKey(a, 0), evidenceTableKey(b, 1));
+});
+
+test("objectId 缺失时仍然唯一", () => {
+  const a = { schemaName: "public", name: "t1" };
+  const b = { schemaName: "public", name: "t2" };
+  assert.notEqual(evidenceTableKey(a, 0), evidenceTableKey(b, 1));
+});
+
+test("完全相同的两条（上游重复）靠下标兜底也不撞", () => {
+  const t = { objectId: "obj_x", schemaName: "public", name: "t1" };
+  assert.notEqual(evidenceTableKey(t, 0), evidenceTableKey(t, 1));
 });
 
 console.log("\n[formatExpiry]");

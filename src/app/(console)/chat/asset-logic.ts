@@ -61,3 +61,21 @@ export function formatExpiry(iso: string | undefined, now: number = Date.now()):
   const m = Math.max(1, Math.floor((ms % 3_600_000) / 60_000));
   return `${m} 分钟后过期`;
 }
+
+/**
+ * 证据表列表的 React key。
+ *
+ * 踩过的坑：原实现是 `` `${objectId ?? ""}${schemaName ?? ""}.${name}` `` ——
+ * `objectId` 与 `schemaName` 之间**没有分隔符**，于是
+ *   `obj_cca50280b84d4d0492d4` + `pd_shanxi.public_da_tie_line_plan`
+ * 会被粘成一个串，和另一张表拼出来的结果撞成同一个 key，React 直接报重复 key。
+ *
+ * 这里用 `|` 分隔并把缺失值写成 `-`，保证「字段边界」永远可辨；
+ * 末尾带上下标，即使上游真给了重复条目也不会炸。
+ */
+export function evidenceTableKey(
+  t: { objectId?: string; schemaName?: string; name?: string },
+  index: number,
+): string {
+  return `${t.objectId ?? "-"}|${t.schemaName ?? "-"}|${t.name ?? "-"}|${index}`;
+}

@@ -21,6 +21,7 @@ import { queryRuns } from "@/server/db/schema";
 import { and, eq, inArray } from "drizzle-orm";
 import { getConversation, listTurns } from "@/server/agent/turns";
 import type { TaskOutcome } from "@/server/agent/run-stream";
+import { workspaceStatus } from "@/server/workspace/pool";
 
 export const dynamic = "force-dynamic";
 
@@ -35,7 +36,17 @@ export type ConversationAsset = {
   columns: { name: string; type: string }[];
   totalRows: number;
   isComplete: boolean;
-  /** 现在（不是当时）还能不能用 */
+  /**
+   * 现在（不是当时）的状态，三态必分清：
+   *   - `available`：结果表还在，能翻页 / 能 abi:// 引用
+   *   - `expired`  ：曾经落过盘，但已过期被 GC
+   *   - `snapshot` ：**从未落盘**（当时写入失败 / 部署没配结果工作区）
+   *
+   * 为什么必须区分：把「从未落盘」显示成「已过期」会让用户去等一个永远不会恢复的东西，
+   * 而且掩盖了真正的部署配置问题（实测就踩过：没配 ABI_WORKSPACE_URL）。
+   */
+  status: "available" | "expired" | "snapshot";
+  /** 现在还能不能用（== status === "available"） */
   available: boolean;
   expiresAt: string | null;
   /** 过期时可拿来重跑 */
@@ -68,7 +79,10 @@ export async function GET(req: NextRequest) {
         datasourceId: t.datasourceId,
       });
     }
-    if (refs.length === 0) return Response.json({ assets: [] });
+    if (refs.length === 0) {
+      const ws = workspaceStatus();
+      return Response.json({ assets: [], workspace: { enabled: ws.enabled, reason: ws.reason ?? "" } });
+    }
 
     /** 2) 实时查台账（只查一次，按 runId 批量） */
     const rows = await db
@@ -80,13 +94,33 @@ export async function GET(req: NextRequest) {
 
     const assets: ConversationAsset[] = refs.map((ref) => {
       const row = byRun.get(ref.runId);
-      const available = Boolean(row && row.cacheActive === 1 && row.expiresAt > now);
+      /**
+       * 三态判定（顺序有意义）：
+       *   1. 台账里 cache_active=1 但已过期 → expired（确实有过，被 GC 了）
+       *   2. 台账里 cache_active=0 或压根没有这条记录 → snapshot（从未落盘）
+       *   3. 否则 available
+       *
+       * `expiresAt` 为 0 表示「非缓存行」，不能用它判断过期 —— 那会把「从未落盘」判成「已过期」。
+       */
+      const status: ConversationAsset["status"] = !row
+        ? "snapshot"
+        : row.cacheActive !== 1
+          ? "snapshot"
+          : row.expiresAt > now
+            ? "available"
+            : "expired";
+      const available = status === "available";
       let columns: ConversationAsset["columns"] = [];
       try {
         columns = row ? (JSON.parse(row.columnsJson) as ConversationAsset["columns"]) : [];
       } catch {
         columns = [];
       }
+      /**
+       * 未持久化时把**当时的原因**带给前端。
+       * 没有它，用户只看到「未持久化」，却不知道是部署没配结果工作区还是写入失败——
+       * 前者要改配置，后者可直接重试，处理方式完全不同。
+       */
       return {
         runId: ref.runId,
         turnId: ref.turnId,
@@ -96,6 +130,7 @@ export async function GET(req: NextRequest) {
         columns,
         totalRows: row?.rowCount ?? 0,
         isComplete: row ? row.isComplete === 1 : true,
+        status,
         available,
         expiresAt: available && row ? new Date(row.expiresAt * 1000).toISOString() : null,
         inputSql: row?.sqlText ?? "",
@@ -103,6 +138,14 @@ export async function GET(req: NextRequest) {
       };
     });
 
-    return Response.json({ assets });
+    /**
+     * 附带结果工作区的启用状态：全部是 snapshot 时，前端要能告诉用户
+     * 「是部署没配 ABI_WORKSPACE_URL」还是「写入失败，可重试」——两者处理方式完全不同。
+     */
+    const workspace = workspaceStatus();
+    return Response.json({
+      assets,
+      workspace: { enabled: workspace.enabled, reason: workspace.reason ?? "" },
+    });
   });
 }

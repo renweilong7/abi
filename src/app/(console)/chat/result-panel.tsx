@@ -45,6 +45,7 @@ import { cn } from "@/components/ui/cn";
 import { formatNumber } from "@/lib/utils";
 import type { TaskOutcome } from "./chat-types";
 import { DatasetAssetCard } from "./dataset-asset-card";
+import { evidenceTableKey } from "./asset-logic";
 
 const PALETTE = ["#1E40AF", "#D97706", "#059669", "#7C3AED", "#DC2626", "#0891B2", "#65A30D", "#DB2777"];
 const TOOLTIP_STYLE: React.CSSProperties = {
@@ -334,8 +335,17 @@ function EvidenceSection({ evidence }: { evidence: NonNullable<TaskOutcome["evid
             <div>
               <p className="mb-1 text-[11.5px] font-medium text-slate-500">用到的表</p>
               <ul className="space-y-1">
-                {evidence.tables.slice(0, 12).map((t) => (
-                  <li key={`${t.objectId ?? ""}${t.schemaName ?? ""}.${t.name}`} className="flex flex-wrap items-baseline gap-x-2 text-[12px]">
+                {evidence.tables.slice(0, 12).map((t, i) => (
+                  /**
+                   * key 必须**全局唯一**。拼接里 `objectId` 与 `schemaName` 之间原先漏了分隔符，
+                   * `obj_xxx` + `pd.public_da_tie_line_plan` 会粘成一个串；一旦同一张表在不同来源
+                   * 出现两次（search_assets 与 get_table_detail 都登记过），就会撞成重复 key。
+                   * 这里用显式分隔符 + 下标兜底：即使上游数据有重复，渲染也不会炸。
+                   */
+                  <li
+                    key={evidenceTableKey(t, i)}
+                    className="flex flex-wrap items-baseline gap-x-2 text-[12px]"
+                  >
                     <span className="badge-blue">
                       <Table2 className="h-3 w-3" />
                       {t.schemaName && t.schemaName !== "main" ? `${t.schemaName}.` : ""}

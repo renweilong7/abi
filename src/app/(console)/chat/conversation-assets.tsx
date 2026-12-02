@@ -27,6 +27,8 @@ export type ConversationAsset = {
   columns: { name: string; type: string }[];
   totalRows: number;
   isComplete: boolean;
+  /** 三态：可用 / 已过期 / 从未落盘（不是过期，别再让用户等） */
+  status: "available" | "expired" | "snapshot";
   available: boolean;
   expiresAt: string | null;
   inputSql: string;
@@ -45,6 +47,8 @@ export function ConversationAssets({
   refreshKey?: number;
 }) {
   const [assets, setAssets] = useState<ConversationAsset[] | null>(null);
+  /** 结果工作区没启用时，所有结果都会是 snapshot —— 给出确切原因，而不是让用户反复重试 */
+  const [wsReason, setWsReason] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
@@ -57,9 +61,14 @@ export function ConversationAssets({
     setError("");
     try {
       const res = await fetch(`/api/conversations/assets?id=${encodeURIComponent(conversationId)}`);
-      const body = (await res.json()) as { assets?: ConversationAsset[]; error?: string };
+      const body = (await res.json()) as {
+        assets?: ConversationAsset[];
+        error?: string;
+        workspace?: { enabled: boolean; reason: string };
+      };
       if (!res.ok) throw new Error(body.error ?? "加载失败");
       setAssets(body.assets ?? []);
+      setWsReason(body.workspace && !body.workspace.enabled ? body.workspace.reason : "");
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -118,6 +127,14 @@ export function ConversationAssets({
         </button>
       </div>
 
+      {wsReason && (
+        <div className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-[11px] leading-relaxed text-slate-600">
+          <b>结果工作区未启用</b>（{wsReason}）。
+          开启后每次查询的结果会持久化成 PG 表（保留 24 小时），这里才会显示「可用」，
+          也才能翻页、才能用 <code className="rounded bg-white px-1">abi://</code> 做多步分析。
+        </div>
+      )}
+
       {assets.map((a) => (
         <AssetRow key={a.runId} asset={a} onJump={onJumpToTurn} />
       ))}
@@ -148,7 +165,11 @@ function AssetRow({ asset, onJump }: { asset: ConversationAsset; onJump?: (turnI
     <div
       className={cn(
         "rounded-lg border bg-white px-2.5 py-2",
-        asset.available ? "border-slate-200" : "border-amber-200 bg-amber-50/40",
+        asset.status === "expired"
+          ? "border-amber-200 bg-amber-50/40"
+          : asset.status === "snapshot"
+            ? "border-slate-200 bg-slate-50/50"
+            : "border-slate-200",
       )}
     >
       <div className="flex items-start justify-between gap-2">
@@ -163,14 +184,20 @@ function AssetRow({ asset, onJump }: { asset: ConversationAsset; onJump?: (turnI
             {asset.question}
           </p>
         </button>
-        {asset.available ? (
+        {asset.status === "available" && (
           <span className="shrink-0 rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 ring-1 ring-emerald-200">
             可用
           </span>
-        ) : (
+        )}
+        {asset.status === "expired" && (
           <span className="flex shrink-0 items-center gap-0.5 rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 ring-1 ring-amber-200">
             <History className="h-2.5 w-2.5" />
             已过期
+          </span>
+        )}
+        {asset.status === "snapshot" && (
+          <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-500 ring-1 ring-slate-200" title="当时没有写入结果表">
+            未持久化
           </span>
         )}
       </div>
@@ -192,10 +219,16 @@ function AssetRow({ asset, onJump }: { asset: ConversationAsset; onJump?: (turnI
         </span>
       </div>
 
-      {!asset.available && (
+      {asset.status === "expired" && (
         <p className="mt-1 flex items-start gap-1 text-[10.5px] leading-snug text-amber-800">
           <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
           历史快照，结果表已过期（保留 24 小时）。原 SQL 仍可复用。
+        </p>
+      )}
+      {asset.status === "snapshot" && (
+        <p className="mt-1 flex items-start gap-1 text-[10.5px] leading-snug text-slate-500">
+          <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
+          当时没有写入结果表（部署未启用结果工作区，或写入失败），只有这次对话里的快照。
         </p>
       )}
     </div>
