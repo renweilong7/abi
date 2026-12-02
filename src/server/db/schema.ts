@@ -141,6 +141,25 @@ export const objects = sqliteTable(
     /** 时间维度字段：问数时用于「本月/近7天」等时间问题的默认截断字段 */
     timeDimension: text("time_dimension").notNull().default(""),
     /**
+     * 业务粒度键：JSON string[]，**用哪几列的组合作唯一定位一行**，例如
+     *   ["order_id"]              一行 = 一个订单
+     *   ["order_no", "sku_id"]    一行 = 一个订单里的一个商品
+     *
+     * 和主键（is_pk）/ 关联关系的区别：
+     *   - 主键与关联关系描述的是**技术结构**（能不能连、怎么连）；
+     *   - 粒度描述的是**业务含义**（这一行到底算一条什么），物理主键不一定等于业务粒度
+     *     （流水表主键是自增 id，业务粒度却是「客户 + 天」），视图可能根本没有主键。
+     *
+     * 用途：随 get_table_detail 下发给模型，避免两类典型错误——
+     *   ① 把「一行」当成人/订单去 count，得到翻倍的数；
+     *   ② 选错 base 表或 join 方向，把明细乘了维度造成重复求和。
+     * 它**不参与 SQL 改写**：不像 default_filter 那样强制注入，只是一条供模型判断的口径声明。
+     * 读写统一走 govern/grain.ts，不要直接 JSON.parse。
+     */
+    grain: text("grain").notNull().default("[]"),
+    /** 粒度补充说明（自然语言，如「每天只保留首条」）；不参与 SQL，只给模型解释用 */
+    grainNote: text("grain_note").notNull().default(""),
+    /**
      * 表级默认筛选：JSON Predicate[]（见 govern/predicate.ts），例如
      *   [{"column":"status","op":"=","values":["paid"]},{"column":"deleted","op":"=","values":["0"]}]
      *

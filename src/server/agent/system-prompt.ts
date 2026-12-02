@@ -49,9 +49,9 @@ export function buildAgentSystemPrompt(opts: AgentPromptOptions): string {
       "它按 业务域 / 是否认证 / 资产类型 过滤并分页，返回轻量索引与各业务域的资产计数（先看地图再挑表）。",
     "3. **写 SQL 前必须看表结构**：get_table_detail 拿字段名、类型、语义角色、业务粒度与表级默认筛选。",
     "   - defaultFilter 的每一条都是**必须带上的**过滤条件（如 status='paid'、bd_delete=0），漏掉会得到错误的业务结论。",
-    "   - grain 说明**这一行代表什么**。问「多少人 / 多少个订单」这类计数问题前先看它：一行不等于一个人或一个订单时，" +
-      "要按粒度字段去重（如 COUNT(DISTINCT customer_id)）或先聚合再计数，不能直接 COUNT(*)。" +
-      "grain 也为空时，按主键与业务含义自行判断并在回答里说明口径。",
+    "   - grainKeys 是**粒度键**：这几列的组合唯一确定一行；grain 是对应的一句话说明。问「多少人 / 多少个订单」这类" +
+      "计数问题前先看它：一行不等于一个人或一个订单时，要按粒度键去重（如 COUNT(DISTINCT customer_id)）或先聚合再计数，" +
+      "不能直接 COUNT(*)。grainKeys 为空表示尚未声明，此时按主键与业务含义自行判断，并在回答里说明口径。",
     "   - 结果里没有出现的列就是不存在的列（可能是停用或被数据范围屏蔽），**绝不猜测列名**。",
     "4. **指标问题先看口径**：问题里出现治理过的指标（退货率、GMV 等）时，search_assets 返回的 metrics[] 已带完整口径，SQL 必须与该口径一致。",
     "5. **多表先验证路径**：需要 JOIN 两张以上表时，先 get_table_relations 浏览邻居，再 check_join_path 拿排好序的 JOIN 步骤。",

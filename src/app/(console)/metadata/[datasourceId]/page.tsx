@@ -7,6 +7,7 @@ import { accessPlanFor, tableAllowed } from "@/server/policy/access";
 import { parseJson } from "@/lib/utils";
 import { loadFieldTags, tableDomains } from "@/server/govern/field-assets";
 import { normalizeDefaultFilter } from "@/server/govern/default-filter";
+import { parseGrainKeys } from "@/server/govern/grain";
 import { FieldsConfig } from "./config-client";
 
 export const dynamic = "force-dynamic";
@@ -133,6 +134,9 @@ export default async function Page({
           sizeBytes: o.sizeBytes,
           lastSyncedAt: o.lastSyncedAt,
           timeDimension: o.timeDimension,
+          // 业务粒度键：用哪几列唯一定位一行（随问数上下文下发）
+          grain: parseGrainKeys(o.grain),
+          grainNote: o.grainNote,
           // 表级默认筛选：下游使用这张表时必须带上的条件
           defaultFilter: normalizeDefaultFilter(o.defaultFilter),
           domains,

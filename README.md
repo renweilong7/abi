@@ -123,6 +123,16 @@ npm run typecheck  # 类型检查
      （子查询 / CTE / 自关联 / JOIN 都覆盖，聚合之前生效，不把 LEFT JOIN 降级成 INNER），
      已经带了条件的不重复包一层。样例数据预览同样先过滤。
   与「数据范围」的分工：数据范围限定**某个账号**能看哪些行；默认筛选是**这张表在业务上代表哪些行**，对所有访问者一致。
+- **业务粒度**：「元数据配置 → 表级配置」里**选哪几列的组合唯一定位一行**（粒度键，可多选），
+  外加一句可选补充说明。例如订单表选 `order_id`；订单商品表选 `order_no + sku_id`；
+  流水表选 `customer_id + stat_date`。可见字段都可选，停用字段不可选；已选的键后来被停用会明确提示重新保存。
+  为什么不是主键：物理主键是**技术结构**，不一定等于业务粒度（流水表主键是自增 id，业务粒度是「客户 + 天」），
+  视图还可能没有主键，所以单独声明、而不是从主键/关联关系推导。
+  为什么不是自由文本：一句话模型读得懂，但抠不出确定的列名；粒度键是**可执行**的声明，
+  模型拿到就能写 `COUNT(DISTINCT a, b)` 或"先聚合再计数"。
+  它**不改写 SQL**，只随 `get_table_detail` 下发给模型（`grainKeys` 给机器、`grain` 给人听），用来避免两类典型错误：
+  直接把「一行」当成人/订单去 `COUNT(*)`（数字翻倍）、选错 base 表或 join 方向（明细被维度乘开）。
+  与默认筛选的分工：默认筛选管**哪些行参与**（执行期强制注入），业务粒度管**一行算几条**（口径声明）。
 - **数据质量**：完整性/唯一性/有效性/及时性/准确性五维规则，直接在源库执行，结果留痕可追溯 SQL
 
 ### 2.3 智能问数
@@ -207,7 +217,7 @@ src/
     ├── govern/               扫描、画像与分类、质量执行、结构化条件、表级默认筛选
     ├── policy/               数据范围与默认筛选的 SQL 改写、数据集授权
     ├── agent/                Agent 运行时（系统提示词、轮次、SSE 任务流）
-    ├── tools/                9 个 MCP 工具（注册表 / 上下文 / 权限判定）
+    ├── tools/                10 个 MCP 工具（注册表 / 上下文 / 权限判定）
     ├── mcp/                  MCP Server（JSON-RPC）+ Bearer 鉴权
     ├── sql/                  SQL 闸门、方言修复、库名限定、错误重试
     ├── graph/                关联寻路引擎（多跳路由 / 桥接表 / fanout 检测）
@@ -231,7 +241,7 @@ design-system/abi/MASTER.md   设计系统（颜色、字体、组件规范）
 | GET/POST/DELETE | `/api/datasources/libraries` | 库（schema）浏览 |
 | POST | `/api/datasources/test` | 新增前连通性测试 |
 | POST | `/api/scan` | 扫描元数据（可画像） |
-| GET/PATCH/PUT | `/api/catalog` · `/api/catalog/[id]` | 目录查询、表/字段治理信息维护（含表级默认筛选 `defaultFilter`，字段须存在且启用，写入进审计） |
+| GET/PATCH/PUT | `/api/catalog` · `/api/catalog/[id]` | 目录查询、表/字段治理信息维护（含表级默认筛选 `defaultFilter`、业务粒度键 `grain` 与补充说明 `grainNote`；筛选的字段须存在且启用，写入进审计） |
 | GET/POST | `/api/semantic` | 纳入问数召回、同义词 |
 | GET/POST | `/api/semantic/relations` | 表关联关系（新建/改基数/启停/删除/按命名推荐/同步源库外键） |
 | GET/POST/PATCH | `/api/field-assets` | 字段标签与别名 |

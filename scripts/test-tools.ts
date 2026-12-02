@@ -222,11 +222,19 @@ if (!ds || !admin || objectCount === 0) {
       const { result } = await runTool(getToolDef("get_table_detail")!, { datasourceId: ds.id, tableId: sample.id }, ctx);
       assert.equal(result.ok, true, !result.ok ? result.error.message : "");
       if (result.ok) {
-        const d = result.data as { columns: unknown[]; dialect: string; dialectHints: string; defaultFilter: unknown[]; grain: string };
+        const d = result.data as {
+          columns: unknown[];
+          dialect: string;
+          dialectHints: string;
+          defaultFilter: unknown[];
+          grainKeys: string[];
+          grain: string;
+        };
         assert.ok(d.columns.length > 0, "没有返回任何列");
         assert.ok(d.dialectHints.length > 10, "缺少方言提示");
         assert.ok(Array.isArray(d.defaultFilter));
-        // 业务粒度：未配置时是空串（不能是 undefined，否则模型看到的是缺失字段）
+        // 业务粒度：未配置时 grainKeys 是空数组、grain 是空串（不能是 undefined，否则模型看到的是缺失字段）
+        assert.ok(Array.isArray(d.grainKeys), "grainKeys 缺失");
         assert.equal(typeof d.grain, "string", "grain 字段缺失");
       }
     });

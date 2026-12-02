@@ -385,18 +385,28 @@ async function seedPlatform(demoTables: number, demoOrders: number) {
     fact_orders: "order_date",
     fact_visits: "visit_date",
   };
+  /** 演示表的业务粒度键：哪几列的组合唯一定位一行（随 get_table_detail 下发给模型） */
+  const grainOf: Record<string, string[]> = {
+    fact_orders: ["order_id"],
+    dim_customer: ["customer_id"],
+    dim_product: ["product_id"],
+    dim_region: ["region_id"],
+    fact_visits: ["visit_id"],
+  };
   for (const [name, display, comment, domain, sens, cert, rows] of tables) {
     const oid = id();
     objId[name as string] = oid;
     await db.execute({
-      sql: "INSERT INTO objects VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-      // 列顺序见 src/server/db/ddl.ts 的 objects 表定义（含 synced_comment / time_dimension）
+      sql: "INSERT INTO objects VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+      // 列顺序见 src/server/db/ddl.ts 的 objects 表定义（含 synced_comment / time_dimension / grain / grain_note）
       args: [
         oid, dsId, "main", name as string, "table", comment as string, display as string,
         comment as string, rows as number, 0, sens as string, domain as string, "", cert as number, 0,
         t, /* last_synced_at */
         comment as string, /* synced_comment */
         timeDim[name as string] ?? "", /* time_dimension */
+        JSON.stringify(grainOf[name as string] ?? []), /* grain */
+        "", /* grain_note */
         0, /* missing */
       ],
     });

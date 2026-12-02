@@ -81,8 +81,10 @@ type TableNode = {
   sizeBytes: number | null;
   lastSyncedAt: number;
   timeDimension: string;
-  /** 业务粒度：一句话声明「一行代表什么」，例如「一行 = 一个订单商品」 */
-  grain: string;
+  /** 业务粒度键：用哪几列的组合唯一定位一行，例如 ["order_no","sku_id"] */
+  grain: string[];
+  /** 业务粒度的补充说明（如「只保留每个客户每天的首次访问」） */
+  grainNote: string;
   domains: string[];
   historicalDomain: string;
   inSemanticLayer: boolean;
@@ -357,8 +359,10 @@ export function FieldsConfig({
     sensitivity?: string;
     certified?: boolean;
     timeDimension?: string;
-    /** 业务粒度：一行代表什么（一句话） */
-    grain?: string;
+    /** 业务粒度键：选哪些列唯一定位一行 */
+    grain?: string[];
+    /** 业务粒度的补充说明 */
+    grainNote?: string;
     defaultFilter?: DefaultFilterTree;
   }) {
     if (!selTable) return;
@@ -366,12 +370,12 @@ export function FieldsConfig({
     setSaving(true);
     patchLocalTable(selTable.id, patch as Partial<TableNode>);
     try {
-      const { timeDimension, grain, defaultFilter, ...rest } = patch;
+      const { timeDimension, grain, grainNote, defaultFilter, ...rest } = patch;
       if (timeDimension !== undefined) {
         await api(`/api/catalog/${selTable.id}`, { method: "PATCH", body: JSON.stringify({ timeDimension }) });
       }
-      if (grain !== undefined) {
-        await api(`/api/catalog/${selTable.id}`, { method: "PATCH", body: JSON.stringify({ grain }) });
+      if (grain !== undefined || grainNote !== undefined) {
+        await api(`/api/catalog/${selTable.id}`, { method: "PATCH", body: JSON.stringify({ grain, grainNote }) });
       }
       if (Object.keys(rest).length) await api("/api/catalog", { method: "PATCH", body: JSON.stringify({ id: selTable.id, ...rest }) });
     } catch (e) {
@@ -1184,10 +1188,18 @@ function TablePanels({
       <GrainCard
         tableId={table.id}
         tableName={table.name}
-        primaryKey={table.columns.filter((c) => c.isPk).map((c) => c.name)}
-        initial={table.grain}
+        columns={table.columns.map((c) => ({
+          name: c.name,
+          displayName: c.displayName,
+          comment: c.comment,
+          dataType: c.dataType,
+          enabled: c.enabled,
+          isPk: c.isPk,
+        }))}
+        initialKeys={table.grain}
+        initialNote={table.grainNote}
         canWrite={canWrite}
-        onSaved={(next) => onTableSaved({ grain: next })}
+        onSaved={(next) => onTableSaved({ grain: next.keys, grainNote: next.note })}
       />
 
       <DefaultFilterCard

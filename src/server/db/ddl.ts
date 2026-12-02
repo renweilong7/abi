@@ -94,6 +94,8 @@ export const DDL: string[] = [
     synced_comment TEXT NOT NULL DEFAULT '',
     time_dimension TEXT NOT NULL DEFAULT '',
     default_filter TEXT NOT NULL DEFAULT '[]',
+    grain TEXT NOT NULL DEFAULT '[]',
+    grain_note TEXT NOT NULL DEFAULT '',
     missing INTEGER NOT NULL DEFAULT 0
   )`,
   `CREATE UNIQUE INDEX IF NOT EXISTS objects_uq ON objects(datasource_id, schema_name, name)`,

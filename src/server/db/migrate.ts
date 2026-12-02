@@ -19,6 +19,11 @@ const COLUMNS: { table: string; column: string; ddl: string }[] = [
   { table: "objects", column: "time_dimension", ddl: "ALTER TABLE objects ADD COLUMN time_dimension TEXT NOT NULL DEFAULT ''" },
   // 表级默认筛选：JSON Predicate[]，下游使用该表时强制带入（见 govern/default-filter.ts）
   { table: "objects", column: "default_filter", ddl: "ALTER TABLE objects ADD COLUMN default_filter TEXT NOT NULL DEFAULT '[]'" },
+  // 业务粒度：JSON string[] 选哪些列作为粒度键（见 govern/grain.ts）；只下发给模型做口径判断，不参与 SQL 改写。
+  // 注意：早期版本把它建成了自由文本，由 migrateGrainToColumnKeys 兜底改造
+  { table: "objects", column: "grain", ddl: "ALTER TABLE objects ADD COLUMN grain TEXT NOT NULL DEFAULT '[]'" },
+  // 粒度补充说明：自然语言，解释粒度键之外的口径（如「每天只保留首条」）
+  { table: "objects", column: "grain_note", ddl: "ALTER TABLE objects ADD COLUMN grain_note TEXT NOT NULL DEFAULT ''" },
   { table: "messages", column: "seq", ddl: "ALTER TABLE messages ADD COLUMN seq INTEGER NOT NULL DEFAULT 0" },
   // 澄清 checkpoint：独立于 conversations.context，避免被成功轮的 bumpConversation 覆盖
   { table: "conversations", column: "clarify_checkpoint", ddl: "ALTER TABLE conversations ADD COLUMN clarify_checkpoint TEXT NOT NULL DEFAULT ''" },
@@ -74,6 +79,9 @@ export async function migrate(): Promise<string[]> {
 
   const colsWrapped = await migrateRelationColumnsToJson();
   if (colsWrapped > 0) applied.push(`semantic_relations.column(JSON 数组，${colsWrapped} 行)`);
+
+  const grainFixed = await migrateGrainToColumnKeys();
+  if (grainFixed > 0) applied.push(`objects.grain(改为粒度键，${grainFixed} 行)`);
 
   // 补建可能缺失的索引（新表在 ensureSchema 里建，这里兜住老库）
   for (const stmt of [
@@ -181,6 +189,34 @@ async function migrateRelationColumnsToJson(): Promise<number> {
     touched++;
   }
   return touched;
+}
+
+/**
+ * 业务粒度：从「自由文本」改造成「选列得到的粒度键」。
+ *
+ * 早期版本把 grain 存成一句话（如「一行 = 一个订单（order_id）」），现在改成 JSON string[]。
+ * SQLite 不支持改列类型，所以这里做**列重建**；重建前的历史文本搬到 grain_note，
+ * 粒度键留空由治理人员重新勾选——文本里写没写列名无法可靠判定，宁可不猜。
+ *
+ * 幂等：只有 grain 列仍是自由文本（默认值不是 '[]'）时才重建。
+ * 注意：本函数在 COLUMNS 补列循环之后执行，此时 grain_note 一定已存在。
+ */
+async function migrateGrainToColumnKeys(): Promise<number> {
+  const info = await client.execute("PRAGMA table_info(objects)");
+  const grainCol = info.rows.find((r) => String(r.name) === "grain");
+  if (!grainCol) return 0;
+  if (String(grainCol.dflt_value ?? "") === "'[]'") return 0; // 已是粒度键格式
+
+  const legacyRows = await client.execute("SELECT count(*) AS n FROM objects WHERE grain <> ''");
+  const legacy = Number(legacyRows.rows[0]?.n ?? 0);
+
+  // 历史文本原样作为补充说明（已是合法数组的当然是空值，不会命中）
+  await client.execute(
+    "UPDATE objects SET grain_note = trim(grain) WHERE grain <> '' AND trim(grain) <> '[]'",
+  );
+  await client.execute("ALTER TABLE objects DROP COLUMN grain");
+  await client.execute("ALTER TABLE objects ADD COLUMN grain TEXT NOT NULL DEFAULT '[]'");
+  return legacy;
 }
 
 /**

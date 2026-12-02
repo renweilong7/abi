@@ -13,6 +13,7 @@ import { checkPredicates, conditionTreeSql, groupSize, parseConditionTree, type 
 import { logAudit } from "@/server/audit";
 import { guardSql } from "@/server/sql/guard";
 import { classifyColumn, guessColumnRole, guessSemanticType } from "@/server/govern/profile";
+import { GRAIN_NOTE_MAX_LEN, formatGrainKeys, parseGrainKeys, serializeGrainKeys, validateGrainKeys } from "@/server/govern/grain";
 
 /** 表详情 + 字段 + 关联治理资产 + 样例数据 */
 export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
@@ -122,6 +123,17 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
         : null,
       tableConfig: {
         timeDimension: obj.timeDimension,
+        /**
+         * 业务粒度键：用哪几列的组合唯一定位一行。
+         * 顺带把配置时的字段可用性带出来，前端据此标出「已停用 / 已不存在」的旧键，
+         * 而不是让用户看到一个空选择框却不知道为什么。
+         */
+        grain: parseGrainKeys(obj.grain),
+        grainNote: obj.grainNote,
+        grainAvailability: parseGrainKeys(obj.grain).map((name) => {
+          const c = cols.find((x) => x.name === name);
+          return { name, enabled: c ? c.enabled === 1 : false, exists: Boolean(c) };
+        }),
         inSemanticLayer: semTables.length > 0,
         /** 表级默认筛选：条件树（AND / OR / NOT + 括号），下游使用这张表时必须带上 */
         defaultFilter: normalizeDefaultFilter(obj.defaultFilter),
@@ -182,6 +194,10 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
     const { id } = await ctx.params;
     const body = await json<{
       timeDimension?: string;
+      /** 业务粒度键：选哪些列唯一定位一行（传 [] 表示清除） */
+      grain?: unknown;
+      /** 粒度补充说明（一句话；传 "" 表示清除） */
+      grainNote?: string;
       /** 表级默认筛选：Predicate[]（传 [] 表示清除） */
       /** 条件树 `{ items: [...] }`（旧数组形态也接受，等于全部 AND） */
       defaultFilter?: unknown;
@@ -235,6 +251,50 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
       }
       await db.update(objects).set({ timeDimension: body.timeDimension || "" }).where(eq(objects.id, id));
       return Response.json({ ok: true });
+    }
+
+    /**
+     * 业务粒度：「这张表的一行代表什么」，用**哪几列的组合**唯一定位一行 + 一句补充说明。
+     *
+     * 粒度键只下发给模型做口径判断，**不进入 SQL 改写**，所以校验比默认筛选宽松：
+     *   - 必须至少选一列，字段必须存在且**启用**（停用列不进任何下游，选它当粒度键没意义）
+     *   - 不许重复；顺序保留用户勾选顺序（复合键的列序在展示与提示词里保持一致）
+     * 传 [] 表示清除。写成功回传归一后的结构，前端拿它作为「已保存」的基准。
+     */
+    if (body.grain !== undefined || body.grainNote !== undefined) {
+      const session = await requireUser();
+      const [obj] = await db.select().from(objects).where(eq(objects.id, id)).limit(1);
+      if (!obj) return fail(404, "表不存在");
+
+      const patch: { grain?: string; grainNote?: string } = {};
+      let nextKeys = parseGrainKeys(obj.grain);
+      if (body.grain !== undefined) {
+        const empty = Array.isArray(body.grain) && body.grain.length === 0;
+        if (empty) nextKeys = [];
+        else {
+          const cols = await db.select().from(columns).where(and(eq(columns.objectId, id), eq(columns.enabled, 1)));
+          const { keys, err } = validateGrainKeys(body.grain, new Set(cols.map((c) => c.name)));
+          if (err) return fail(400, err);
+          nextKeys = keys;
+        }
+        patch.grain = serializeGrainKeys(nextKeys);
+      }
+      if (body.grainNote !== undefined) {
+        if (typeof body.grainNote !== "string") return fail(400, "粒度说明必须是文本");
+        patch.grainNote = body.grainNote.trim().slice(0, GRAIN_NOTE_MAX_LEN);
+      }
+      await db.update(objects).set(patch).where(eq(objects.id, id));
+      const grainNote = patch.grainNote ?? obj.grainNote;
+      const desc = `${formatGrainKeys(nextKeys) || "（清除）"}${grainNote ? ` · ${grainNote}` : ""}`;
+      await logAudit({
+        userId: session.id,
+        actorName: session.name,
+        action: "table.grain.update",
+        targetType: "table",
+        targetId: obj.id,
+        detail: `${obj.schemaName}.${obj.name} → ${desc}`,
+      });
+      return Response.json({ ok: true, grain: nextKeys, grainNote });
     }
 
     if (!body.columnId) return fail(400, "缺少 columnId");

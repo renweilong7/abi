@@ -16,6 +16,7 @@ import { and, eq } from "drizzle-orm";
 import { parseJson } from "@/lib/utils";
 import { tableAllowed } from "@/server/policy/access";
 import { normalizeDefaultFilter } from "@/server/govern/default-filter";
+import { parseGrainKeys } from "@/server/govern/grain";
 import { conditionTreeSql, leavesOf, type PredicateGroup } from "@/server/govern/predicate";
 import type { Dialect } from "@/server/connectors";
 import { columnRuleAction, flatRules } from "./policy";
@@ -45,9 +46,11 @@ export type GetTableDetailOutput = {
   /** 时间维度字段名（为空表示未配置） */
   timeDimension: string;
   /**
-   * 业务粒度：这张表的一行代表什么（为空表示治理人员未声明）。
+   * 业务粒度键：用哪几列的组合唯一定位一行（空数组表示治理人员未声明）。
    * 供模型判断「能不能直接 count」「该用哪张表当 base」「join 会不会翻倍」。
    */
+  grainKeys: string[];
+  /** 业务粒度的一句话说明（含补充说明文字），未声明时为空串；可直接读给人听 */
   grain: string;
   /** 表级默认筛选：所有查询必须带上 */
   defaultFilter: ToolDefaultFilter[];
@@ -152,13 +155,25 @@ export async function getTableDetail(input: GetTableDetailInput, ctx: ToolContex
   const timeDimension = obj.timeDimension || stConfig.timeDimension || "";
 
   /**
-   * 业务粒度连同物理主键一起给出（纯元数据，不额外查库）：
-   * 模型看到「一行 = 一个客户当天的记录」但主键是自增 id 时，就不会直接 COUNT(*) 当人数。
+   * 业务粒度：给出**可执行的粒度键**（模型能直接写 COUNT(DISTINCT a, b) 或先聚合再计数），
+   * 以及一句读得懂的话（含补充说明）。
+   *
+   * 两个字段分开给的理由：
+   *   - grainKeys 是机器用的：不要指望模型从一句话里可靠地抠列名；
+   *   - grain 是读给人听的：模型也拿它解释口径，两者都由同一次配置生成，不会漂移。
+   * 只对**仍存在且启用**的列保留键：停用列不会出现在 columns 里，给了也写不出 SQL。
    */
+  const grainKeys = parseGrainKeys(obj.grain).filter((k) => shownColumns.some((c) => c.name === k));
   const pkColumns = allCols.filter((c) => c.isPk === 1).map((c) => c.name);
-  const grain = obj.grain?.trim()
-    ? `${obj.grain.trim()}${pkColumns.length ? `（物理主键：${pkColumns.join(", ")}）` : ""}`
-    : "";
+  /** 补充说明若已带「一行 =」这类前缀就原样呈现，避免读起来像「一行 = 一个 order_id（一行 = 一个订单商品）」 */
+  const note = obj.grainNote.trim();
+  const noteIsSentence = /^一行/.test(note);
+  const grain =
+    grainKeys.length > 0
+      ? `一行 = ${grainKeys.map((k) => `一个 ${k}`).join(" + ")}${note ? (noteIsSentence ? `；${note}` : `（${note}）`) : ""}${
+          pkColumns.length ? `；物理主键：${pkColumns.join(", ")}` : ""
+        }`
+      : "";
 
   const dpredicates = normalizeDefaultFilter(obj.defaultFilter);
   const defaultFilter: ToolDefaultFilter[] = leavesOf(dpredicates as PredicateGroup).map((p) => ({
@@ -179,6 +194,7 @@ export async function getTableDetail(input: GetTableDetailInput, ctx: ToolContex
     domain: obj.domain,
     certified: obj.certified === 1,
     timeDimension,
+    grainKeys,
     grain,
     defaultFilter,
     dialect,
