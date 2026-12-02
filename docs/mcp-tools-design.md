@@ -74,7 +74,8 @@
 
 **10 个工具** = 10 个独立函数，每个对应一个**决策意图**或**安全边界**。
 
-> T1–T9 是一期设计；**T2b `browse_catalog`** 是补充的「浏览模态」入口（见下方 §2.1）。
+> T1–T9 是一期设计；**T2b `browse_catalog`** 是补充的「浏览模态」入口（见下方 §2.1）；
+> **T10 `list_query_runs`** 是多步分析落地时新增的「找回历史结果」入口（见 §3 T10）。
 
 ---
 
@@ -86,12 +87,15 @@
 | T2 | `search_assets` | "这个业务概念在哪里？" | 无 | grant 过滤 |
 | T2b | `browse_catalog` | "系统里都有哪些数据？" | 无 | grant 过滤（不可见表只给数量） |
 | T3 | `get_table_detail` | "这张表怎么用？" | 无 | column deny/mask |
-| T4 | `get_metric_definition` | "这个指标怎么算？" | 无 | 无 |
+| T4 | ~~`get_metric_definition`~~ | 已移除：口径随 `search_assets` 的 `metrics[]` 返回 | — | — |
 | T5 | `get_table_relations` | "这张表能关联谁？" | 无 | grant 过滤 |
 | T6 | `check_join_path` | "这几张表怎么 JOIN？" | 无 | 路径合法性校验 |
 | T7 | `probe_column_values` | "这个字段都有哪些值？" | 只读 SQL | grant + scope |
 | T8 | `execute_sql` | "执行这条查询" | 只读 SQL + 审计 | guard + scope + audit |
 | T9 | `read_query_result` | "翻页读结果" | 无 | runId 归属校验 |
+
+> **JOIN 治理校验有两道**：`check_join_path`（主动问路径，**未删除，仍保留**）与
+> `execute_sql` 的 `joinChecks`（每写一次 SQL 都自动检查，只出 warning）。后者覆盖前者测不到的子查询 / CTE / 手写 JOIN。
 
 ### 工具 SRP 原则
 
@@ -133,7 +137,6 @@
 ---
 
 ## §3 工具详细设计
-
 ### T1 · `list_datasources`
 
 **意图**：Agent 感知环境——当前用户被授权访问哪些数据源。
@@ -163,6 +166,31 @@ type ListDatasourcesOutput = {
   }[];
 };
 ```
+
+**输入 / 输出示例**：
+
+```jsonc
+// 输入（最常见的调用：什么都不传）
+{}
+
+// 输出
+{
+  "datasources": [
+    {
+      "id": "ds_cd714fd6cc6a4a67bd8a",
+      "name": "电商库(PostgreSQL)",
+      "type": "postgresql",
+      "dialect": "postgres",
+      "description": "本地 abi_ecom_test：订单 / 明细 / 支付 / 退货 / 流量 / 库存，用于电商场景评测",
+      "status": "ok",
+      "accessibleTableCount": 18,   // 18 张表全都在这个账号的授权范围内
+      "semanticTableCount": 3
+    }
+  ]
+}
+```
+
+> `datasources` 为空数组（而不是报错）表示这个账号一个数据源都没被授权——Agent 应直接告诉用户，而不是去猜 `datasourceId`。
 
 **安全**：
 - 只返回 `datasource_grants` 中当前用户（直接 + 角色继承）有 `allow` 且未被 `deny` 覆盖的数据源
@@ -220,8 +248,12 @@ type SearchAssetsOutput = {
     code: string;
     name: string;
     description: string;
-    agg: string;
-    /** 绑定到哪张语义表 */
+    /** 派生字段的口径：命中即带完整公式，不需要再单独查一次指标 */
+    formula: unknown;
+    inputs: { alias: string; fieldId: string; tableName?: string }[];
+    /** 指标涉及的表（跨表指标会有多个） */
+    tableNames: string[];
+    /** 归属表（单表指标时等于 tableNames[0]） */
     tableName?: string;
     score: number;
   }[];
@@ -234,8 +266,53 @@ type SearchAssetsOutput = {
     bindings: { datasourceId: string; object: string; column: string }[];
     score: number;
   }[];
+  /** 词表里没匹配上的片段：非空说明库里可能没有对应资产 */
+  unmatchedTokens: string[];
 };
 ```
+
+**输入 / 输出示例**：
+
+```jsonc
+// 输入
+{ "datasourceId": "ds_cd714fd6cc6a4a67bd8a", "query": "各品类上月退货率", "topK": 3 }
+
+// 输出（复制后略作删减：matchReasons 只留 2 条、matchedColumns 只留 1 列）
+{
+  "tables": [
+    {
+      "objectId": "obj_55a77aca0df14820a6a9",
+      "datasourceId": "ds_cd714fd6cc6a4a67bd8a",
+      "schemaName": "public",
+      "name": "fact_returns",
+      "displayName": "退货退款事实表",
+      "description": "退货退款事实表; 每行一次退款申请，金额单位: 元",
+      "domain": "",                       // 空串 = 该表字段未打业务域标签
+      "certified": false,
+      "matchReasons": [
+        { "kind": "comment", "text": "退货日期", "token": "退货", "strength": 0.56 },
+        { "kind": "comment", "text": "退货原因", "token": "退货", "strength": 0.56 }
+      ],
+      "matchedColumns": [
+        {
+          "name": "return_date",
+          "displayName": "return_date",
+          "semanticType": "time",
+          "role": "dimension",
+          "matchReasons": [{ "kind": "comment", "text": "退货日期", "token": "退货", "strength": 0.56 }]
+        }
+      ],
+      "score": 1,
+      "rawScore": 0.773
+    }
+  ],
+  "metrics": [],
+  "unmatchedTokens": ["各品类上月退货率"]     // 整句没被切出可匹配的词：说明这次召回主要靠「退货」这一个词
+}
+```
+
+> **读法**：`score` 是归一化后的相对分，`rawScore` 才是原始命中强度；`matchReasons` 用来判断「是真命中还是碰巧同名词」。
+> `unmatchedTokens` 非空**不代表**检索失败——上面这条虽然整句没匹配，但 `fact_returns` 仍排第一。
 
 **安全**：
 - 所有返回的 table 必须经过 `datasource_grants` 权限过滤
@@ -283,7 +360,7 @@ type BrowseCatalogOutput = {
   assetType: "table" | "metric" | "glossary";
   filters: { datasourceId?: string; domain?: string; certifiedOnly: boolean };
   items: {
-    /** 下一步调 get_table_detail / get_metric_definition 用 */
+    /** 下一步调 get_table_detail 用 */
     objectId: string;
     name: string;          // 物理表名 / 指标 code / 术语本身
     displayName: string;
@@ -303,6 +380,64 @@ type BrowseCatalogOutput = {
   /** 结果为空时的下一步建议 */
   nextStep?: string;
 };
+```
+
+**输入 / 输出示例**：
+
+```jsonc
+// 输入：冷启动，什么都不给（不传 datasourceId 就浏览全部可访问的数据源）
+{ "assetType": "table", "limit": 3 }
+
+// 输出
+{
+  "hint": "当前数据源共 18 张表，本页 3 条（offset 0）；主要业务域：商品主数据 3、销售交易 3、供应链 2；5 张表没有业务域（字段未打标签，检索只能靠表名 / 字段名命中）；需要时取 domain=\"(未分类)\" 查看",
+  "assetType": "table",
+  "filters": { "datasourceId": "ds_cd714fd6cc6a4a67bd8a", "certifiedOnly": false },
+  "items": [
+    {
+      "objectId": "obj_de56bb200345416383c1",
+      "name": "dim_brand",
+      "displayName": "品牌维度表",
+      "domain": "商品主数据",
+      "certified": false,
+      "description": "品牌维度表; 商品品牌主数据",
+      "schemaName": "public"
+    },
+    {
+      "objectId": "obj_fee531396a454ba18a90",
+      "name": "dim_category",
+      "displayName": "商品类目维度表",
+      "domain": "商品主数据",
+      "certified": false,
+      "description": "商品类目维度表; 三级类目树（一级/二级/三级）",
+      "schemaName": "public"
+    }
+  ],
+  "page": { "offset": 0, "limit": 3, "total": 18, "hasMore": true },
+  "totals": { "tables": 18, "metrics": 4 },
+  "domains": [
+    { "domain": "(未分类)", "count": 5, "certifiedCount": 0 },
+    { "domain": "商品主数据", "count": 3, "certifiedCount": 0 },
+    { "domain": "销售交易", "count": 3, "certifiedCount": 0 },
+    { "domain": "供应链", "count": 2, "certifiedCount": 0 }
+  ]
+}
+```
+
+结果为空时（过滤太窄）会给出 `nextStep`，而不是让 Agent 反复试：
+
+```jsonc
+// 输入
+{ "assetType": "table", "domain": "销售交易", "certifiedOnly": true, "limit": 3 }
+
+// 输出（节选）
+{
+  "hint": "当前数据源（业务域「销售交易」 · 仅已认证）没有张表",
+  "items": [],
+  "page": { "offset": 0, "limit": 3, "total": 0, "hasMore": false },
+  "totals": { "tables": 18, "metrics": 4 },   // 总数不受过滤影响：能看出「是过滤错了，不是库里没有」
+  "nextStep": "去掉 domain / certifiedOnly 再看一次，或用 domains 字段选一个业务域"
+}
 ```
 
 **安全**：
@@ -354,6 +489,9 @@ type GetTableDetailOutput = {
   domain: string;
   certified: boolean;
   timeDimension: string;        // 时间维度字段名
+  /** 粒度键：这几列的组合唯一确定一行；为空表示未声明 */
+  grainKeys: string[];
+  grain: string;                // 粒度的一句话说明
   /** 表级默认筛选（所有查询必须带上） */
   defaultFilter: {
     column: string;
@@ -371,7 +509,7 @@ type GetTableDetailOutput = {
     displayName: string;
     dataType: string;
     semanticType: string;       // measure | time | id | text | boolean | unknown
-    role: string;               // metric | dimension | none
+    role: string;               // metric | dimension | measure | none
     comment: string;
     isPk: boolean;
     isNullable: boolean;
@@ -386,8 +524,108 @@ type GetTableDetailOutput = {
   /** 该表的行数与大小（如有） */
   rowCount: number | null;
   sizeBytes: number | null;
+  /** 未归入任何指标/维度角色的列数量 */
+  unclassifiedColumnCount: number;
+  /** 本表参与的指标（派生字段）摘要；完整公式从 search_assets 取 */
+  metrics: {
+    id: string;
+    name: string;
+    code: string;
+    description: string;
+    status: string;
+    /** > 1 说明是跨表口径 */
+    tableCount: number;
+  }[];
 };
 ```
+
+**输入 / 输出示例**：
+
+```jsonc
+// 输入
+{ "datasourceId": "ds_cd714fd6cc6a4a67bd8a", "tableId": "fact_orders" }
+
+// 输出（复制后删减：columns 只留 3 列、metrics 只留 2 条）
+{
+  "objectId": "obj_8510cb206fab42aebb09",
+  "datasourceId": "ds_cd714fd6cc6a4a67bd8a",
+  "name": "fact_orders",
+  "schemaName": "public",
+  "displayName": "订单事实表",
+  "description": "订单事实表; 每行一个订单头，金额单位: 元",
+  "kind": "table",
+  "domain": "",
+  "certified": false,
+  "timeDimension": "",
+  "grainKeys": [],
+  "grain": "",
+  "defaultFilter": [
+    { "column": "is_deleted", "op": "=", "values": ["false"], "sql": "\"is_deleted\" = 'false'" },
+    {
+      "column": "order_status",
+      "op": "IN",
+      "values": ["已付款", "已发货", "已完成"],
+      "sql": "\"order_status\" IN ('已付款', '已发货', '已完成')"
+    }
+  ],
+  "dialect": "postgres",
+  "dialectHints": "标识符用双引号；日期截断：date_trunc('month', col)（year / day 同理）；百分比：ROUND(100.0 * a / NULLIF(b, 0), 2)；条件计数：COUNT(*) FILTER (WHERE cond)",
+  "columns": [
+    {
+      "name": "order_id",
+      "displayName": "",
+      "dataType": "bigint",
+      "semanticType": "id",
+      "role": "dimension",
+      "comment": "订单编号",
+      "isPk": true,
+      "isNullable": false,
+      "aliases": [],
+      "accessLevel": "normal",
+      "classification": "none",
+      "stats": { "distinct": 200, "min": 1, "max": 200, "samples": ["1", "2", "3", "4", "5"] }
+    },
+    {
+      "name": "pay_amount",
+      "displayName": "",
+      "dataType": "numeric",
+      "semanticType": "measure",
+      "role": "measure",
+      "comment": "实付金额; 单位: 元",
+      "isPk": false,
+      "isNullable": false,
+      "aliases": [],
+      "accessLevel": "normal",
+      "classification": "financial",
+      "stats": { "distinct": 200, "min": 148.68, "max": 59101.55, "samples": ["741.2", "9418.94"] }
+    }
+  ],
+  "rowCount": 61634,
+  "sizeBytes": 13885440,
+  "unclassifiedColumnCount": 0,
+  "metrics": [
+    {
+      "id": "fld_fupvsbv2s9k",
+      "name": "销售额",
+      "code": "gmv",
+      "description": "已付款/已发货/已完成且未删除订单的实付金额合计；已取消、已退款不计。",
+      "status": "certified",
+      "tableCount": 1
+    },
+    {
+      "id": "fld_oto0d4gb8z",
+      "name": "订单数",
+      "code": "order_cnt",
+      "description": "同一口径下的订单笔数，按 order_id 去重。",
+      "status": "certified",
+      "tableCount": 1
+    }
+  ]
+}
+```
+
+> **读法**：`defaultFilter[].sql` 可以直接拼进 WHERE；`metrics[]` 只给摘要，公式去 `search_assets` 拿；
+> `role: "measure"` 的列是度量列，`stats` 里的 `distinct` 能帮 Agent 判断「这列能不能当分组维度」。
 
 **安全**：
 - `columnRules.action = "deny"` 的列**不返回**（Agent 完全不知道它的存在）
@@ -402,127 +640,239 @@ type GetTableDetailOutput = {
 
 ---
 
-### T4 · `get_metric_definition`
+### T4 · ~~`get_metric_definition`~~（已移除）
 
-**意图**：获取指标的完整口径定义——Agent 写出的 SQL 需要与指标口径一致。
+**已下线**。指标改为「派生字段」（`docs/field-entity-design.md`），口径在召回时随资产一起给出，不再需要单独查一次：
 
-**输入 Schema**：
+| 需要什么 | 现在从哪里拿 |
+| --- | --- |
+| 指标能算多细、公式是什么 | `search_assets` 的 `metrics[]`：命中即带 `code / formula / inputs / tableNames` 等完整口径 |
+| 某张表参与了哪些指标 | `get_table_detail` 的 `metrics[]`：名称 / code / 说明 / 状态 / 涉及表数 |
+| 有哪些指标可问 | `browse_catalog({ assetType: "metric" })` |
 
-```typescript
-type GetMetricDefinitionInput = {
-  /** 指标 ID 或 code（从 search_assets 拿到） */
-  metricId: string;
-};
-```
-
-**输出 Schema**：
-
-```typescript
-type GetMetricDefinitionOutput = {
-  id: string;
-  code: string;
-  name: string;
-  description: string;
-  synonyms: string[];
-  /** 聚合方式 */
-  agg: "sum" | "count" | "count_distinct" | "avg" | "max" | "min" | "ratio" | "raw";
-  /** ratio 类指标的表达式，如 sum(amount)/count(distinct user_id) */
-  expression: string;
-  /** 指标绑定的度量列 */
-  metricColumn: string;
-  /** 指标额外过滤（SQL WHERE 片段） */
-  extraFilter: string;
-  /** 格式化方式 */
-  format: "number" | "currency" | "percent" | "integer";
-  unit: string;
-  /** 绑定的物理表信息 */
-  boundTable: {
-    objectId: string;
-    datasourceId: string;
-    name: string;
-    displayName: string;
-  } | null;
-  /** 相关的业务术语 */
-  relatedGlossary: {
-    term: string;
-    definition: string;
-  }[];
-  status: "draft" | "certified" | "deprecated";
-};
-```
-
-**安全**：
-- 只返回绑定表在用户权限范围内的指标
-- `extraFilter` 透明返回（给 Agent 拼 WHERE 用）
-
-**内部逻辑**：
-- 查 `metrics` + `semantic_tables` → `objects`（取表信息）
-- 通过 `glossary.bindings` 匹配同表同列的术语条目
-- 保留独立工具而不合并到 `get_table_detail`，因为：
-  - 一张表上可能有 N 个指标，全塞进表详情会 token 爆炸
-  - Agent 有时只需要看指标不需要全表结构
-  - 指标可以跨表（ratio 类）
+移除理由：旧工具读的是历史 `metrics` 表，而指标中心已以 `fields` 为准，两套存储不通；同一个口径在 `search_assets` 里已经完整，
+再留一个工具只会让 Agent 在「先查指标、再查表」之间多做一次往返。
 
 ---
 
 ### T5 · `get_table_relations`
 
-**意图**：事实查询——某张表能关联到哪些表？（1-2 跳邻居）
+**意图**：**关联子图** —— 这几张表之间是怎么连起来的？
+
+- `tables=[A]`：A 的邻居（浏览：这张表能关联谁）
+- `tables=[A,B,C]`：只涉及 A/B/C 的子图——连通分量、**两两之间的关联键与路径**、推荐根表
 
 **输入 Schema**：
 
 ```typescript
 type GetTableRelationsInput = {
-  /** 表的 objectId 或物理表名 */
-  tableId: string;
   datasourceId: string;
-  /** 跳数上限，默认 2，最大 3 */
+  /** 1~10 张表；objectId、物理表名或 schema.表名 */
+  tables: string[];
+  /** 路径搜索深度上限，默认 2，最大 3 */
   maxHops?: number;
+  /** 是否附上 maxHops 内的邻居（默认 false）。看单表邻居时必须打开 */
+  includeNeighbors?: boolean;
+  /** 接不上的表之间是否列出「同名同类型」的列作为补配建议（默认 false） */
+  includeUnrelatedKeys?: boolean;
 };
 ```
 
-**输出 Schema**：
+**输出 Schema**（**只给事实，不给结论**：边、键、基数、粒度，怎么用由模型决定）：
 
 ```typescript
 type GetTableRelationsOutput = {
-  /** 中心表 */
-  center: { objectId: string; name: string; displayName: string };
+  /** 表的事实：身份 + 粒度 + 度数 */
+  tables: {
+    objectId: string; name: string; displayName: string; schemaName: string;
+    ref: string; kind: string;
+    /** 粒度键（治理配置 objects.grain）；**未配置为 null，不猜** */
+    grainKeys: string[] | null;
+    /** 粒度的一句话说明（如「一行 = 一个 order_id」）；未配置为 null */
+    grain: string | null;
+    degree: number;      // 在返回的边中的度数
+    isHub: boolean;      // 唯一最高度数且 ≥2
+    componentId: number;
+  }[];
+  /** 连通分量（按入参表划分，单表也是一个分量；表多的排前面） */
+  components: { id: number; tables: string[]; rootTable: string; edgeCount: number }[];
   edges: {
     relationId: string;
-    /** 多端（左表） */
-    leftTable: { objectId: string; name: string; displayName: string };
-    leftColumns: string[];
-    /** 一端（右表） */
-    rightTable: { objectId: string; name: string; displayName: string };
-    rightColumns: string[];
-    cardinality: "many_to_one" | "one_to_one" | "one_to_many" | "many_to_many";
+    /** 多端（存储的左表）：从它出发不放大行数 */
+    leftTable: TableRef;  leftColumns: string[];
+    /** 一端（存储的右表） */
+    rightTable: TableRef; rightColumns: string[];
+    /**
+     * 两个方向各自的事实，一条边两条（自关联只有一条）。
+     * fromSide/toSide 自带主语，**不需要记住「左=多端」这类存储约定**，也就不会读反。
+     */
+    directions: {
+      fromTable: string; toTable: string;
+      fromSide: "many" | "one";
+      toSide: "many" | "one";
+      /** 从 from 走向 to 会不会放大行数（many→one 为 false） */
+      growsRows: boolean;
+    }[];
+    /** 连接键的结构化表达，复合键按顺序一一配对 */
+    joinKeys: { leftColumn: string; rightColumn: string }[];
     joinType: "left" | "inner";
     role: "join" | "lookup";
-    /** lookup 时自动带出的展示列 */
     displayColumns: string[];
-    /** 附加条件的可读描述 */
     conditionsDesc: string;
-    /** 渲染好的 ON 子句 SQL 片段 */
+    /** **真实表名**渲染，可直接拼：fact_orders."customer_id" = dim_customer."customer_id" */
     onSql: string;
-    /** 该边距中心表的跳数 */
-    hops: number;
+    isSelfJoin: boolean;
     description: string;
   }[];
+  /** n 张表 → n(n-1)/2 条；全部列出，不做消歧 */
+  pairs: {
+    fromTable: string; toTable: string;
+    status: "direct" | "path" | "bridged" | "disconnected" | "unrelated";
+    /** direct 时**所有**候选边；>1 条不报错、不替你选，由你结合问题决定用哪条 */
+    relationIds: string[];
+    hops?: number;
+    pathTables?: string[];
+    bridgeTables?: string[];
+    suggestedKeys?: { leftColumn: string; rightColumn: string; dataType: string }[];
+    hint: string;
+  }[];
+  bridgeTables: string[];
+  /** 不在子图里的邻居数：非 0 说明还有别的关联可看 */
+  hiddenNeighbors: number;
+  warnings: string[];
 };
 ```
 
-**安全**：
-- 只返回两端表都在用户权限范围内的边
-- 只返回 `enabled=1` 的关联
+**设计原则**：
 
-**内部逻辑**：
-- 以 `tableId` 为起点，BFS 遍历 `semantic_relations`（限 maxHops 层）
-- 每条边调用 `onCondition()` + `parseCols()` 生成 `onSql`
-- 不做路径规划、不做 fanout 判定（那是 `check_join_path` 的职责）
+| 原则 | 落实 |
+| --- | --- |
+| 给事实，不给结论 | 边 / 键 / 基数 / 粒度全部摆出；是否放大、要不要消歧、根表选谁，由模型结合问题判断 |
+| `onSql` 用真实表名 | `fact_orders."customer_id" = dim_customer."customer_id"`，别名决策留给模型；不再有 `l`/`r`/`m`/`o` 占位符（省一次改写，也避免换错） |
+| 粒度是判断放大的另一半事实 | `grainKeys` + `grain` 与 `get_table_detail` **同一份推导**（`govern/grain.ts: describeGrain`）；未配置为 **null**，绝不退回主键去猜 |
+| 基数用「从 → 到」表述 | 每条边给两个 `directions`，`fromSide`/`toSide` 自带主语，另附 `growsRows` |
+| 多条边全部列出 | `relationIds` 全给，不返回 `multiple_paths` |
+| 只保留权限规则 | 任一端无权限的边不返回，只累加 `hiddenNeighbors` |
+
+**输入 / 输出示例**：
+
+```jsonc
+// 输入：一次问清三张表之间的关系（Agent 不再逐张表看邻居再自己并图）
+{ "datasourceId": "ds_cd714fd6cc6a4a67bd8a",
+  "tables": ["fact_orders", "dim_customer", "dim_region"], "maxHops": 2 }
+
+// 输出（复制后删减：tables 只留 2 条、edges 只留 2 条）
+{
+  "tables": [
+    {
+      "objectId": "obj_8510cb206fab42aebb09", "name": "fact_orders", "displayName": "订单事实表",
+      "schemaName": "public", "ref": "fact_orders", "kind": "table",
+      "grainKeys": null, "grain": null,        // 治理配置里没配粒度：返回 null，不猜
+      "degree": 1, "isHub": false, "componentId": 0
+    },
+    {
+      "objectId": "obj_1088f166c4f5435cbf31", "name": "dim_customer", "displayName": "客户维度表",
+      "schemaName": "public", "ref": "dim_customer", "kind": "table",
+      "grainKeys": null, "grain": null,
+      "degree": 2, "isHub": true, "componentId": 0
+    }
+  ],
+  "components": [
+    {
+      "id": 0,
+      "tables": ["fact_orders", "dim_customer", "dim_region"],
+      "rootTable": "fact_orders",     // ← 直接喂给 check_join_path 的 baseTable
+      "edgeCount": 2
+    }
+  ],
+  "edges": [
+    {
+      "relationId": "rel_5ab27df11f454b2ebb3b",
+      "leftTable":  { "objectId": "obj_8510...", "name": "fact_orders",  "displayName": "订单事实表", "schemaName": "public" },
+      "leftColumns": ["customer_id"],                       // 多端
+      "rightTable": { "objectId": "obj_1088...", "name": "dim_customer", "displayName": "客户维度表", "schemaName": "public" },
+      "rightColumns": ["customer_id"],                      // 一端
+      "directions": [
+        { "fromTable": "fact_orders",  "toTable": "dim_customer", "fromSide": "many", "toSide": "one", "growsRows": false },
+        { "fromTable": "dim_customer", "toTable": "fact_orders",  "fromSide": "one",  "toSide": "many", "growsRows": false }
+      ],
+      "joinKeys": [{ "leftColumn": "customer_id", "rightColumn": "customer_id" }],
+      "joinType": "left",
+      "role": "join",
+      "displayColumns": [],
+      "conditionsDesc": "",
+      "onSql": "fact_orders.\"customer_id\" = dim_customer.\"customer_id\"",   // 真实表名，直接可拼
+      "isSelfJoin": false,
+      "description": "源库外键 fact_orders_customer_id_fkey"
+    }
+  ],
+  "pairs": [
+    {
+      "fromTable": "fact_orders", "toTable": "dim_customer",
+      "status": "direct",
+      "relationIds": ["rel_5ab27df11f454b2ebb3b"],
+      "hint": "直连可用：check_join_path(baseTable=fact_orders, targetTables=[dim_customer])"
+    },
+    {
+      "fromTable": "fact_orders", "toTable": "dim_region",
+      "status": "path",                      // 中间表都在入参里
+      "relationIds": ["rel_5ab27df11f454b2ebb3b", "rel_404d71d9c9a9402c9269"],
+      "hops": 2,
+      "pathTables": ["fact_orders", "dim_customer", "dim_region"],
+      "bridgeTables": [],
+      "hint": "2 跳可达，经 dim_customer 中转（都在这组里）：check_join_path(baseTable=fact_orders, targetTables=[dim_customer, dim_region])"
+    }
+  ],
+  "bridgeTables": [],
+  "hiddenNeighbors": 7,
+  "warnings": ["另有 7 张表与这些表关联，未展开（需要时设 includeNeighbors=true）"]
+}
+```
+
+三种不像「直连」的 `status` 长这样（同一工具，换入参）：
+
+```jsonc
+// ① bridged：必须经过不在入参里的中转表（真实输出，tables=["dim_category","fact_inventory_snapshot"]）
+{ "fromTable": "dim_category", "toTable": "fact_inventory_snapshot", "status": "bridged",
+  "relationIds": ["rel_4f6b5a5a272c413ab682", "rel_73b69a7da516474cba96"],
+  "hops": 2,
+  "pathTables": ["dim_category", "dim_product", "fact_inventory_snapshot"],
+  "bridgeTables": ["dim_product"],
+  "hint": "2 跳可达，需经 dim_product 中转：把中转表写进 check_join_path 的 targetTables（引擎也会自动补）" }
+
+// ② disconnected：maxHops 内没有任何路径
+{ "fromTable": "fact_orders", "toTable": "fact_traffic", "status": "disconnected", "relationIds": [],
+  "hint": "2 跳内无关联路径：拆成两次查询，或在治理台补配关联" }
+
+// ③ unrelated：接不上，但两表有同名同类型的列（真实输出，
+//    入参 tables=["fact_orders","fact_traffic"], maxHops=1, includeUnrelatedKeys=true）
+{ "fromTable": "fact_orders", "toTable": "fact_traffic", "status": "unrelated", "relationIds": [],
+  "suggestedKeys": [
+    { "leftColumn": "channel_id",  "rightColumn": "channel_id",  "dataType": "integer" },
+    { "leftColumn": "customer_id", "rightColumn": "customer_id", "dataType": "bigint" }
+  ],
+  "hint": "1 跳内无关联路径：拆成两次查询，或在治理台补配关联；两表都有 channel_id、customer_id 列，若语义一致可在治理台补配关联" }
+```
+
+看单表邻居时必须显式打开 `includeNeighbors`（否则单表没有 `pairs`，只会返回空子图 + 邻居计数）：
+
+```jsonc
+// 输入
+{ "datasourceId": "ds_cd714fd6cc6a4a67bd8a", "tables": ["fact_orders"], "maxHops": 1, "includeNeighbors": true }
+
+// 输出（节选）
+{
+  "tables": [{ "name": "fact_orders", "degree": 7, "isHub": true, "componentId": 0 /* … */ }],
+  "edges": [/* 7 条：dim_customer / dim_channel / dim_warehouse / fact_order_items / fact_payments / fact_returns / fact_coupon_usage */],
+  "pairs": [],                    // 只有一张表，没有两两关系
+  "hiddenNeighbors": 0            // 邻居已展开，没有「藏着」的表
+}
+```
 
 **设计要点**：
-- 与 `check_join_path` 分离 = **浏览 vs 决策**的分工
-- Agent 先调 T5 看邻居、决定要哪些表，再调 T6 验证完整路径
+- 与 `check_join_path` 分离 = **看关联 vs 排 JOIN**：T5 不做排序、不做 fanout 判定
+- `onSql` 用真实表名，消除了旧版「恒以左表为 `l` 导致表挂反」的问题；连占位符都省了，模型不需要多做一次改名
+- 硬切：不再接受 `tableId`，不再返回 `center` / `edges[].hops` / `edges[].other`
 
 ---
 
@@ -589,6 +939,60 @@ type CheckJoinPathOutput = {
 - 复用 `wide-plan/lookup.ts` 的 `expandLookups()`：lookup 边自动展开
 - 包装成独立函数，不依赖 WidePlan IR（直接接受表名列表）
 
+**输入 / 输出示例**：
+
+```jsonc
+// 输入：验证「订单 → 客户 → 大区」两跳路径
+{ "datasourceId": "ds_cd714fd6cc6a4a67bd8a",
+  "baseTable": "fact_orders", "targetTables": ["dim_customer", "dim_region"] }
+
+// 输出：可行，给出排好序的 JOIN 步骤
+{
+  "feasible": true,
+  "joinSteps": [
+    {
+      "step": 1,
+      "fromTable": "fact_orders", "fromAlias": "t1",
+      "toTable": "dim_customer",  "toAlias": "t2",
+      "joinType": "LEFT JOIN",
+      "onClause": "t1.\"customer_id\" = t2.\"customer_id\"",
+      "cardinality": "many_to_one",
+      "autoExpandedColumns": []
+    },
+    {
+      "step": 2,
+      "fromTable": "dim_customer", "fromAlias": "t2",
+      "toTable": "dim_region",     "toAlias": "t3",
+      "joinType": "LEFT JOIN",
+      "onClause": "t2.\"region_id\" = t3.\"region_id\"",
+      "cardinality": "many_to_one",
+      "autoExpandedColumns": []
+    }
+  ],
+  "warnings": [],
+  "bridgeTables": []
+}
+```
+
+不可行时给的是**可解释的失败码 + 处置建议**，而不是一条可能错的 SQL：
+
+```jsonc
+// 输入：把维表当成 base（方向反了）
+{ "baseTable": "dim_customer", "targetTables": ["fact_orders"] }
+
+// 输出
+{
+  "feasible": false,
+  "error": {
+    "code": "direction_violation",
+    "detail": "从 dim_customer 走向 fact_orders 是「一对多」方向，会放大行数。请改用多端表作为 base（当前 base=dim_customer），或确认统计粒度。",
+    "suggestions": ["换一个「多端」事实表作为 baseTable，或确认统计粒度确实是「一对多」"]
+  },
+  "warnings": [],
+  "bridgeTables": []
+}
+```
+
 **失败码映射**（复用 `WideFailCode`）：
 
 | 失败码 | 含义 | Agent 应该怎么办 |
@@ -645,6 +1049,32 @@ type ProbeColumnValuesOutput = {
 - **defaultFilter 自动注入**：生成的 `SELECT DISTINCT` 自动带上表级默认筛选
 - **审计**：写入 `audit_logs`
 
+**输入 / 输出示例**：
+
+```jsonc
+// 输入：探测渠道名到底有哪些写法
+{ "datasourceId": "ds_cd714fd6cc6a4a67bd8a",
+  "tableName": "dim_channel", "columnName": "channel_name", "limit": 5 }
+
+// 输出
+{
+  "tableName": "dim_channel",
+  "columnName": "channel_name",
+  "values": [
+    { "value": "线下门店", "count": 1 },
+    { "value": "APP", "count": 1 },
+    { "value": "微信小程序", "count": 1 },
+    { "value": "H5商城", "count": 1 },
+    { "value": "直播带货", "count": 1 }
+  ],
+  "totalDistinct": 5,
+  "truncated": false,
+  "executedSql": "SELECT \"channel_name\" AS v, COUNT(*) AS cnt\nFROM \"public\".\"dim_channel\"\nGROUP BY 1\nORDER BY cnt DESC\nLIMIT 5"
+}
+```
+
+`executedSql` 会如实回显——包括自动注入的默认筛选，Agent 能看出「这个数是按什么口径统计的」。
+
 **内部逻辑**：
 - 生成 `SELECT "col", COUNT(*) AS cnt FROM "table" [WHERE defaultFilter AND col LIKE ?] GROUP BY 1 ORDER BY cnt DESC LIMIT ?`
 - 通过对应数据源的 Connector `execute()` 执行
@@ -664,6 +1094,8 @@ type ExecuteSqlInput = {
   sql: string;
   /** 最大返回行数，默认 1000，上限 5000 */
   maxRows?: number;
+  /** 为 true 时只跑改写 + EXPLAIN，不拉数据 */
+  dryRun?: boolean;
 };
 ```
 
@@ -706,8 +1138,27 @@ type ExecuteSqlOutput = {
   };
   /** 实际执行的 SQL（改写后） */
   executedSql: string;
-  /** 警告信息 */
+  /** 警告信息（含 JOIN 治理校验的偏离） */
   warnings: string[];
+  /** dryRun=true 时的 EXPLAIN 结果 */
+  dryRun?: {
+    ok: boolean;
+    /** 估算扫描行数（取瓶颈节点，不是顶层输出行数） */
+    estimatedRows?: number;
+    plan: string;
+    error?: string;
+  };
+  /** JOIN 是否落在治理关系内：只陈述事实，判定交给模型 */
+  joinChecks?: {
+    left: string; right: string;
+    status: "governed" | "multi_edge" | "key_mismatch" | "indirect" | "ungoverned";
+    /** SQL 实际用的连接键（已规范化） */
+    sqlKeys: string[];
+    /** 治理配置的连接键（多跳时逐跳展开） */
+    governedKeys: string[];
+    /** 经中转表连上时，中转的是什么 */
+    via?: string[];
+  }[];
 };
 ```
 
@@ -720,6 +1171,8 @@ Agent SQL
   ↓
 ② schema 限定：裸表名 → schema.table（ClickHouse/PG）
   ↓
+②.6 JOIN 治理校验：SQL 里的 JOIN 是否落在治理关系内 → warnings（不拦截）
+  ↓
 ③ guard：DDL/DML 拦截 + 表级权限 + blockedColumns + 系统库 + 自动 LIMIT
   ↓
 ④ scope rewrite（行级）：rowRules → WHERE 注入（源表子查询下推）
@@ -731,6 +1184,157 @@ Agent SQL
 ⑦ 执行 → 结果缓存 → 审计日志
 ```
 
+**输入 / 输出示例**：
+
+```jsonc
+// 输入
+{ "datasourceId": "ds_cd714fd6cc6a4a67bd8a",
+  "sql": "SELECT channel_id, count(*) AS cnt FROM fact_orders GROUP BY channel_id", "maxRows": 5 }
+
+// 输出：成功，且把「改写做了什么」完整交代
+{
+  "runId": "run_a7fc5dd9845e43cda006",
+  "status": "success",
+  "columns": [{ "name": "channel_id", "type": "23" }, { "name": "cnt", "type": "20" }],
+  "rows": [
+    { "channel_id": 1, "cnt": 15863 },
+    { "channel_id": 3, "cnt": 7813 }
+  ],
+  "totalRows": 5,
+  "hasMore": false,
+  "durationMs": 25,
+  "appliedRewrites": {
+    "rowFilters": [],
+    "columnMasks": [],
+    "defaultFilters": [
+      {
+        "table": "fact_orders",
+        "sql": "fact_orders.\"is_deleted\" = 'false' AND fact_orders.\"order_status\" IN ('已付款', '已发货', '已完成')"
+      }
+    ],
+    "limitAppended": true
+  },
+  // 改写后的真实 SQL：默认筛选被下推到子查询，换连接也生效
+  "executedSql": "SELECT channel_id, count(*) AS cnt FROM (SELECT * FROM \"public\".\"fact_orders\" WHERE \"is_deleted\" = 'false' AND \"order_status\" IN ('已付款', '已发货', '已完成')) fact_orders GROUP BY channel_id\nLIMIT 5",
+  "warnings": [
+    "已自动追加 LIMIT 5 防止结果过大",
+    "结果达到上限 5 行，可能被截断；用 read_query_result 翻页或缩小范围"
+  ]
+}
+```
+
+被闸门拦下时，`status` 不会出现，错误走统一错误码（`guard_blocked`），并给出可执行的建议：
+
+```jsonc
+// 输入
+{ "sql": "DROP TABLE fact_orders" }
+
+// 输出
+{
+  "ok": false,
+  "error": {
+    "code": "guard_blocked",
+    "message": "SQL 安全检查未通过：只允许 SELECT 查询",
+    "suggestions": [
+      "只允许单条 SELECT / WITH 查询",
+      "只能访问 list_datasources / search_assets 里出现过的表",
+      "不要引用已停用的字段"
+    ]
+  }
+}
+```
+
+#### Ⅰ · SQL AST 层（可解析则用 AST，否则回退）
+
+管线里的表名扫描、CTE 识别、语句类型、LIMIT 判断原先是正则 + 字符串替换，典型失效包括：
+字面量/注释里出现 `FROM`、**子查询带 LIMIT 导致外层漏补 LIMIT**、`WITH … DELETE` 被 `^select|with` 放行。
+
+`src/server/sql/ast.ts` 用 `node-sql-parser` 提供确定答案，**但不强制**：
+
+| 场景 | 行为 |
+| --- | --- |
+| PG / MySQL / SQLite 可解析 | 用 AST 的表引用、CTE 名、`type`、顶层 `hasLimit` |
+| ClickHouse | 解析器不支持 → 返回 null，走原正则路径 |
+| 解析失败（合法但罕见的语法） | 返回 null，走原正则路径 |
+
+**完整性自检（安全关键）**：实测解析器会把 `FROM a JOIN b ON a.x = b.x, c` 里的 `c` 吞进 `ON` 表达式，
+`from` 里根本没有它。若直接采信这份 AST，权限校验就会漏掉未授权的表——比用正则更危险。
+所以 `parseSql` 会做一次词法兜底：**只要词法看到一张 AST 没报的表，就整体判为解析失败**，交给正则路径。
+
+已知覆盖不到的写法（逐字记录，便于日后补测）：带 `AS` 别名的 `LEFT JOIN` 后面再接逗号连接。
+
+#### Ⅰ-b · 查询块树：修掉两处越权与坏 SQL
+
+`scope.ts` 原先的「查询块 = 一对括号」模型漏掉了 **UNION 的每一支**（它们不在同一对括号里）。
+以 `queryBlocks()`（AST）与 `queryBlockRanges()`（文本范围）替代后，修掉三处实测复现的问题：
+
+| 现象 | 后果 | 修法 |
+| --- | --- | --- |
+| `A UNION ALL B`：B 支完全不注入行级过滤 | 🔴 **越权**，用户能看到全量数据 | 查询块扩展到 UNION 每个分支 |
+| 替身子查询把原别名换成表名（`FROM orders o` → `… ) orders`） | 🔴 外层 `o.xxx` 悬空，**查询报错、权限失效** | 沿用原引用已有别名 |
+| UNION 首支被误判为「顶层」，摘 WHERE 时连带清掉别支 | 🟠 条件跨支泄漏 | 顶层判定改为「块覆盖整条 SQL」 |
+
+**行级改写已整程切到 AST**（`applyRowRulesAst`）：查询块、别名、幂等判定、WHERE 下推全部由表达式树给出，
+最后 `sqlify` 重建 SQL。判定语义等价是**唯一标准**——SQL 外观（引号、`AS`、大小写）会变，不做兼容。
+
+| 能力 | 文本实现（旧） | AST 实现（新） |
+| --- | --- | --- |
+| 查询块 | 括号对 + UNION 文本切分 | AST 节点（`from[].ast`、`_next`、`with[].stmt`） |
+| 别名 | 正则取引用文本 | `from[].as` |
+| 幂等判定 | 抹字面量后回原文扫值（防 `lastIndex` 残留） | 表达式树比对 |
+| 条件重绑 | 正则剥离限定符（需负向断言防 `<>` 误伤） | 节点 `table` 置 null |
+| WHERE 下推 | 文本切片 | 表达式子树复用 |
+
+**ClickHouse 保留文本路径**：解析器不支持该方言，`applyRowRulesAst` 返回 null 后回退。
+两条路径由 `test-default-filter.ts` 的跨方言等价用例约束（归一化引号与 `AS` 后逐字相同）。
+
+迁移中发现并修掉的 AST 侧缺陷：
+
+- **CTE 名被当成物理表**：`FROM t` 被包成子查询，`t` 不再是 CTE → 报错或错数据。
+- **方言节点形态不同**：PG 的 `with[].stmt` 直接是 select，MySQL 外面还套一层 `{tableList, ast}`。
+- **`WHERE … IN (SELECT …)` 里的子查询没被遍历**：子查询中的表完全不过滤 → 越权。
+
+#### Ⅱ · JOIN 治理校验（只出 warning）
+
+「这条 SQL 的 JOIN 是否在治理关系内」在 `execute_sql` 里**每次都会检查**，覆盖 `check_join_path` 的盲区
+—— 后者只在模型主动来问时生效，而模型常常不问。
+
+| 结论 | 条件 | warning |
+| --- | --- | --- |
+| `governed` | 有直连治理关系且连接键吻合 | 不报 |
+| `multi_edge` | 同一对表有多条治理关系，命中其中一条 | 不报（不算偏离） |
+| `key_mismatch` | 有治理关系，但 SQL 的连接键不同 | 「连接键（…）**不同于治理配置**（…）」 |
+| `indirect` | 无直连，治理图里需经中转表 | 「没有直接治理关联，治理图里只能经 X 中转（…）」 |
+| `ungoverned` | 两表之间完全没有治理关联路径 | 「在治理关系里没有对应的关联，口径未经治理校验」 |
+
+**三条判定纪律**（否则会产生大量误报，模型学会的第一件事就是忽略 warning）：
+
+1. **规范化后再比较**：连接列解析到真实表名（去别名）、忽略左右顺序（`a.x=b.y` ≡ `b.y=a.x`）、忽略大小写、
+   复合键忽略列顺序。CTE 名、子查询别名、字符串与注释里的等号一律不参与。
+2. **只陈述差异**：统一措辞「不同于治理配置」，不出现「错误」——对错由模型结合问题判断。
+3. **同一偏离只报一次**：一条 SQL 里重复出现的相同偏离合并成一条，避免淹没上下文。
+
+**反哺治理**：偏离不等于配置正确。同一类偏离被反复触发、而用户反馈结果正确时，往往说明**治理配置缺失**。
+因此每次偏离都落一条审计（`audit_logs.action = "join_rule_deviation"`，detail 含表对 / 结论 / SQL 键 / 中转表），
+这是观测价值最高的信号之一。审计失败不影响查询（fire-and-forget），关联图读不到时整个校验静默跳过。
+
+#### Ⅲ · dryRun（只跑改写 + EXPLAIN，不拉数据）
+
+`dryRun: true` 时：走完 ①–⑥ 全部改写 → **只执行 EXPLAIN** → 返回 `executedSql`、`appliedRewrites`、
+`joinChecks` 与 `dryRun.plan / estimatedRows`。不取数、不写 `query_runs`、不占用结果缓存。
+
+挂在 `execute_sql` 上而不是新开工具：**不需要多维护一份工具定义**，也不增加模型的选择负担。
+
+| 方言 | EXPLAIN 形态 | 行数估算 |
+| --- | --- | --- |
+| PostgreSQL | `EXPLAIN` | 取各节点 `rows=` 的**最大值**（瓶颈扫描量） |
+| MySQL | `EXPLAIN`（表格） | `rows` 列 |
+| SQLite | `EXPLAIN QUERY PLAN` | 无行数，只有计划树 |
+| ClickHouse | `EXPLAIN` | 计划里的 `Est. rows` |
+
+不取计划里第一个 `rows=`：那通常是顶层 `Limit`/`Aggregate` 的**输出**行数，会把「扫 5 万行聚合出 5 组」
+说成「只扫 5 行」。拿不到行数时返回 `undefined`，不编造。
+
 **错误处理**：
 - 复用 `sql-retry.ts` 的 `classifyError()`：FIXABLE（语法错、列名拼写）→ 返回修复建议 / UNFIXABLE（权限不足、表不存在）→ 直接拒绝
 - FIXABLE 时 Agent 可以修正 SQL 重新调用，不需要特殊重试协议
@@ -741,7 +1345,73 @@ Agent SQL
 
 ---
 
+> **2026-12-02 更新 · 多步分析已落地**：`execute_sql` 每次成功执行都会把结果物化成
+> `mcp_workspace.run_cache.<runId>`（PG，24h），取代原「内联 CTE 物化」方案。
+> 新增能力与错误码见 `docs/multi-step-analysis-landing.md`，以下是实现后的增量说明：
+>
+> - 入参新增 `label`（≤128，纯展示）；`maxRows` 上限与默认都改为 **1000**；schema 为 `.strict()`。
+> - 输出新增 `isComplete` / `truncatedByMaxRows` / `cached` / `maskedColumns`，
+>   `columns[]` 里的 `type` 改为 `dataType`（PG 落地类型，与结果表一致）。
+> - 错误对象新增 `code`（稳定分类码：`SYNTAX_ERROR` / `UNKNOWN_COLUMN` / `TIMEOUT` /
+>   `TRUNCATED_SOURCE` / `MASKED_KEY_JOIN` / `CACHE_EXPIRED` …）与可选的 `expiredRun`。
+> - 引用中间结果：`datasourceId='workspace'` + `FROM abi://<runId>`（裸 `run_xxx` 与
+>   `run_cache."run_xxx"` 也认）。跨数据源引用被拒绝。
+> - 落盘失败**不报错**，降级为 `cached=false` + warning，并返回全部行（不再截到 100 行）。
+
 ### T9 · `read_query_result`
+
+**意图**：分页读取已持久化的结果——避免大结果集反复执行，也避免把全部数据塞进模型上下文。
+
+> **2026-12-02 更新**：结果不再存放在进程内 Map，而是 `mcp_workspace.run_cache.<runId>`（PG，24h）。
+> 原实现的「1 小时 / 30 条 LRU」限制随之取消；`expired` 也不再复用 `not_found`，
+> 而是返回业务结构并带上原 SQL，让模型能直接重跑恢复。
+
+**输入 Schema**：
+
+```typescript
+type ReadQueryResultInput = {
+  /** 从 execute_sql 拿到的 runId */
+  runId: string;
+  /** 分页偏移，默认 0（上限 5000） */
+  offset?: number;
+  /** 每页行数，默认 100，最大 500 */
+  limit?: number;
+};
+```
+
+**输出**（两种形态）：
+
+```typescript
+// 成功
+{ status: "success"; runId; columns; rows; totalRows; offset; hasMore; isComplete; warnings }
+
+// 结果表已被 GC / 过期：不抛异常，模型可据此立刻重跑
+{ status: "cache_expired"; runId; datasourceId; inputSql; sourceRunIds; message; warnings }
+```
+
+**安全**：
+- 归属与状态统一走 `resolveRunMeta`（与 `abi://` 引用同一套）：查不到（含「别人的」）一律 `not_found`，防枚举
+- 读页走 `workspace_runner`（只读 + RLS），列清单显式展开，不带 `_abi_user`
+
+**越界行为**：`offset >= totalRows` 时返回空行；若 `isComplete=false`，额外给出
+「该缓存仅保留了前 N 行」的 warning，并提示回原库用确定性 `ORDER BY + LIMIT/OFFSET` 重查。
+
+---
+
+### T10 · `list_query_runs`（新增）
+
+**意图**：找回「之前算过什么」。取消 `saveAs` 之后 `runId` 就是唯一名字，
+模型换了轮次 / 上下文被压缩 / 结果过了 24h 时，这是唯一的找回途径。
+
+**输入**：`{ datasourceId?, onlyCached?=false, limit?=10 (≤30), q? }`
+**输出**：`{ runs: [{ runId, label, datasourceId, sourceRunIds, columns, maskedColumns,
+totalRows, isComplete, resultCached, inputSql, createdAt, expiresAt }], hasMore, hint }`
+
+关键：`resultCached=false` 时**照样返回 `inputSql`** —— 隔天续聊时照着它重跑即可恢复。
+
+---
+
+
 
 **意图**：分页读取已执行查询的结果——避免大结果集反复执行。
 
@@ -774,6 +1444,23 @@ type ReadQueryResultOutput = {
 **安全**：
 - `runId` 必须属于当前用户的 `query_runs`（防止越权读别人的结果）
 - 结果已经是 scope/mask 改写后的，不需要二次过滤
+
+**输入 / 输出示例**：
+
+```jsonc
+// 输入：拿到 runId 后翻到第 100 行
+{ "runId": "run_e1da48dec8f24d5bbeb2", "offset": 100, "limit": 2 }
+
+// 输出
+{
+  "runId": "run_e1da48dec8f24d5bbeb2",
+  "columns": [{ "name": "order_id", "type": "20" }],
+  "rows": [{ "order_id": 110 }, { "order_id": 112 }],
+  "totalRows": 500,      // 已取回并缓存的总行数（不是源表总行数）
+  "offset": 100,
+  "hasMore": true
+}
+```
 
 **内部逻辑**：
 - 从 `query_runs` 读取缓存的结果（JSON 存储或临时表，取决于实现选择）
@@ -932,16 +1619,17 @@ Agent 思考 → 组装结果回答用户
 用户：各品类上月的退货率
 
 Agent 思考 → 调 search_assets("品类 退货率")
-Agent 思考 → 命中 fact_returns + dim_product，可能还有 metric "退货率"
-Agent 思考 → 调 get_metric_definition("退货率") 确认口径
-Agent 思考 → 调 get_table_relations(fact_returns) 看邻居
-Agent 思考 → 确认 fact_returns → dim_product 有 many_to_one 关联
+Agent 思考 → 命中 fact_returns + dim_product，metrics[] 里已带「退货率」的完整口径
+Agent 思考 → 调 get_table_relations(tables=[fact_returns, dim_product])
+Agent 思考 → pairs 显示两者 direct（many_to_one），rootTable=fact_returns
 Agent 思考 → 调 check_join_path(base=fact_returns, targets=[dim_product])
 Agent 思考 → 拿到 JOIN 步骤，确认无 fanout
 Agent 思考 → 写 SQL + 调 execute_sql
 ```
 
 工具调用 5 次。如果第一次 SQL 报错（FIXABLE），Agent 会根据 error.hints 修正后重新 execute_sql，共 6 次。
+
+多表时不再「逐张表看邻居再自己并图」：一次 `tables=[...]` 就拿到两两之间的关联键、需不需要中转、以及推荐根表。
 
 ### 7.3 值探测 + 条件查询
 
@@ -1033,7 +1721,7 @@ scripts/
 
 8. T2 `search_assets`（扩展 lexicon + retrieve）
 9. T3 `get_table_detail`
-10. T4 `get_metric_definition`
+10. ~~T4 `get_metric_definition`~~（已移除，口径随 `search_assets` 下发）
 11. T5 `get_table_relations`
 
 ### Phase 3 · 路径与执行工具

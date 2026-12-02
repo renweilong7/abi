@@ -58,6 +58,7 @@ npm run dev        # 开发模式
 npm run build      # 生产构建
 npm start          # 生产运行
 npm run setup      # 首次初始化（幂等：库已存在时不会改动任何配置）
+npm run db:workspace  # 初始化多步分析的结果工作区（PG 库 + 双账号，见下）
 npm run db:reset   # ⚠ 推倒重来：删除 data/abi.db 与 data/demo.db 后重建演示环境
 npm test           # 核心安全逻辑单元测试（SQL 闸门 / 行列权限 / 授权匹配）
 npm run typecheck  # 类型检查
@@ -76,6 +77,41 @@ npm run typecheck  # 类型检查
 
 > `data/` 已在 `.gitignore` 中排除，因此备份时请单独拷贝 `data/abi.db`。
 > 生产环境建议把 `data/` 挂载到持久卷，或改用 PostgreSQL / Turso（设置 `ABI_DB_URL`）。
+
+### 结果工作区（多步分析需要，可选）
+
+`execute_sql` 每次成功执行都会把结果物化成一张 PG 表，放在**独立库** `mcp_workspace` 里（保留 24 小时）：
+
+- 中间结果有了稳定的 `runId`，下一步用 `datasourceId='workspace'` + `FROM abi://<runId>` 二次计算，
+  数据不经过模型上下文；
+- `read_query_result` 的翻页也读这张表（不再受进程内缓存的 1 小时 / 30 条限制）。
+
+**不配置也能跑**：所有查询照常返回，只是 `cached=false`、不能翻页、不能用 `abi://` 引用。
+
+```bash
+# 1) 一次性初始化（需要超级用户建库建角色）
+export ABI_WORKSPACE_ADMIN_URL=postgres://postgres:<pw>@127.0.0.1:5432/postgres
+npm run db:workspace        # 会生成两个低权限账号的密码并只打印一次
+
+# 2) 把打印出来的值写进 .env
+ABI_WORKSPACE_URL=postgres://workspace_writer:<pw>@127.0.0.1:5432/mcp_workspace
+ABI_WORKSPACE_RUNNER_URL=postgres://workspace_runner:<pw>@127.0.0.1:5432/mcp_workspace
+```
+
+隔离是怎么做的（详见 `docs/multi-step-analysis-landing.md`）：
+
+| 层 | 措施 |
+| --- | --- |
+| 库 | 独立库 `mcp_workspace`，跨库断死 JOIN 回元数据库 |
+| 账号 | `workspace_writer` 建表/写入/GC；`workspace_runner` 只读，**跑模型 SQL 的只有它** |
+| 行 | 每张结果表开 `FORCE ROW LEVEL SECURITY`，租户列由数据库默认值填写，模型不可见 |
+| 注册表 | `query_runs` 是唯一白名单：未登记的 runId 在 SQL 执行前就报 `not_found` |
+
+清理：过期表由 `execute_sql` 里顺手的 lazy GC 与 `POST /api/cron/gc`（需 `settings:write`）清理；
+每用户最多并存 200 张，超出时淘汰该用户最旧的（不拒服务）。
+
+> **已知限制**：`postgres` / `template1` 之外的其它库未做 CONNECT 收权。若你的 PG 实例上还有别的库，
+> 建议对它们执行 `REVOKE CONNECT ON DATABASE <db> FROM PUBLIC`，避免 runner 连过去读 `pg_catalog`。
 
 ---
 
