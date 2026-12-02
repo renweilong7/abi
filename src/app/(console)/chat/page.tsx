@@ -1,6 +1,6 @@
 import { redirect } from "next/navigation";
 import { db } from "@/server/db";
-import { datasources, objects, metrics, glossary } from "@/server/db/schema";
+import { datasources, objects, metrics } from "@/server/db/schema";
 import { eq } from "drizzle-orm";
 import { can, getSessionUser } from "@/server/auth";
 import { accessPlanFor, tableAllowed } from "@/server/policy/access";
@@ -70,8 +70,5 @@ async function buildSamples(datasourceId: string): Promise<{ q: string; tag: str
     const big = [...rows].sort((a, b) => (b.rowCount ?? 0) - (a.rowCount ?? 0))[0];
     out.push({ q: `这个数据源里有哪些表，规模如何？重点看看 ${big.name} 的分布`, tag: "画像" });
   }
-  // 术语只承载解释、不再承载「对应哪些表」（绑定不参与召回），示例问题改为让模型解释概念
-  const terms = await db.select().from(glossary).limit(1);
-  for (const t of terms) out.push({ q: `「${t.term}」是什么意思？在这个库里怎么理解？`, tag: "术语" });
   return out.slice(0, 5);
 }

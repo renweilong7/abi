@@ -187,7 +187,6 @@ test("检索结果只登记一条线索，不把全部候选当成「用到的�
   assert.equal(ev.tables.length, 1, "检索只是候选，只记一条线索");
   assert.equal(ev.tables[0].name, "fact_returns");
   assert.equal(ev.metrics.length, 1);
-  assert.equal(ev.glossary.length, 1);
   assert.deepEqual(ev.unmatchedTokens, ["门店"]);
 });
 

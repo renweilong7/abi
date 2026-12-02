@@ -305,7 +305,7 @@ function ResultTable({ rows }: { rows: Record<string, unknown>[] }) {
 /* ------------------------------------------------------------------ 依据 */
 
 function EvidenceSection({ evidence }: { evidence: NonNullable<TaskOutcome["evidence"]> }) {
-  const empty = evidence.tables.length === 0 && evidence.metrics.length === 0 && evidence.glossary.length === 0;
+  const empty = evidence.tables.length === 0 && evidence.metrics.length === 0;
   if (empty) return null;
   return (
     <section className="rounded-xl border border-slate-200 bg-white">
@@ -344,19 +344,6 @@ function EvidenceSection({ evidence }: { evidence: NonNullable<TaskOutcome["evid
             </div>
           )}
 
-          {evidence.glossary.length > 0 && (
-            <div>
-              <p className="mb-1 text-[11.5px] font-medium text-slate-500">业务术语</p>
-              <ul className="space-y-1 text-[12px]">
-                {evidence.glossary.map((g) => (
-                  <li key={g.term}>
-                    <span className="font-medium text-slate-800">{g.term}</span>
-                    <span className="ml-1.5 text-slate-500">{g.definition}</span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
 
           {evidence.unmatchedTokens.length > 0 && (
             <div className="flex items-start gap-1.5 rounded-lg bg-amber-50 px-2.5 py-2 text-[12px] text-amber-900">

@@ -326,6 +326,20 @@ export async function createDerivedField(draft: DerivedDraft): Promise<{ id: str
   return { id, type, involvedTables };
 }
 
+/**
+ * 取全部指标（派生字段）。
+ *
+ * 指标不归属单张表（objectId 为 null），所以不能按表查——需要"表涉及哪些指标"时用这个。
+ */
+export async function loadAllDerivedFields(): Promise<Field[]> {
+  const rows = await db.select().from(fields).where(eq(fields.kind, "derived"));
+  if (rows.length === 0) return [];
+  const ids = rows.map((r) => r.id);
+  const derivedRows = await db.select().from(derivedFields).where(inArray(derivedFields.fieldId, ids));
+  const dById = new Map(derivedRows.map((r) => [r.fieldId, r]));
+  return rows.map((r) => toField(r, undefined, dById.get(r.id)));
+}
+
 /** 建立「派生字段 → 它引用的字段」依赖图，用于循环检测 */
 export async function buildDependencyMap(): Promise<Map<string, string[]>> {
   const rows = await db.select().from(derivedFields);

@@ -35,6 +35,7 @@ import { SynonymModal } from "@/components/govern/synonym-modal";
 import { RelationsCard } from "@/components/govern/relations-card";
 import { LookupCard } from "@/components/govern/lookup-card";
 import { DefaultFilterCard } from "@/components/govern/default-filter-card";
+import { GrainCard } from "@/components/govern/grain-card";
 import type { PredicateGroup } from "@/server/govern/predicate";
 import { api, useToast } from "@/components/ui/toast";
 import { cn } from "@/components/ui/cn";
@@ -80,6 +81,8 @@ type TableNode = {
   sizeBytes: number | null;
   lastSyncedAt: number;
   timeDimension: string;
+  /** 业务粒度：一句话声明「一行代表什么」，例如「一行 = 一个订单商品」 */
+  grain: string;
   domains: string[];
   historicalDomain: string;
   inSemanticLayer: boolean;
@@ -346,7 +349,7 @@ export function FieldsConfig({
     }
   }
 
-  /** 表级治理信息（时间维度走 catalog/[id]，其余走 catalog） */
+  /** 表级治理信息（时间维度 / 业务粒度走 catalog/[id]，其余走 catalog） */
   async function patchTable(patch: {
     displayName?: string;
     description?: string;
@@ -354,6 +357,8 @@ export function FieldsConfig({
     sensitivity?: string;
     certified?: boolean;
     timeDimension?: string;
+    /** 业务粒度：一行代表什么（一句话） */
+    grain?: string;
     defaultFilter?: DefaultFilterTree;
   }) {
     if (!selTable) return;
@@ -361,9 +366,12 @@ export function FieldsConfig({
     setSaving(true);
     patchLocalTable(selTable.id, patch as Partial<TableNode>);
     try {
-      const { timeDimension, defaultFilter, ...rest } = patch;
+      const { timeDimension, grain, defaultFilter, ...rest } = patch;
       if (timeDimension !== undefined) {
         await api(`/api/catalog/${selTable.id}`, { method: "PATCH", body: JSON.stringify({ timeDimension }) });
+      }
+      if (grain !== undefined) {
+        await api(`/api/catalog/${selTable.id}`, { method: "PATCH", body: JSON.stringify({ grain }) });
       }
       if (Object.keys(rest).length) await api("/api/catalog", { method: "PATCH", body: JSON.stringify({ id: selTable.id, ...rest }) });
     } catch (e) {
@@ -1173,6 +1181,15 @@ function TablePanels({
         </p>
       </section>
 
+      <GrainCard
+        tableId={table.id}
+        tableName={table.name}
+        primaryKey={table.columns.filter((c) => c.isPk).map((c) => c.name)}
+        initial={table.grain}
+        canWrite={canWrite}
+        onSaved={(next) => onTableSaved({ grain: next })}
+      />
+
       <DefaultFilterCard
         tableId={table.id}
         tableName={table.name}
@@ -1381,24 +1398,6 @@ function TablePanels({
         )}
       </section>
 
-      <section className="card">
-        <div className="card-header">
-          <div>
-            <h2 className="card-title">业务术语</h2>
-            <p className="mt-0.5 text-[11.5px] text-slate-500">知识层预留：这里只放不可执行的解释（黑话、跨表规则），不承载计算口径</p>
-          </div>
-          <Link href="/glossary" className="text-[12px] font-medium text-brand-700 hover:underline">
-            术语管理
-          </Link>
-        </div>
-        <div className="px-4 py-4 text-[12px] leading-relaxed text-slate-500">
-          口径类需求请走：
-          <Link href="/metrics" className="mx-1 font-medium text-brand-700 hover:underline">指标中心</Link>
-          （可算的数）·
-          本表字段的取值限定（如「已支付」= status 已付）
-          请用下方的<strong className="mx-1 font-medium text-slate-700">表级默认筛选</strong>或字段级约束。
-        </div>
-      </section>
 
       <section className="card">
         <div className="card-header">

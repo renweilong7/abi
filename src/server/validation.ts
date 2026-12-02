@@ -6,8 +6,6 @@ export const PERMISSIONS = {
   "source:read": "查看数据源",
   "source:write": "新增 / 修改数据源",
   "scan:run": "触发元数据扫描与探查",
-  "glossary:read": "查看业务术语",
-  "glossary:write": "维护业务术语",
   "metric:read": "查看指标",
   "metric:write": "维护指标口径",
   "quality:read": "查看质量规则与结果",
@@ -95,16 +93,6 @@ export const scopeInput = z.object({
 });
 
 /* ------------------------------------------------------------------ 治理 */
-
-export const glossaryInput = z.object({
-  term: z.string().min(1, "请填写术语"),
-  synonyms: z.array(z.string()).default([]),
-  definition: z.string().default(""),
-  domain: z.string().default(""),
-  owner: z.string().default(""),
-  status: z.enum(["draft", "approved", "deprecated"]).default("draft"),
-  bindings: z.array(z.object({ datasourceId: z.string(), object: z.string(), column: z.string().default("") })).default([]),
-});
 
 export const metricInput = z.object({
   code: z.string().min(1, "请填写指标编码"),
@@ -197,7 +185,6 @@ export const settingsInput = z.object({
 });
 
 export type ScopeInput = z.infer<typeof scopeInput>;
-export type GlossaryInput = z.infer<typeof glossaryInput>;
 export type MetricInput = z.infer<typeof metricInput>;
 export type QualityRuleInput = z.infer<typeof qualityRuleInput>;
 export type ModelInput = z.infer<typeof modelInput>;

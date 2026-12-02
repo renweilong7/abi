@@ -90,7 +90,6 @@ export type TaskEvidence = {
     why?: string;
   }[];
   metrics: { id?: string; code?: string; name: string; agg?: string; expression?: string }[];
-  glossary: { term: string; definition: string }[];
   /** 检索时问题里没命中任何资产的片段（能力缺口的信号） */
   unmatchedTokens: string[];
 };
@@ -185,8 +184,8 @@ export type TraceItem = {
 const TOOL_PHASE: Record<string, StepPhase> = {
   list_datasources: "env",
   search_assets: "discover",
+  browse_catalog: "discover",
   get_table_detail: "inspect",
-  get_metric_definition: "inspect",
   get_table_relations: "inspect",
   check_join_path: "inspect",
   probe_column_values: "inspect",
@@ -209,8 +208,8 @@ export function phaseOf(tool: string): StepPhase {
 export const STEP_LABEL: Record<string, string> = {
   list_datasources: "列出数据源",
   search_assets: "检索治理资产",
+  browse_catalog: "浏览资产目录",
   get_table_detail: "读取表结构",
-  get_metric_definition: "确认指标口径",
   get_table_relations: "浏览关联关系",
   check_join_path: "验证关联路径",
   probe_column_values: "探测字段取值",
@@ -259,14 +258,23 @@ export function summarizeToolResult(tool: string, text: string): string {
       const top = tables.slice(0, 2).map((t) => t.name);
       return top.length ? `${parts.join(" · ")}：${top.join("、")}` : parts.join(" · ");
     }
+    case "browse_catalog": {
+      const items = (d.items as { name?: string }[] | undefined) ?? [];
+      const page = d.page as { total?: number; hasMore?: boolean } | undefined;
+      const total = page?.total ?? items.length;
+      const label = d.assetType === "metric" ? "指标" : "表";
+      const filters = d.filters as { domain?: string; certifiedOnly?: boolean } | undefined;
+      const bits = [filters?.domain, filters?.certifiedOnly ? "已认证" : ""].filter(Boolean);
+      const scope = bits.length ? `（${bits.join(" · ")}）` : "";
+      const more = page?.hasMore ? "，可翻页" : "";
+      return `${total} 个${label}${scope}${more}`;
+    }
     case "get_table_detail": {
       const cols = (d.columns as unknown[] | undefined) ?? [];
       const name = String(d.name ?? "");
       const df = (d.defaultFilter as unknown[] | undefined) ?? [];
       return `${name} · ${cols.length} 个字段${df.length ? ` · ${df.length} 条默认筛选` : ""}`;
     }
-    case "get_metric_definition":
-      return `${String(d.name ?? "")}（${String(d.agg ?? "")}）`;
     case "get_table_relations": {
       const edges = (d.edges as unknown[] | undefined) ?? [];
       return `${edges.length} 条关联`;
@@ -306,7 +314,7 @@ export class TaskFolder {
   private emittedPhases = new Set<StepPhase>();
   private seq = 0;
   private outcome: Partial<TaskOutcome> = { warnings: [] };
-  private evidence: TaskEvidence = { tables: [], metrics: [], glossary: [], unmatchedTokens: [] };
+  private evidence: TaskEvidence = { tables: [], metrics: [], unmatchedTokens: [] };
   /**
    * **主步骤**的待配对队列（FIFO，按工具名）：并行调用同一工具时一一对应。
    *
@@ -525,11 +533,6 @@ export class TaskFolder {
           this.evidence.metrics.push({ id: m.id, code: m.code, name: m.name, agg: m.agg });
         }
       }
-      for (const g of (d.glossary as { term?: string; definition?: string }[] | undefined) ?? []) {
-        if (g.term && !this.evidence.glossary.some((x) => x.term === g.term)) {
-          this.evidence.glossary.push({ term: g.term, definition: g.definition ?? "" });
-        }
-      }
       const unmatched = (d.unmatchedTokens as string[] | undefined) ?? [];
       if (unmatched.length) this.evidence.unmatchedTokens = unmatched;
       changed.evidence = { ...this.evidence };
@@ -548,25 +551,6 @@ export class TaskFolder {
       changed.evidence = { ...this.evidence };
     }
 
-    if (tool === "get_metric_definition") {
-      const id = typeof d.id === "string" ? d.id : undefined;
-      const name = String(d.name ?? "");
-      if (name && !this.evidence.metrics.some((x) => x.id === id || x.name === name)) {
-        this.evidence.metrics.push({
-          id,
-          code: typeof d.code === "string" ? d.code : undefined,
-          name,
-          agg: typeof d.agg === "string" ? d.agg : undefined,
-          expression: typeof d.expression === "string" ? d.expression : undefined,
-        });
-      }
-      for (const g of (d.relatedGlossary as { term?: string; definition?: string }[] | undefined) ?? []) {
-        if (g.term && !this.evidence.glossary.some((x) => x.term === g.term)) {
-          this.evidence.glossary.push({ term: g.term, definition: g.definition ?? "" });
-        }
-      }
-      changed.evidence = { ...this.evidence };
-    }
 
     if (tool === "execute_sql" && d.status !== "error") {
       /**
@@ -777,6 +761,11 @@ function summarizeArgs(tool: string, args: unknown): string {
   // tableId 可能是 internal id（obj_xxx），Agent 也会直接给物理表名；只展示像表名的那个
   if (typeof a.tableId === "string") {
     return a.tableId.startsWith("obj_") ? "读取候选表结构" : `表 ${a.tableId}`;
+  }
+  if (typeof a.assetType === "string" || typeof a.domain === "string") {
+    const asset = a.assetType === "metric" ? "指标" : "表";
+    const bits = [typeof a.domain === "string" ? `业务域「${a.domain}」` : "", a.certifiedOnly === true ? "已认证" : ""].filter(Boolean);
+    return bits.length ? `浏览${asset} · ${bits.join(" · ")}` : `浏览${asset}目录`;
   }
   if (typeof a.metricId === "string") return `指标 ${a.metricId}`;
   if (typeof a.columnName === "string") return `字段 ${String(a.tableName ?? "")}.${a.columnName}`;

@@ -41,13 +41,19 @@ export function buildAgentSystemPrompt(opts: AgentPromptOptions): string {
     "",
     "## 工具使用纪律",
     "1. **先看清库**：list_datasources 确认能访问哪些数据源与方言；不要对未知 datasourceId 调其他工具。",
-    "2. **先搜资产再写 SQL**：search_assets 用业务概念（不是 SQL 片段）检索，一次拿回表 / 指标 / 术语。",
+    "2. **先搜资产再写 SQL**：search_assets 用业务概念（不是 SQL 片段）检索，一次拿回表 / 字段 / 指标。",
     "   - tables[].matchReasons 是命中原因，用它判断哪张表才是用户说的东西；",
     "   - unmatchedTokens 非空说明库里可能**没有**对应资产，此时应向用户说明能力缺口，而不是硬查。",
-    "3. **写 SQL 前必须看表结构**：get_table_detail 拿字段名、类型、语义角色与表级默认筛选。",
+    "   - **问题里没有具体业务概念时**（如「你们系统里有哪些数据可以查」「销售域有哪些核心表」「有哪些已认证指标」），" +
+      "不要用 search_assets 拿「数据」「表」这类泛词去撞，改用 browse_catalog 浏览：" +
+      "它按 业务域 / 是否认证 / 资产类型 过滤并分页，返回轻量索引与各业务域的资产计数（先看地图再挑表）。",
+    "3. **写 SQL 前必须看表结构**：get_table_detail 拿字段名、类型、语义角色、业务粒度与表级默认筛选。",
     "   - defaultFilter 的每一条都是**必须带上的**过滤条件（如 status='paid'、bd_delete=0），漏掉会得到错误的业务结论。",
+    "   - grain 说明**这一行代表什么**。问「多少人 / 多少个订单」这类计数问题前先看它：一行不等于一个人或一个订单时，" +
+      "要按粒度字段去重（如 COUNT(DISTINCT customer_id)）或先聚合再计数，不能直接 COUNT(*)。" +
+      "grain 也为空时，按主键与业务含义自行判断并在回答里说明口径。",
     "   - 结果里没有出现的列就是不存在的列（可能是停用或被数据范围屏蔽），**绝不猜测列名**。",
-    "4. **指标问题先看口径**：问题里出现治理过的指标（退货率、GMV 等）时，先 get_metric_definition，SQL 必须与该口径一致。",
+    "4. **指标问题先看口径**：问题里出现治理过的指标（退货率、GMV 等）时，search_assets 返回的 metrics[] 已带完整口径，SQL 必须与该口径一致。",
     "5. **多表先验证路径**：需要 JOIN 两张以上表时，先 get_table_relations 浏览邻居，再 check_join_path 拿排好序的 JOIN 步骤。",
     "   - feasible=false 时按 error.suggestions 调整（换 baseTable / 拆查询），**不要把 unreachable 的表硬拼进 SQL**。",
     "   - warnings 里出现 fanout 必须向用户说明结论可能翻倍，或改成分两次查询。",

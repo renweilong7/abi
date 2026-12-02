@@ -7,6 +7,7 @@
  *   - registry：Zod → JSON Schema（MCP 描述）、参数校验、未知入参不越界
  *   - 工具定义完整性：9 个工具齐全、描述不为空、入参 schema 可转 JSON Schema
  *   - search_assets 的 L1 recall：给定 query，期望表出现在 TopK 的命中率（需要库里有数据才有意义）
+ *   - browse_catalog：无关键词冷启动（过滤 / 分页 / 业务域计数 / 越权不外泄），是 search_assets 的**浏览模态**
  *   - execute_sql 前置管线：中文别名、方言引号、禁止 DDL、空表清单拒绝
  *   - check_join_path 的纯逻辑（失败码 → 建议映射与 fanout 判定）
  *   - 结果缓存：runId 归属校验与 TTL 判定
@@ -14,13 +15,19 @@
  * 说明：涉及数据库的用例在库为空时自动跳过（打印 SKIP），不把「没数据」当成失败。
  */
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { TEMP_DB_SCRIPT } from "./fixtures/browse-catalog-tempdb";
 import { db } from "../src/server/db";
-import { datasources, objects, users } from "../src/server/db/schema";
+import { datasources, objects, userRoles, users } from "../src/server/db/schema";
 import { eq } from "drizzle-orm";
 import { ALL_TOOLS, describeTools, getToolDef, runTool, toolNames, zodToJsonSchema } from "../src/server/tools/registry";
 import { buildToolContext } from "../src/server/tools/context-builder";
 import { listDatasourcesInput } from "../src/server/tools/list-datasources";
 import { searchAssetsInput } from "../src/server/tools/search-assets";
+import { browseCatalogInput, UNCLASSIFIED_DOMAIN } from "../src/server/tools/browse-catalog";
 import { executeSqlInput } from "../src/server/tools/execute-sql";
 import { getRun, saveRun } from "../src/server/tools/result-cache";
 import { fixChineseIdentifiers } from "../src/server/sql/fixup";
@@ -30,6 +37,18 @@ import type { SessionUser } from "../src/server/auth";
 let passed = 0;
 let failed = 0;
 let skipped = 0;
+
+/** browse_catalog 的返回形状（只测用到的字段；避免脚本里维护第三份类型） */
+type BrowseOut = {
+  hint: string;
+  assetType: "table" | "metric";
+  items: { objectId: string; name: string; certified: boolean; columns?: unknown; defaultFilter?: unknown }[];
+  page: { offset: number; limit: number; total: number; hasMore: boolean };
+  domains?: { domain: string; count: number; certifiedCount: number }[];
+  totals: { tables: number; metrics: number };
+  inaccessibleTableCount?: number;
+  nextStep?: string;
+};
 
 async function test(name: string, fn: () => void | Promise<void>) {
   try {
@@ -50,8 +69,8 @@ function skip(name: string, why: string) {
 const EXPECTED_TOOLS = [
   "list_datasources",
   "search_assets",
+  "browse_catalog",
   "get_table_detail",
-  "get_metric_definition",
   "get_table_relations",
   "check_join_path",
   "probe_column_values",
@@ -63,7 +82,7 @@ const EXPECTED_TOOLS = [
 
 console.log("\n[工具注册器]");
 
-await test("9 个工具全部注册，名称与设计文档一致", () => {
+await test("10 个工具全部注册，名称与设计文档一致", () => {
   assert.deepEqual(toolNames().sort(), [...EXPECTED_TOOLS].sort());
 });
 
@@ -85,6 +104,22 @@ await test("JSON Schema 带上字段说明与必填约束", () => {
   assert.deepEqual(s.required, ["query"]);
   const props = s.properties as Record<string, { description?: string }>;
   assert.ok(props.query.description && props.query.description.length > 3);
+});
+
+await test("browse_catalog 是「无关键词」的浏览入口：除 assetType 外全部可选", () => {
+  const s = zodToJsonSchema(browseCatalogInput) as Record<string, unknown>;
+  // 冷启动时 Agent 可能什么都不传：没有 required 才允许这样调
+  assert.equal(s.required, undefined);
+  const props = s.properties as Record<string, { description?: string; enum?: string[] }>;
+  assert.deepEqual(props.assetType.enum, ["table", "metric"]);
+  for (const key of ["domain", "certifiedOnly", "offset", "limit", "datasourceId"]) {
+    assert.ok(props[key], `缺少入参 ${key}`);
+  }
+  assert.ok(props.domain.description?.includes(UNCLASSIFIED_DOMAIN), "domain 的说明应告诉 Agent 如何只看未分类");
+  // 分页参数有上界：防止一次把整库拉回来
+  assert.equal(browseCatalogInput.safeParse({ limit: 201 }).success, false);
+  assert.equal(browseCatalogInput.safeParse({ offset: -1 }).success, false);
+  assert.equal(browseCatalogInput.safeParse({ assetType: "column" }).success, false);
 });
 
 await test("参数校验失败返回 invalid_input，而不是抛异常", async () => {
@@ -183,14 +218,16 @@ if (!ds || !admin || objectCount === 0) {
       }
     });
 
-    await test("get_table_detail：列完整、带方言提示与默认筛选字段", async () => {
+    await test("get_table_detail：列完整、带方言提示、默认筛选与业务粒度字段", async () => {
       const { result } = await runTool(getToolDef("get_table_detail")!, { datasourceId: ds.id, tableId: sample.id }, ctx);
       assert.equal(result.ok, true, !result.ok ? result.error.message : "");
       if (result.ok) {
-        const d = result.data as { columns: unknown[]; dialect: string; dialectHints: string; defaultFilter: unknown[] };
+        const d = result.data as { columns: unknown[]; dialect: string; dialectHints: string; defaultFilter: unknown[]; grain: string };
         assert.ok(d.columns.length > 0, "没有返回任何列");
         assert.ok(d.dialectHints.length > 10, "缺少方言提示");
         assert.ok(Array.isArray(d.defaultFilter));
+        // 业务粒度：未配置时是空串（不能是 undefined，否则模型看到的是缺失字段）
+        assert.equal(typeof d.grain, "string", "grain 字段缺失");
       }
     });
 
@@ -204,6 +241,149 @@ if (!ds || !admin || objectCount === 0) {
       }
     });
   }
+}
+
+/* ================================================================== browse_catalog（浏览模态） */
+
+console.log("\n[browse_catalog：无关键词冷启动 / 全景浏览]");
+
+if (!ds || !admin || objectCount === 0) {
+  skip("browse_catalog 数据地图与分页", "库里没有数据源 / 管理员 / 表");
+} else {
+  const user: SessionUser = { id: admin.id, email: admin.email, name: admin.name, isAdmin: true, roleIds: [], permissions: [] };
+  const ctx = await buildToolContext(user, { origin: "eval", enableAudit: false });
+  const call = async (args: Record<string, unknown>) => {
+    const { result } = await runTool(getToolDef("browse_catalog")!, args, ctx);
+    assert.equal(result.ok, true, !result.ok ? result.error.message : "");
+    return (result as { data: BrowseOut }).data;
+  };
+
+  const all = await call({ datasourceId: ds.id, limit: 5 });
+
+  await test("不给任何条件也能拿到「这个库里有什么」（search_assets 做不到的冷启动）", () => {
+    assert.ok(all.page.total > 0, "数据源里有表，但计数为 0");
+    assert.ok(all.hint.length > 0, "缺少给 Agent 的一句话结论");
+    assert.deepEqual(Object.keys(all.totals).sort(), ["metrics", "tables"]);
+    // 每条只给轻量索引：有 objectId 可以接着调 get_table_detail，但不该夹带字段/默认筛选
+    for (const it of all.items) {
+      assert.ok(it.objectId && it.name, "缺少 objectId / name");
+      assert.equal(typeof it.certified, "boolean");
+      assert.equal(it.columns, undefined, "浏览结果不应夹带字段明细");
+      assert.equal(it.defaultFilter, undefined, "浏览结果不应夹带默认筛选");
+    }
+  });
+
+  await test("分页：offset/limit 生效，同一页不重复、hasMore 与总数一致", async () => {
+    const p1 = await call({ datasourceId: ds.id, limit: 5, offset: 0 });
+    const p2 = await call({ datasourceId: ds.id, limit: 5, offset: 5 });
+    assert.equal(p1.page.hasMore, p1.page.total > 5);
+    assert.equal(p2.page.total, p1.page.total, "总数不应随 offset 变化");
+    const ids1 = p1.items.map((i) => i.objectId);
+    const ids2 = p2.items.map((i) => i.objectId);
+    assert.equal(ids1.length, Math.min(5, p1.page.total));
+    assert.equal(new Set(ids1).size, ids1.length, "同一页出现重复项");
+    const overlap = ids1.filter((x) => ids2.includes(x));
+    assert.deepEqual(overlap, [], `翻页重叠：${overlap.join(",")}`);
+  });
+
+  await test("数据地图：各业务域计数之和 = 表总数（多域表逐域计入）", () => {
+    assert.ok(Array.isArray(all.domains), "缺少 domains 数据地图");
+    const sum = (all.domains ?? []).reduce((n, d) => n + d.count, 0);
+    // 一张表可属于多个域，各域各计一次，因此 sum >= total；等价条件：每个域计数 <= total
+    assert.ok(sum >= all.page.total, `域计数之和 ${sum} 小于表总数 ${all.page.total}`);
+    for (const d of all.domains ?? []) {
+      assert.ok(d.count <= all.page.total, `业务域 ${d.domain} 的计数超过总数`);
+      assert.ok(d.certifiedCount <= d.count, `业务域 ${d.domain} 的认证数超过总数`);
+    }
+    assert.ok(
+      (all.domains ?? []).some((d) => d.domain === UNCLASSIFIED_DOMAIN),
+      "没有标签的库应以 (未分类) 呈现，而不是隐藏这些表",
+    );
+  });
+
+  await test("只返回轻量索引：结果体积与表数量无关（一页 50 条仍很小）", async () => {
+    const page = await call({ datasourceId: ds.id, limit: 50 });
+    const bytes = JSON.stringify(page).length;
+    assert.ok(bytes < 40_000, `一页结果 ${bytes} 字节，超出轻量索引的预期`);
+  });
+
+  await test("domain 过滤**不包含**历史 objects.domain（口径与目录页一致：由列标签推导）", async () => {
+    // 历史值只读、不参与推导：随便找一个只在 objects.domain 里出现、且没有列标签的域
+    const objs = await db.select().from(objects).where(eq(objects.datasourceId, ds.id));
+    const withTagDomains = new Set((all.domains ?? []).map((d) => d.domain));
+    const historicalOnly = objs.find((o) => o.domain && !withTagDomains.has(o.domain));
+    if (!historicalOnly) {
+      skip("domain 过滤不使用历史 objects.domain", "这个库里没有「只在 objects.domain 里的域」");
+      return;
+    }
+    const filtered = await call({ datasourceId: ds.id, domain: historicalOnly.domain });
+    assert.equal(filtered.page.total, 0, `历史域「${historicalOnly.domain}」不应召回任何表`);
+    assert.ok(filtered.nextStep, "空结果时应给下一步建议");
+  });
+
+  await test("certifiedOnly 与 assetType 可组合；术语 / 指标取不到时有明确 nextStep", async () => {
+    const cert = await call({ datasourceId: ds.id, certifiedOnly: true });
+    assert.ok(cert.nextStep || cert.items.every((i) => i.certified), "certifiedOnly 返回了未认证资产");
+    const metrics = await call({ assetType: "metric", datasourceId: ds.id });
+    assert.equal(metrics.assetType, "metric");
+    if (metrics.page.total === 0) assert.ok(metrics.nextStep, "指标为空时应告诉 Agent 换什么方式");
+  });
+
+  await test("授权收窄：非管理员不会看到未授权的表（本库非管理员通常无 grant，结果应为空集）", async () => {
+    const plain = (await db.select().from(users).where(eq(users.isAdmin, 0)))[0];
+    if (!plain) {
+      skip("授权收窄", "库里没有非管理员账号");
+      return;
+    }
+    const roleIds = (await db.select().from(userRoles).where(eq(userRoles.userId, plain.id))).map((r) => r.roleId);
+    const restricted: SessionUser = { id: plain.id, email: plain.email, name: plain.name, isAdmin: false, roleIds, permissions: [] };
+    const restrictedCtx = await buildToolContext(restricted, { origin: "eval", enableAudit: false });
+    const { result } = await runTool(getToolDef("browse_catalog")!, { datasourceId: ds.id, limit: 200 }, restrictedCtx);
+    assert.equal(result.ok, true, !result.ok ? result.error.message : "");
+    const mine = (result as { data: BrowseOut }).data;
+    // 授权只会收窄：看到的每一张表都必须也在管理员的可见集合里
+    const adminIds = new Set(all.items.map((i) => i.objectId));
+    const shown = new Set(mine.items.map((i) => i.objectId));
+    for (const id of shown) assert.ok(adminIds.has(id), "非管理员看到了管理员看不到的表");
+    // 「部分授权」的精确断言（真子集 + 不可见表名不泄露）由临时库用例覆盖
+  });
+
+}
+
+/* ================================================================== browse_catalog · 临时库（标签 / 指标 / 部分授权） */
+
+console.log("\n[browse_catalog：临时库里的业务域、指标与部分授权]");
+
+/**
+ * 真实库里常常没有派生字段、也没有打过标签的列，这几条路径无法覆盖。
+ * 这里在临时 SQLite 里造一份最小数据集，由**独立进程**消费
+ * （`ABI_DB_FILE` 指向临时文件，结束后删除），不碰 data/abi.db：
+ *   - 业务域由**列标签**推导（objects.domain 只作历史值，停用标签不产生域）
+ *   - 指标（派生字段）按**它涉及的表**归属业务域，涉及的表不可见则指标不可见
+ *   - 部分授权时，不可见的表只给数量，不出现表名
+ */
+const tempDir = mkdtempSync(join(tmpdir(), "abi-browse-"));
+// .cts：CommonJS，便于用 require(绝对路径) 加载项目的 TS 模块（由 tsx 注册）
+const tempScript = join(tempDir, "browse-catalog-tempdb.cts");
+writeFileSync(tempScript, TEMP_DB_SCRIPT(join(import.meta.dirname, "..")));
+try {
+  const out = execFileSync(process.execPath, [join(import.meta.dirname, "../node_modules/tsx/dist/cli.mjs"), tempScript], {
+    stdio: "pipe",
+    env: { ...process.env, ABI_DB_FILE: join(tempDir, "abi.db") },
+    cwd: join(import.meta.dirname, ".."),
+    encoding: "utf8",
+  });
+  passed++;
+  console.log(`  ✓ 临时库：业务域由列标签推导 / 指标按涉及的表归属 / 部分授权只给数量`);
+  if (out.trim()) console.log(out.trim());
+} catch (e) {
+  failed++;
+  const err = e as { stderr?: string | Buffer; message?: string };
+  console.error(
+    `  ✗ 临时库：业务域由列标签推导 / 指标按涉及的表归属 / 部分授权只给数量\n    ${String(err.stderr ?? "").trim() || err.message || ""}`.slice(0, 2000),
+  );
+} finally {
+  rmSync(tempDir, { recursive: true, force: true });
 }
 
 console.log(`\n${failed === 0 ? "全部通过" : "存在失败"}：${passed} passed, ${failed} failed, ${skipped} skipped`);

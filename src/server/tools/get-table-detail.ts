@@ -20,6 +20,7 @@ import { conditionTreeSql, leavesOf, type PredicateGroup } from "@/server/govern
 import type { Dialect } from "@/server/connectors";
 import { columnRuleAction, flatRules } from "./policy";
 import { ToolError, type ColumnStats, type ToolColumn, type ToolContext, type ToolDefaultFilter } from "./context";
+import { loadAllDerivedFields, loadFieldsByIds, loadFieldsOfTables } from "@/server/fields/store";
 
 export const getTableDetailInput = z.object({
   datasourceId: z.string().describe("数据源 ID（来自 list_datasources）"),
@@ -43,6 +44,11 @@ export type GetTableDetailOutput = {
   certified: boolean;
   /** 时间维度字段名（为空表示未配置） */
   timeDimension: string;
+  /**
+   * 业务粒度：这张表的一行代表什么（为空表示治理人员未声明）。
+   * 供模型判断「能不能直接 count」「该用哪张表当 base」「join 会不会翻倍」。
+   */
+  grain: string;
   /** 表级默认筛选：所有查询必须带上 */
   defaultFilter: ToolDefaultFilter[];
   dialect: Dialect;
@@ -53,6 +59,22 @@ export type GetTableDetailOutput = {
   sizeBytes: number | null;
   /** 未归入任何指标/维度角色的列数量，提示 Agent 这些列可能需要额外确认含义 */
   unclassifiedColumnCount: number;
+  /**
+   * 本表参与的指标（派生字段）。
+   *
+   * 指标的定位是「把涉及的字段召回出来」（docs/semantic-assets-concept.md），
+   * 所以看到一张表时，Agent 应该同时知道「这张表参与了哪些口径」。
+   * 这里只列摘要（名称 / 说明 / 状态 / 涉及表数），完整公式由 search_assets 给。
+   */
+  metrics: {
+    id: string;
+    name: string;
+    code: string;
+    description: string;
+    status: string;
+    /** 该指标一共涉及几张表；> 1 说明是跨表口径 */
+    tableCount: number;
+  }[];
 };
 
 export async function getTableDetail(input: GetTableDetailInput, ctx: ToolContext): Promise<GetTableDetailOutput> {
@@ -129,6 +151,15 @@ export async function getTableDetail(input: GetTableDetailInput, ctx: ToolContex
   const stConfig = st ? parseJson<{ timeDimension?: string }>(st.config, {}) : {};
   const timeDimension = obj.timeDimension || stConfig.timeDimension || "";
 
+  /**
+   * 业务粒度连同物理主键一起给出（纯元数据，不额外查库）：
+   * 模型看到「一行 = 一个客户当天的记录」但主键是自增 id 时，就不会直接 COUNT(*) 当人数。
+   */
+  const pkColumns = allCols.filter((c) => c.isPk === 1).map((c) => c.name);
+  const grain = obj.grain?.trim()
+    ? `${obj.grain.trim()}${pkColumns.length ? `（物理主键：${pkColumns.join(", ")}）` : ""}`
+    : "";
+
   const dpredicates = normalizeDefaultFilter(obj.defaultFilter);
   const defaultFilter: ToolDefaultFilter[] = leavesOf(dpredicates as PredicateGroup).map((p) => ({
     column: p.column,
@@ -148,6 +179,7 @@ export async function getTableDetail(input: GetTableDetailInput, ctx: ToolContex
     domain: obj.domain,
     certified: obj.certified === 1,
     timeDimension,
+    grain,
     defaultFilter,
     dialect,
     dialectHints: dialectHints(dialect),
@@ -155,8 +187,48 @@ export async function getTableDetail(input: GetTableDetailInput, ctx: ToolContex
     rowCount: obj.rowCount ?? null,
     sizeBytes: obj.sizeBytes ?? null,
     unclassifiedColumnCount: shownColumns.filter((c) => c.role === "none").length,
+    metrics: await metricsOfTable(obj.id),
   };
 }
+
+/**
+ * 找出输入涉及本表的指标。
+ *
+ * 指标不归属单张表（它是多个表字段的组合），所以这里按「它的输入是否落在本表」来判断。
+ * 只给摘要，避免把一张表变成巨型响应。
+ */
+async function metricsOfTable(objectId: string): Promise<GetTableDetailOutput["metrics"]> {
+  // 本表的原生字段 id
+  const ownFields = (await loadFieldsOfTables([objectId])).filter((f) => f.kind === "native" && f.objectId === objectId);
+  if (ownFields.length === 0) return [];
+  const ownIds = new Set(ownFields.map((f) => f.id));
+
+  // 全部指标（objectId 为 null 的那些）
+  const all = await loadAllDerivedFields();
+  const out: GetTableDetailOutput["metrics"] = [];
+  for (const f of all) {
+    if (!f.enabled || !f.derived || f.derived.status === "deprecated") continue;
+    const inputs = f.derived.inputs.map((i) => i.fieldId);
+    if (!inputs.some((id) => ownIds.has(id))) continue;
+    // 涉及的表数（跨表口径要提示 Agent 注意 JOIN）
+    const tables = new Set<string>();
+    for (const id of inputs) {
+      const src = (await loadFieldsByIds([id])).get(id);
+      if (src?.objectId) tables.add(src.objectId);
+    }
+    out.push({
+      id: f.id,
+      name: f.displayName || f.key,
+      code: f.derived.code || f.key,
+      description: f.derived.description,
+      status: f.derived.status,
+      tableCount: tables.size,
+    });
+  }
+  return out;
+}
+
+
 
 function parseStats(raw: string): ColumnStats | null {
   const s = parseJson<Record<string, unknown>>(raw, {});

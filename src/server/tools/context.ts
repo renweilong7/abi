@@ -54,7 +54,7 @@ export type ToolAuditEntry = {
 /** 命中原因（可解释性）：让 Agent 能说明「为什么是这张表 / 这个字段」 */
 export type MatchReason = {
   /** 命中的是哪种资产 */
-  kind: "name" | "displayName" | "alias" | "keyword" | "tag" | "comment" | "tableName" | "sample" | "metric" | "glossary";
+  kind: "name" | "displayName" | "alias" | "keyword" | "tag" | "comment" | "tableName" | "sample" | "metric";
   /** 词表里命中的那个词 */
   text: string;
   /** 问题文本里被命中的片段 */

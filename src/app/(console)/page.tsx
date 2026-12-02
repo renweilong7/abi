@@ -15,7 +15,7 @@ import {
   Activity,
 } from "lucide-react";
 import { db } from "@/server/db";
-import { datasources, objects, metrics, glossary, qualityRules, qualityResults, queryRuns, users, semanticTables } from "@/server/db/schema";
+import { datasources, objects, metrics, qualityRules, qualityResults, queryRuns, users, semanticTables } from "@/server/db/schema";
 import { desc, sql, eq, inArray } from "drizzle-orm";
 import { can, getSessionUser } from "@/server/auth";
 import { PageHeader, StatCard, ProgressBar } from "@/components/ui/primitives";
@@ -28,12 +28,11 @@ export default async function OverviewPage() {
   const user = await getSessionUser();
   if (!user) redirect("/login");
 
-  const [dsRows, objCount, metRows, gloRows, qRules, qRes, recentRuns, userCount, semCount, recentObj] =
+  const [dsRows, objCount, metRows, qRules, qRes, recentRuns, userCount, semCount, recentObj] =
     await Promise.all([
       db.select().from(datasources),
       db.select({ c: sql<number>`count(*)` }).from(objects).where(eq(objects.missing, 0)),
       db.select().from(metrics),
-      db.select({ c: sql<number>`count(*)` }).from(glossary),
       db.select().from(qualityRules),
       db.select().from(qualityResults).orderBy(desc(qualityResults.runAt)).limit(300),
       db.select().from(queryRuns).orderBy(desc(queryRuns.createdAt)).limit(8),
@@ -108,7 +107,6 @@ export default async function OverviewPage() {
           </div>
           <div className="grid grid-cols-2 divide-x divide-slate-100 sm:grid-cols-4">
             {[
-              { label: "业务术语", value: gloRows[0]?.c ?? 0, href: "/glossary", icon: BookMarked, perm: "glossary:read" },
               { label: "指标口径", value: metRows.length, href: "/metrics", icon: Ruler, perm: "metric:read" },
               { label: "纳入问数召回的表", value: semCount[0]?.c ?? 0, href: "/sources", icon: Network, perm: "catalog:read" },
             ].map((x) => {

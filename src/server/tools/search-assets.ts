@@ -3,22 +3,20 @@
  *
  * 意图：统一语义搜索 —— 把用户的业务概念（"退货率"、"客户名"、"GMV"）映射到治理资产。
  *
- * 词表与打分规则见 lexicon.ts。四类资产的定位不同（见 docs/semantic-assets-concept.md）：
+ * 词表与打分规则见 lexicon.ts。三类资产：
  *   - 表 / 列：主体，命中决定「查哪张表」
- *   - 指标（metric）：**能算**的资产，命中后应带出完整口径
- *   - 业务术语（glossary）：**只能解释**的资产，命中后仅作说明，不生成 SQL 条件
+ *   - 指标（metric）：**派生字段**，命中后带出完整口径与它涉及的字段
  * 每个条目都附带 `matchReasons`，让 Agent 能解释「为什么推荐这张表」。
  *
- * 一个工具返回四类资产，而不是拆成 search_tables / search_columns / search_metrics / search_glossary：
+ * 一个工具返回三类资产，而不是拆成 search_tables / search_columns / search_metrics：
  * Agent 无法预判业务概念落在哪个注册表，拆开只会让它盲猜式地连调 4 次（设计文档 §2）。
  */
 import { z } from "zod";
 import { db } from "@/server/db";
-import { datasources, objects, columns as cols, glossary, semanticTerms, fieldTags } from "@/server/db/schema";
-import { inArray } from "drizzle-orm";
+import { semanticTerms, fieldTags } from "@/server/db/schema";
 import { parseJson } from "@/lib/utils";
-import { tableAllowed } from "@/server/policy/access";
 import { loadFieldsOfTables, type Field } from "@/server/fields/store";
+import { loadVisibleScope } from "./access-scope";
 import { buildLexicon, matchLexicon, significantTokens, splitQuestion, type LexiconEntry, type LexiconHit } from "@/server/search/lexicon";
 import { columnRuleAction } from "./policy";
 import type { ColumnRule } from "@/server/db/schema";
@@ -58,10 +56,10 @@ export type SearchAssetsOutput = {
     rawScore: number;
   }[];
   /**
-   * 指标：命中后会带出**完整口径**，模型无需再单独调 get_metric_definition。
+   * 指标：命中后会带出**完整口径**（说明 / 公式 / 输入 / 类型），可直接据此写 SQL。
    *
    * 指标是「派生字段」（docs/field-entity-design.md）：命中即带出完整口径，
-   * 模型不必再单独调 get_metric_definition。
+   * 无需再单独查一次指标口径。
    */
   metrics: {
     id: string;
@@ -82,16 +80,6 @@ export type SearchAssetsOutput = {
     score: number;
     matchReasons: MatchReason[];
   }[];
-  glossary: {
-    id: string;
-    term: string;
-    definition: string;
-    synonyms: string[];
-    /** 绑定的字段 */
-    bindings: { datasourceId: string; object: string; column: string }[];
-    score: number;
-    matchReasons: MatchReason[];
-  }[];
   /** 问题里没命中任何治理资产的片段：Agent 据此判断「这张库根本答不了」而不是硬猜 */
   unmatchedTokens: string[];
 };
@@ -109,24 +97,16 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
 
   /* ---------------------------------------------------------------- 可见范围 */
 
-  const allSources = await db.select({ id: datasources.id, name: datasources.name }).from(datasources);
-  const sourceIds = input.datasourceId ? allSources.filter((d) => d.id === input.datasourceId).map((d) => d.id) : allSources.map((d) => d.id);
-  if (sourceIds.length === 0) return { tables: [], metrics: [], glossary: [], unmatchedTokens: [] };
+  /**
+   * 可见范围与 business domain 的口径与 browse_catalog 共用一份实现（access-scope.ts）：
+   * 两个工具对「你能看哪些表」给出不同答案，是 Agent 最容易踩的坑。
+   */
+  const scope = await loadVisibleScope(ctx, input.datasourceId);
+  const sourceIds = scope.datasourceIds;
+  if (sourceIds.length === 0) return { tables: [], metrics: [], unmatchedTokens: [] };
 
-  /** 每个数据源各自算一次访问计划：grant 是数据源维度的 */
-  const plans = new Map<string, Awaited<ReturnType<ToolContext["accessPlan"]>>>();
-  for (const id of sourceIds) plans.set(id, await ctx.accessPlan(id));
-
-  const allObjects = await db.select().from(objects).where(inArray(objects.datasourceId, sourceIds));
-  const visible = allObjects.filter((o) => {
-    const plan = plans.get(o.datasourceId);
-    return plan ? tableAllowed(plan, `${o.schemaName}.${o.name}`, o.name) : false;
-  });
-  const visibleIds = new Set(visible.map((o) => o.id));
-  const visibleById = new Map(visible.map((o) => [o.id, o]));
-
-  const allCols = visible.length ? await db.select().from(cols).where(inArray(cols.objectId, [...visibleIds])) : [];
-  const enabledCols = allCols.filter((c) => c.enabled === 1);
+  const { plans, visible, visibleIds, visibleById } = scope;
+  const enabledCols = scope.visibleColumns.filter((c) => c.enabled === 1);
 
   /**
    * 派生字段（指标）：与原生列同一批可见表。
@@ -158,7 +138,6 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
 
   /* ---------------------------------------------------------------- 指标与术语 */
 
-  const glossaryRows = (await db.select().from(glossary)).filter((g) => g.status !== "deprecated");
 
   /* ---------------------------------------------------------------- 建词表 */
 
@@ -207,13 +186,6 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
     if (d?.description) entries.push({ term: d.description, kind: "comment", targetId: f.id, targetType: "column", weight: 0.4 });
   }
 
-  const glossaryById = new Map(glossaryRows.map((g) => [g.id, g]));
-  for (const g of glossaryRows) {
-    entries.push({ term: g.term, kind: "name", targetId: g.id, targetType: "glossary", weight: 1.1 });
-    for (const s of parseJson<string[]>(g.synonyms, [])) {
-      entries.push({ term: s, kind: "alias", targetId: g.id, targetType: "glossary", weight: 0.95 });
-    }
-  }
   // 人工维护的同义词（semantic_terms）：直接指向表/列/指标，权重由治理人员配置
   const termRows = await db.select().from(semanticTerms);
   const tableRefByTerm = new Map<string, string>();
@@ -240,10 +212,9 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
 
   const colHits = new Map<string, LexiconHit[]>();
   const tableHits = new Map<string, LexiconHit[]>();
-  const glossaryHits = new Map<string, LexiconHit[]>();
   for (const h of hits) {
     const bucket =
-      h.entry.targetType === "column" ? colHits : h.entry.targetType === "table" ? tableHits : glossaryHits;
+      h.entry.targetType === "column" ? colHits : tableHits;
     const arr = bucket.get(h.entry.targetId) ?? [];
     arr.push(h);
     bucket.set(h.entry.targetId, arr);
@@ -441,7 +412,7 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
    * 派生字段（指标）命中 → 输出**完整口径**。
    *
    * 这里把公式、输入、推导类型一起给出去，模型拿到就能直接写 SQL，
-   * 不必再单独调一次 get_metric_definition（旧设计里口径不随召回下发，是最大缺口）。
+   * 不必再单独查一次（旧设计里口径不随召回下发，是最大缺口）。
    */
   const derivedMetricItems = [...colHits.keys()]
     .map((id) => {
@@ -489,28 +460,7 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
     .sort((a, b) => b.score - a.score)
     .slice(0, topK);
 
-  const glossaryItems = [...glossaryHits.keys()]
-    .map((id) => {
-      const g = glossaryById.get(id);
-      if (!g) return null;
-      return {
-        id: g.id,
-        term: g.term,
-        definition: g.definition,
-        synonyms: parseJson<string[]>(g.synonyms, []),
-        bindings: parseJson<{ datasourceId: string; object: string; column: string }[]>(g.bindings, []).filter(
-          (b) => sourceIds.includes(b.datasourceId) && visible.some((o) => o.name === b.object),
-        ),
-        score: Number(scoreOf(glossaryHits, id).toFixed(3)),
-        matchReasons: dedupeReasons((glossaryHits.get(id) ?? []).map(toReason)),
-      };
-    })
-    .filter((x): x is NonNullable<typeof x> => Boolean(x))
-    .sort((a, b) => b.score - a.score)
-    .slice(0, topK);
-
-  // 派生字段（新）排在前，旧 metrics 表（历史兼容）排在后
-  return { tables, metrics: derivedMetricItems, glossary: glossaryItems, unmatchedTokens };
+  return { tables, metrics: derivedMetricItems, unmatchedTokens };
 }
 
 /* ------------------------------------------------------------------ 辅助 */
@@ -521,8 +471,6 @@ function toReason(h: LexiconHit): MatchReason {
       ? "tableName"
       : h.entry.targetType === "metric"
         ? "metric"
-        : h.entry.targetType === "glossary"
-          ? "glossary"
           : (h.entry.kind as MatchReason["kind"]);
   return { kind, text: h.entry.term, token: h.token, strength: Number(h.strength.toFixed(2)) };
 }
@@ -569,7 +517,7 @@ export const searchAssetsTool = {
   name: "search_assets",
   description:
     "统一的语义搜索：把业务概念（如「退货率」「客户名」「本月 GMV」）映射到治理资产，一次返回 表 / 指标 / 业务术语 三类候选，每条都带 matchReasons 说明命中原因。" +
-    "拿到候选表后应再用 get_table_detail 获取字段与默认筛选；命中指标要调 get_metric_definition 确认口径。" +
+    "拿到候选表后应再用 get_table_detail 获取字段与默认筛选；metrics[] 里已带指标口径，直接据此写 SQL。" +
     "不要用它猜数据：分数为 0 的资产不会返回，unmatchedTokens 表示库里没有对应资产。",
   input: searchAssetsInput,
   handler: searchAssets,

@@ -55,7 +55,6 @@ export type TaskEvidence = {
     why?: string;
   }[];
   metrics: { id?: string; code?: string; name: string; agg?: string; expression?: string }[];
-  glossary: { term: string; definition: string }[];
   unmatchedTokens: string[];
 };
 
@@ -174,8 +173,8 @@ export type TurnStreamEvent =
 export const TOOL_LABEL: Record<string, string> = {
   list_datasources: "列出数据源",
   search_assets: "检索治理资产",
+  browse_catalog: "浏览资产目录",
   get_table_detail: "读取表结构",
-  get_metric_definition: "确认指标口径",
   get_table_relations: "浏览关联关系",
   check_join_path: "验证关联路径",
   probe_column_values: "探测字段取值",

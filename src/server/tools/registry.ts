@@ -112,8 +112,8 @@ function sanitizeInput(raw: unknown): Record<string, unknown> {
 
 import { listDatasourcesTool } from "./list-datasources";
 import { searchAssetsTool } from "./search-assets";
+import { browseCatalogTool } from "./browse-catalog";
 import { getTableDetailTool } from "./get-table-detail";
-import { getMetricDefinitionTool } from "./get-metric-def";
 import { getTableRelationsTool } from "./get-table-relations";
 import { checkJoinPathTool } from "./check-join-path";
 import { probeColumnValuesTool } from "./probe-column-values";
@@ -130,8 +130,8 @@ import { readQueryResultTool } from "./read-query-result";
 export const ALL_TOOLS: ToolDef<any, any>[] = [
   listDatasourcesTool,
   searchAssetsTool,
+  browseCatalogTool,
   getTableDetailTool,
-  getMetricDefinitionTool,
   getTableRelationsTool,
   checkJoinPathTool,
   probeColumnValuesTool,
