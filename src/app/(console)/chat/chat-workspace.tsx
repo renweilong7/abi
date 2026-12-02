@@ -534,15 +534,7 @@ export function ChatWorkspace({
               {panelTab === "result" ? (
                 <ResultPanel outcome={activeOutcome} />
               ) : (
-                <ConversationAssets
-                  conversationId={conversationId}
-                  refreshKey={turnRefreshKey}
-                  onJumpToTurn={(turnId) => {
-                    setActiveTurnId(turnId);
-                    setTraceTurnId(turnId);
-                    setPanelTab("result");
-                  }}
-                />
+                <ConversationAssets conversationId={conversationId} refreshKey={turnRefreshKey} />
               )}
             </div>
           </aside>
@@ -571,15 +563,7 @@ export function ChatWorkspace({
                   <p className="py-10 text-center text-[12px] text-slate-400">这一轮还没有结果</p>
                 )
               ) : (
-                <ConversationAssets
-                  conversationId={conversationId}
-                  refreshKey={turnRefreshKey}
-                  onJumpToTurn={(turnId) => {
-                    setActiveTurnId(turnId);
-                    setTraceTurnId(turnId);
-                    setPanelTab("result");
-                  }}
-                />
+                <ConversationAssets conversationId={conversationId} refreshKey={turnRefreshKey} />
               )}
             </div>
           </div>

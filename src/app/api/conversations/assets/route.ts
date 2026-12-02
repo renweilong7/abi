@@ -3,54 +3,63 @@
  *
  *   GET /api/conversations/assets?id=<conversationId>
  *
- * 一次会话里每一轮都可能产出结果集（PG 表）。这个接口把它们汇总成一份台账：
- *   产出轮次 → runId → 列结构 / 行数 / 是否完整 → **现在还能不能用**
+ * ## 资产的真正定义
  *
- * ## 为什么可用性要实时查，不能信快照
+ * **一次成功的 `execute_sql` = 一个资产**。它对应 `run_cache` 里的一张 PG 表，
+ * 台账行在 `query_runs`。同一轮里模型调了 5 次 execute_sql，就有 5 个资产。
  *
- * `turns.outcome.dataset` 存的是**当时**的快照（含 cached / expiresAt）。
- * 但结果表 24h 后会被 GC，会话却可以放很久。如果直接信快照，一周后打开旧会话，
- * 面板会理直气壮地显示「可用」，点进去却是 404。
- * 所以这里拿 runId 去 `query_runs` 查**当下的** cache_active + expires_at。
+ * ## 为什么不能从 turns.outcome.dataset 收集
+ *
+ * 之前的实现是从每轮 `outcome.dataset.runId` 取 runId。这是错的：
+ * `outcome.dataset` 表示「这一轮**最终用于回答**的那次结果」，后一次 execute_sql
+ * 会覆盖前一次。于是「一轮里查了 5 次」只能看到 1 个资产（实测就踩过）。
+ * 现在直接查台账，一个问题都不会漏。
+ *
+ * ## 前提：query_runs.conversation_id
+ *
+ * 必须由 `runTask({ conversationId })` → `runAgent` → `buildToolContext` 一路透传；
+ * 这里按 conversation_id 查。历史数据里没有 conversation_id 的行属于修复前的记录，
+ * 无法归属到会话（只能靠 runId 单独访问），这是已知限制。
+ *
+ * ## 可用性要实时查，不能信快照
+ *
+ * 结果表 24h 后会被 GC，会话却可以放很久。所以 status 由「台账当下的
+ * cache_active + expires_at」算，而不是 turns 里当时的快照。
  */
 import { NextRequest } from "next/server";
 import { requirePermission } from "@/server/auth";
 import { fail, handle } from "@/server/http";
 import { db } from "@/server/db";
 import { queryRuns } from "@/server/db/schema";
-import { and, eq, inArray } from "drizzle-orm";
-import { getConversation, listTurns } from "@/server/agent/turns";
-import type { TaskOutcome } from "@/server/agent/run-stream";
+import { and, desc, eq, gt, sql } from "drizzle-orm";
+import { getConversation } from "@/server/agent/turns";
 import { workspaceStatus } from "@/server/workspace/pool";
 
 export const dynamic = "force-dynamic";
 
 export type ConversationAsset = {
   runId: string;
-  /** 产出它的那一轮 */
-  turnId: string;
-  turnSeq: number;
-  /** 那一轮的问题，便于一眼认出是哪次查询 */
-  question: string;
+  /** 产出它的那一轮（query_runs 里没有 turn 字段：同会话内按时间归属） */
   datasourceId: string;
+  /** 模型给的意图备注（可选），比返回「第几次查询」更能认出是哪次 */
+  label: string;
   columns: { name: string; type: string }[];
   totalRows: number;
   isComplete: boolean;
   /**
-   * 现在（不是当时）的状态，三态必分清：
+   * 现在（不是当时）的状态：
    *   - `available`：结果表还在，能翻页 / 能 abi:// 引用
    *   - `expired`  ：曾经落过盘，但已过期被 GC
    *   - `snapshot` ：**从未落盘**（当时写入失败 / 部署没配结果工作区）
-   *
-   * 为什么必须区分：把「从未落盘」显示成「已过期」会让用户去等一个永远不会恢复的东西，
-   * 而且掩盖了真正的部署配置问题（实测就踩过：没配 ABI_WORKSPACE_URL）。
    */
   status: "available" | "expired" | "snapshot";
-  /** 现在还能不能用（== status === "available"） */
   available: boolean;
   expiresAt: string | null;
+  /** 被脱敏的列（提醒：这些列不能做关联键） */
+  maskedColumns: string[];
   /** 过期时可拿来重跑 */
   inputSql: string;
+  executedSql: string;
   createdAt: string;
 };
 
@@ -63,89 +72,85 @@ export async function GET(req: NextRequest) {
     const conv = await getConversation(conversationId, user.id);
     if (!conv) return fail(404, "会话不存在");
 
-    const turns = await listTurns(conversationId, user.id);
+    const ws = await workspaceStatus();
 
-    /** 1) 从每轮的 outcome 里收 runId（这是「哪个 runId 属于哪一轮」的唯一来源） */
-    const refs: { runId: string; turnId: string; turnSeq: number; question: string; datasourceId: string }[] = [];
-    for (const t of turns) {
-      const outcome = (t.outcome ?? null) as TaskOutcome | null;
-      const runId = outcome?.dataset?.runId;
-      if (!runId) continue;
-      refs.push({
-        runId,
-        turnId: t.id,
-        turnSeq: t.seq,
-        question: t.question,
-        datasourceId: t.datasourceId,
-      });
-    }
-    if (refs.length === 0) {
-      const ws = await workspaceStatus();
-      return Response.json({ assets: [], workspace: { enabled: ws.enabled, reason: ws.reason ?? "" } });
-    }
-
-    /** 2) 实时查台账（只查一次，按 runId 批量） */
+    /**
+     * 一次成功的执行 = 一个资产。
+     * 过滤 `row_count > 0`：0 行的查询（例如 EXISTS 探测）没有可翻页的结果表，
+     * 列在资产里只会制造噪音；`dryRun` 不会落台账，天然被排除。
+     */
     const rows = await db
       .select()
       .from(queryRuns)
-      .where(and(eq(queryRuns.userId, user.id), inArray(queryRuns.id, refs.map((r) => r.runId))));
-    const byRun = new Map(rows.map((r) => [r.id, r]));
+      .where(
+        and(
+          eq(queryRuns.conversationId, conversationId),
+          eq(queryRuns.userId, user.id),
+          eq(queryRuns.status, "success"),
+          gt(queryRuns.rowCount, 0),
+        ),
+      )
+      .orderBy(desc(queryRuns.createdAt))
+      .limit(200);
+
     const now = Math.floor(Date.now() / 1000);
 
-    const assets: ConversationAsset[] = refs.map((ref) => {
-      const row = byRun.get(ref.runId);
+    const assets: ConversationAsset[] = rows.map((row) => {
       /**
        * 三态判定（顺序有意义）：
-       *   1. 台账里 cache_active=1 但已过期 → expired（确实有过，被 GC 了）
-       *   2. 台账里 cache_active=0 或压根没有这条记录 → snapshot（从未落盘）
-       *   3. 否则 available
-       *
-       * `expiresAt` 为 0 表示「非缓存行」，不能用它判断过期 —— 那会把「从未落盘」判成「已过期」。
+       *   1. cache_active=1 且 expires_at 未到 → available
+       *   2. cache_active=1 但已过期          → expired（确实有过，被 GC 了）
+       *   3. cache_active=0                   → snapshot（从未落盘）
+       * `expires_at=0` 表示「非缓存行」，不能拿它判断过期。
        */
-      const status: ConversationAsset["status"] = !row
-        ? "snapshot"
-        : row.cacheActive !== 1
-          ? "snapshot"
-          : row.expiresAt > now
-            ? "available"
-            : "expired";
-      const available = status === "available";
-      let columns: ConversationAsset["columns"] = [];
-      try {
-        columns = row ? (JSON.parse(row.columnsJson) as ConversationAsset["columns"]) : [];
-      } catch {
-        columns = [];
-      }
-      /**
-       * 未持久化时把**当时的原因**带给前端。
-       * 没有它，用户只看到「未持久化」，却不知道是部署没配结果工作区还是写入失败——
-       * 前者要改配置，后者可直接重试，处理方式完全不同。
-       */
+      const status: ConversationAsset["status"] =
+        row.cacheActive !== 1 ? "snapshot" : row.expiresAt > now ? "available" : "expired";
+
       return {
-        runId: ref.runId,
-        turnId: ref.turnId,
-        turnSeq: ref.turnSeq,
-        question: ref.question,
-        datasourceId: row?.datasourceId ?? ref.datasourceId,
-        columns,
-        totalRows: row?.rowCount ?? 0,
-        isComplete: row ? row.isComplete === 1 : true,
+        runId: row.id,
+        datasourceId: row.datasourceId ?? "",
+        label: row.label,
+        columns: parseJson<ConversationAsset["columns"]>(row.columnsJson, []),
+        totalRows: row.rowCount,
+        isComplete: row.isComplete === 1,
         status,
-        available,
-        expiresAt: available && row ? new Date(row.expiresAt * 1000).toISOString() : null,
-        inputSql: row?.sqlText ?? "",
-        createdAt: new Date(((row?.createdAt ?? 0) || Math.floor(Date.now() / 1000)) * 1000).toISOString(),
+        available: status === "available",
+        expiresAt: status === "available" ? new Date(row.expiresAt * 1000).toISOString() : null,
+        maskedColumns: parseJson<string[]>(row.maskedColumns, []),
+        inputSql: row.sqlText.slice(0, 4000),
+        executedSql: row.guardedSql.slice(0, 4000),
+        createdAt: new Date(row.createdAt * 1000).toISOString(),
       };
     });
 
-    /**
-     * 附带结果工作区的启用状态：全部是 snapshot 时，前端要能告诉用户
-     * 「是部署没配 ABI_WORKSPACE_URL」还是「写入失败，可重试」——两者处理方式完全不同。
-     */
-    const workspace = await workspaceStatus();
     return Response.json({
       assets,
-      workspace: { enabled: workspace.enabled, reason: workspace.reason ?? "" },
+      workspace: { enabled: ws.enabled, reason: ws.reason ?? "" },
     });
   });
+}
+
+function parseJson<T>(raw: string, fallback: T): T {
+  try {
+    const v = JSON.parse(raw);
+    return (v ?? fallback) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+/** 保留导出：便于测试统计某会话的资产数 */
+export async function countConversationAssets(conversationId: string, userId: string): Promise<number> {
+  const [r] = await db
+    .select({ n: sql<number>`count(*)` })
+    .from(queryRuns)
+    .where(
+      and(
+        eq(queryRuns.conversationId, conversationId),
+        eq(queryRuns.userId, userId),
+        eq(queryRuns.status, "success"),
+        gt(queryRuns.rowCount, 0),
+      ),
+    );
+  return Number(r?.n ?? 0);
 }

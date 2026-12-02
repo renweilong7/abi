@@ -24,6 +24,13 @@ import type { SessionUser } from "@/server/auth";
 
 export type RunTaskParams = {
   taskId: string;
+  /**
+   * 所属会话。**必须透传到工具上下文**：
+   * `execute_sql` 会把每次结果登记进 query_runs，而资产清单按会话查台账 ——
+   * 这里断了，所有台账的 conversation_id 都会是 null，前端就永远只有一个资产。
+   * 与 taskId（= turn.id）是两个不同的东西，不要混用。
+   */
+  conversationId?: string | null;
   user: SessionUser;
   input: TaskInput;
   history?: { question: string; answer: string; sql?: string; tables?: string[] }[];
@@ -63,6 +70,7 @@ export async function runTask(params: RunTaskParams): Promise<RunTaskResult> {
   try {
     const run = await runAgent({
       user: params.user,
+      conversationId: params.conversationId ?? null,
       message: params.input.question,
       datasourceId: params.input.datasourceId,
       datasourceName: params.input.datasourceName,

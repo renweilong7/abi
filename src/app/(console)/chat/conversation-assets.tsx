@@ -18,12 +18,17 @@ import { AlertTriangle, Check, Copy, Database, History, Loader2, RefreshCw } fro
 import { cn } from "@/components/ui/cn";
 import { formatNumber } from "@/lib/utils";
 
+/**
+ * 一个资产 = 一次成功的 execute_sql = run_cache 里的一张表。
+ *
+ * 注意这里**没有「属于第几轮」**：台账（query_runs）不记 turn，
+ * 只有 conversation_id。所以资产按产生时间倒序列出，用 label / 列结构帮助辨认。
+ */
 export type ConversationAsset = {
   runId: string;
-  turnId: string;
-  turnSeq: number;
-  question: string;
   datasourceId: string;
+  /** 模型给的意图备注，最能说明「这次查的是什么」 */
+  label: string;
   columns: { name: string; type: string }[];
   totalRows: number;
   isComplete: boolean;
@@ -31,19 +36,18 @@ export type ConversationAsset = {
   status: "available" | "expired" | "snapshot";
   available: boolean;
   expiresAt: string | null;
+  maskedColumns: string[];
   inputSql: string;
+  executedSql: string;
   createdAt: string;
 };
 
 export function ConversationAssets({
   conversationId,
-  /** 点击资产时跳到对应轮次 */
-  onJumpToTurn,
-  /** 会话轮次变化时刷新（新的一轮产出了新资产） */
+  /** 会话轮次变化时刷新（新一轮产出了新资产） */
   refreshKey,
 }: {
   conversationId: string | null;
-  onJumpToTurn?: (turnId: string) => void;
   refreshKey?: number;
 }) {
   const [assets, setAssets] = useState<ConversationAsset[] | null>(null);
@@ -136,7 +140,7 @@ export function ConversationAssets({
       )}
 
       {assets.map((a) => (
-        <AssetRow key={a.runId} asset={a} onJump={onJumpToTurn} />
+        <AssetRow key={a.runId} asset={a} />
       ))}
 
       <p className="px-0.5 pt-1 text-[11px] leading-relaxed text-slate-400">
@@ -148,7 +152,7 @@ export function ConversationAssets({
   );
 }
 
-function AssetRow({ asset, onJump }: { asset: ConversationAsset; onJump?: (turnId: string) => void }) {
+function AssetRow({ asset }: { asset: ConversationAsset }) {
   const [copied, setCopied] = useState(false);
 
   const copy = async () => {
@@ -160,6 +164,9 @@ function AssetRow({ asset, onJump }: { asset: ConversationAsset; onJump?: (turnI
       /* 剪贴板不可用：用户仍可手动选中 */
     }
   };
+
+  /** 标题：优先用模型写的 label；没有就退回「N 行 · M 列」的描述性标题 */
+  const title = asset.label?.trim() || `未命名查询 · ${asset.totalRows} 行`;
 
   return (
     <div
@@ -173,17 +180,9 @@ function AssetRow({ asset, onJump }: { asset: ConversationAsset; onJump?: (turnI
       )}
     >
       <div className="flex items-start justify-between gap-2">
-        <button
-          type="button"
-          onClick={() => onJump?.(asset.turnId)}
-          className="min-w-0 flex-1 text-left"
-          title={onJump ? "跳到这一轮" : undefined}
-        >
-          <p className="line-clamp-1 text-[12px] text-slate-700">
-            <span className="mr-1 text-slate-400">#{asset.turnSeq}</span>
-            {asset.question}
-          </p>
-        </button>
+        <p className="min-w-0 flex-1 truncate text-[12px] text-slate-700" title={title}>
+          {title}
+        </p>
         {asset.status === "available" && (
           <span className="shrink-0 rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 ring-1 ring-emerald-200">
             可用
@@ -196,7 +195,10 @@ function AssetRow({ asset, onJump }: { asset: ConversationAsset; onJump?: (turnI
           </span>
         )}
         {asset.status === "snapshot" && (
-          <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-500 ring-1 ring-slate-200" title="当时没有写入结果表">
+          <span
+            className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-500 ring-1 ring-slate-200"
+            title="当时没有写入结果表"
+          >
             未持久化
           </span>
         )}
@@ -217,6 +219,11 @@ function AssetRow({ asset, onJump }: { asset: ConversationAsset; onJump?: (turnI
           {formatNumber(asset.totalRows)} 行 · {asset.columns.length} 列
           {asset.isComplete ? "" : " · 已截断"}
         </span>
+        {asset.maskedColumns.length > 0 && (
+          <span className="text-[10.5px] text-amber-700" title={asset.maskedColumns.join(", ")}>
+            脱敏 {asset.maskedColumns.length} 列
+          </span>
+        )}
       </div>
 
       {asset.status === "expired" && (

@@ -115,6 +115,7 @@ export async function POST(req: NextRequest) {
       try {
         const result = await runTask({
           taskId: turn.id,
+          conversationId,
           user,
           input: taskInput,
           history,
