@@ -13,6 +13,7 @@
  * 好处：前端只认这一套事件，Pi / MCP / 未来别的 SDK 的差异都被关在 `agent/` 里。
  */
 import type { SourceType } from "@/server/connectors";
+import { RESULT_TTL_SECONDS } from "@/server/tools/result-runs";
 import type { AgentEvent } from "./sdk";
 
 /* ------------------------------------------------------------------ 任务输入 */
@@ -61,6 +62,19 @@ export type TaskDataset = {
   hasMore: boolean;
   /** 查询耗时（ms） */
   durationMs?: number;
+  /**
+   * 结果集的资产身份（多步分析之后才有）：它是 `run_cache` 里那张 PG 表的 id。
+   *
+   * 有 runId 意味着这份结果**可以翻页**（read_query_result）、**可以被 abi:// 引用做二次计算**。
+   * 没有 runId（例如结果落盘失败、或旧数据）时，dataset 只是一份**死快照**。
+   */
+  runId?: string;
+  /** 结果是否已落盘；false 表示只能看快照，不能翻页 / 引用 */
+  cached?: boolean;
+  /** 是否未被 maxRows 截断（false = 原库还有更多数据没取） */
+  isComplete?: boolean;
+  /** 结果表到期时间（ISO 字符串）；过期后前端应标注「历史快照，结果表已过期」 */
+  expiresAt?: string;
 };
 
 /** Agent 执行的 SQL 及其安全改写明细 */
@@ -576,6 +590,15 @@ export class TaskFolder {
         totalRows: typeof d.totalRows === "number" ? d.totalRows : rows.length,
         hasMore: d.hasMore === true,
         durationMs: typeof d.durationMs === "number" ? d.durationMs : undefined,
+        /**
+         * 资产的**身份**必须一起带走：前端靠 runId 翻页 / 引用 / 判断是否过期。
+         * 没有它，前端只能显示「（已截断）」然后无下文（改造前就是这样）。
+         */
+        runId: typeof d.runId === "string" && d.runId ? d.runId : undefined,
+        cached: d.cached === true,
+        isComplete: d.isComplete !== false,
+        expiresAt:
+          d.cached === true ? new Date(Date.now() + RESULT_TTL_SECONDS * 1000).toISOString() : undefined,
       };
       changed.query = {
         sql: typeof d.executedSql === "string" ? d.executedSql : "",

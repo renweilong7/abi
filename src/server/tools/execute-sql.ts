@@ -789,7 +789,8 @@ export const executeSqlTool = {
     "**唯一的 SQL 执行入口**：执行单条 SELECT / WITH 查询。执行前会自动套用数据权限（行级过滤、列级脱敏、表级默认筛选）并自动补 LIMIT。" +
     "每次成功执行都会把结果持久化成中间结果（返回 runId）：下一步把 datasourceId 填 'workspace'、" +
     "在 FROM 位置写 `abi://<runId>` 就能对它二次计算，数据不需要读进上下文。" +
-    "返回前 100 行数据与改写明细；结果超过 100 行时用 read_query_result 按 runId 翻页。" +
+    "返回前 100 行数据与改写明细；结果超过 100 行时用 read_query_result 按 runId 翻页（翻页不保证业务顺序，" +
+    "要看前 N 条请在 SQL 里写 ORDER BY）。" +
     "单次最多 1000 行（maxRows 上限 1000）；要看更多明细，回原库用确定性 ORDER BY + LIMIT/OFFSET 分页，不要试图调大 maxRows。" +
     "执行失败会返回 error.code + verdict=FIXABLE/UNFIXABLE 与修复提示：FIXABLE 请修正 SQL 后重新调用本工具，UNFIXABLE 要换思路。" +
     "warnings 里可能包含 JOIN 治理校验结论（与治理配置的连接键不同、或没有治理关联），那是事实提示，不是报错。" +

@@ -32,6 +32,14 @@ export type TaskDataset = {
   totalRows: number;
   hasMore: boolean;
   durationMs?: number;
+  /** 结果集在 run_cache 里的 id（资产身份）：有它才能翻页 / 被 abi:// 引用 */
+  runId?: string;
+  /** 是否已落盘；false 时只是一份死快照 */
+  cached?: boolean;
+  /** 是否未被 maxRows 截断 */
+  isComplete?: boolean;
+  /** 结果表到期时间（ISO）；过期后应标注「历史快照，结果表已过期」 */
+  expiresAt?: string;
 };
 
 export type TaskQuery = {

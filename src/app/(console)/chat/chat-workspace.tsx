@@ -37,6 +37,7 @@ import { Select } from "@/components/ui/select";
 import { api, useToast } from "@/components/ui/toast";
 import { formatRelative } from "@/lib/utils";
 import { ResultPanel } from "./result-panel";
+import { ConversationAssets } from "./conversation-assets";
 import { TracePanel } from "./trace-panel";
 import { ConversationStream, EmptyState } from "./conversation-stream";
 import { useConversationStream } from "./use-conversation-stream";
@@ -70,6 +71,11 @@ export function ChatWorkspace({
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
   const [panelOpen, setPanelOpen] = useState(true);
   /**
+   * 右栏标签：「结果」看当前这一轮，「资产」看整个会话产出过什么。
+   * 两者是同一份数据的两种粒度，放同一个窄栏里切换，不额外抢一块屏幕。
+   */
+  const [panelTab, setPanelTab] = useState<"result" | "assets">("result");
+  /**
    * 主区视图：对话 / 轨迹。
    *
    * 轨迹是「这一轮 Agent 到底调了什么」的详情，与对话是同一份内容的两个视角，
@@ -86,6 +92,16 @@ export function ChatWorkspace({
   const autoRan = useRef(false);
 
   const activeSource = sources.find((s) => s.id === dsId);
+
+  /**
+   * 资产清单的刷新信号：**已完成轮次数**。
+   *
+   * 用它而不是 `turns.length`：流式过程中轮次一直在变，按轮次刷新会在执行途中反复打接口；
+   * 而资产只在一轮**结束后**才可能新增，用「结束轮次数」做 key 恰好卡在这个时机。
+   */
+  const turnRefreshKey = turns.filter((t) => t.status !== "running").length;
+  /** 右栏「资产」标签上的数量：只数有 runId 的（= 真正产出了结果集的轮次） */
+  const assetCount = turns.filter((t) => Boolean(t.outcome?.dataset?.runId)).length;
 
   /* ---------------------------------------------------------------- 数据 */
 
@@ -489,19 +505,45 @@ export function ChatWorkspace({
         </div>
 
                         {/* 右：结果面板（数据 / SQL / 依据） */}
-        {panelOpen && !narrow && hasOutcome && (
+        {/*
+          面板出现条件放宽到「有结果 或 有资产」：只看资产（回顾历史产出）时，
+          当前轮没有结果也不该让整个右栏消失。
+        */}
+        {panelOpen && !narrow && (hasOutcome || assetCount > 0) && (
           <aside className="hidden w-[400px] shrink-0 flex-col overflow-y-auto border-l border-slate-200 bg-slate-50/60 xl:flex">
-            <div className="sticky top-0 z-10 flex items-start justify-between gap-2 border-b border-slate-200 bg-white px-3.5 py-2.5">
-              <div className="min-w-0">
-                <h2 className="text-[12px] font-semibold uppercase tracking-wide text-slate-500">结果</h2>
-                {activeTurn && <p className="mt-0.5 line-clamp-1 text-[12px] text-slate-600">{activeTurn.question}</p>}
+            <div className="sticky top-0 z-10 border-b border-slate-200 bg-white px-3.5">
+              <div className="flex items-center justify-between gap-2 pt-2">
+                <div className="flex items-center gap-0.5" role="tablist" aria-label="结果面板视图">
+                  <TabButton active={panelTab === "result"} onClick={() => setPanelTab("result")}>
+                    结果
+                  </TabButton>
+                  <TabButton active={panelTab === "assets"} onClick={() => setPanelTab("assets")}>
+                    资产
+                    {assetCount > 0 && <span className="num ml-1 text-[10px] font-normal text-slate-400">{assetCount}</span>}
+                  </TabButton>
+                </div>
+                <button type="button" onClick={() => setPanelOpen(false)} className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600" aria-label="关闭结果面板">
+                  <X className="h-3.5 w-3.5" />
+                </button>
               </div>
-              <button type="button" onClick={() => setPanelOpen(false)} className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600" aria-label="关闭结果面板">
-                <X className="h-3.5 w-3.5" />
-              </button>
+              {panelTab === "result" && activeTurn && (
+                <p className="pb-2 pt-1 line-clamp-1 text-[12px] text-slate-600">{activeTurn.question}</p>
+              )}
             </div>
             <div className="p-3">
-              <ResultPanel outcome={activeOutcome} />
+              {panelTab === "result" ? (
+                <ResultPanel outcome={activeOutcome} />
+              ) : (
+                <ConversationAssets
+                  conversationId={conversationId}
+                  refreshKey={turnRefreshKey}
+                  onJumpToTurn={(turnId) => {
+                    setActiveTurnId(turnId);
+                    setTraceTurnId(turnId);
+                    setPanelTab("result");
+                  }}
+                />
+              )}
             </div>
           </aside>
         )}
@@ -514,12 +556,30 @@ export function ChatWorkspace({
             className="flex h-full w-[min(440px,92vw)] flex-col overflow-y-auto bg-white shadow-xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <ResultPanelHeader turn={activeTurn} onClose={() => setDrawerOpen(false)} />
+            <ResultPanelHeader
+              turn={activeTurn}
+              tab={panelTab}
+              onTabChange={setPanelTab}
+              assetCount={assetCount}
+              onClose={() => setDrawerOpen(false)}
+            />
             <div className="p-3">
-              {hasOutcome ? (
-                <ResultPanel outcome={activeOutcome} />
+              {panelTab === "result" ? (
+                hasOutcome ? (
+                  <ResultPanel outcome={activeOutcome} />
+                ) : (
+                  <p className="py-10 text-center text-[12px] text-slate-400">这一轮还没有结果</p>
+                )
               ) : (
-                <p className="py-10 text-center text-[12px] text-slate-400">这一轮还没有结果</p>
+                <ConversationAssets
+                  conversationId={conversationId}
+                  refreshKey={turnRefreshKey}
+                  onJumpToTurn={(turnId) => {
+                    setActiveTurnId(turnId);
+                    setTraceTurnId(turnId);
+                    setPanelTab("result");
+                  }}
+                />
               )}
             </div>
           </div>
@@ -537,17 +597,54 @@ function elapsedOf(turn: { startedAt: number; status: string; durationMs: number
   return Math.max(0, Date.now() - turn.startedAt);
 }
 
-function ResultPanelHeader({ turn, onClose }: { turn: { question: string; status: string } | null; onClose: () => void }) {
+function ResultPanelHeader({
+  turn,
+  tab,
+  onTabChange,
+  assetCount,
+  onClose,
+}: {
+  turn: { question: string; status: string } | null;
+  tab: "result" | "assets";
+  onTabChange: (t: "result" | "assets") => void;
+  assetCount: number;
+  onClose: () => void;
+}) {
   return (
-    <div className="sticky top-0 z-10 flex items-start justify-between gap-2 border-b border-slate-200 bg-white px-3.5 py-2.5">
-      <div className="min-w-0">
-        <h2 className="text-[12px] font-semibold uppercase tracking-wide text-slate-500">结果</h2>
-        {turn && <p className="mt-0.5 line-clamp-1 text-[12px] text-slate-600">{turn.question}</p>}
+    <div className="sticky top-0 z-10 border-b border-slate-200 bg-white px-3.5">
+      <div className="flex items-center justify-between gap-2 pt-2">
+        <div className="flex items-center gap-0.5" role="tablist" aria-label="结果面板视图">
+          <TabButton active={tab === "result"} onClick={() => onTabChange("result")}>
+            结果
+          </TabButton>
+          <TabButton active={tab === "assets"} onClick={() => onTabChange("assets")}>
+            资产
+            {assetCount > 0 && <span className="num ml-1 text-[10px] font-normal text-slate-400">{assetCount}</span>}
+          </TabButton>
+        </div>
+        <button type="button" onClick={onClose} className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600" aria-label="关闭结果面板">
+          <X className="h-3.5 w-3.5" />
+        </button>
       </div>
-      <button type="button" onClick={onClose} className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600" aria-label="关闭结果面板">
-        <X className="h-3.5 w-3.5" />
-      </button>
+      {tab === "result" && turn && <p className="pb-2 pt-1 line-clamp-1 text-[12px] text-slate-600">{turn.question}</p>}
     </div>
+  );
+}
+
+function TabButton({ active, onClick, children }: { active: boolean; onClick: () => void; children: React.ReactNode }) {
+  return (
+    <button
+      type="button"
+      role="tab"
+      aria-selected={active}
+      onClick={onClick}
+      className={cn(
+        "rounded-t-md border-b-2 px-2 py-1.5 text-[12px] font-semibold transition-colors",
+        active ? "border-brand-600 text-slate-800" : "border-transparent text-slate-400 hover:text-slate-600",
+      )}
+    >
+      {children}
+    </button>
   );
 }
 

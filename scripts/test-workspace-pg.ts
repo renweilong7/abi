@@ -151,6 +151,32 @@ try {
     assert.ok(r.columns.some((c) => c.name === "region"));
   });
 
+  await test("逐页读回：不重不漏（300 行 × 100 行/页）", async () => {
+    const id = rid();
+    created.push(id);
+    await store.createResultTable(id, columns, "u1");
+    await store.bulkInsert(id, columns, Array.from({ length: 300 }, (_, i) => ({ region: "R", gmv: "0", cnt: i + 1, ok: true })), "u1");
+    const seen: number[] = [];
+    for (let off = 0; off < 300; off += 100) {
+      const page = await store.readPage(id, columns, "u1", off, 100);
+      seen.push(...page.map((r) => Number(r.cnt)));
+    }
+    assert.equal(seen.length, 300, "总行数不对");
+    assert.equal(new Set(seen).size, 300, "出现了重复行");
+    const sorted = [...seen].sort((a, b) => a - b);
+    assert.ok(sorted.every((v, i) => v === i + 1), "有行被漏掉");
+  });
+
+  await test("同一页读两次结果一致（ctid 序稳定）", async () => {
+    const id = rid();
+    created.push(id);
+    await store.createResultTable(id, columns, "u1");
+    await store.bulkInsert(id, columns, Array.from({ length: 200 }, (_, i) => ({ region: "R", gmv: "0", cnt: i + 1, ok: true })), "u1");
+    const a = await store.readPage(id, columns, "u1", 50, 50);
+    const b = await store.readPage(id, columns, "u1", 50, 50);
+    assert.deepEqual(a.map((r) => r.cnt), b.map((r) => r.cnt));
+  });
+
   await test("DROP 幂等（重复删不报错）", async () => {
     const id = rid();
     await store.createResultTable(id, columns, "u1");

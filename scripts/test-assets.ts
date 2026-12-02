@@ -1,0 +1,123 @@
+/**
+ * 结果集资产卡 · 纯函数单测（不连库、不渲染）
+ *
+ *   npx tsx scripts/test-assets.ts
+ *
+ * 重点不是 UI，而是**判定**：过期 / 未落盘 / 可用 三态分错，
+ * 用户就会拿过期数据当实时结果看——那是展示层最严重的一类错误。
+ */
+import assert from "node:assert/strict";
+import { assetStatus, canPageMore, formatExpiry, shownRatio } from "../src/app/(console)/chat/asset-logic";
+
+let passed = 0;
+let failed = 0;
+function test(name: string, fn: () => void) {
+  try {
+    fn();
+    passed++;
+    console.log(`  ✓ ${name}`);
+  } catch (e) {
+    failed++;
+    console.error(`  ✗ ${name}\n    ${(e as Error).message}`);
+  }
+}
+
+const NOW = Date.parse("2026-12-02T12:00:00Z");
+const future = new Date(NOW + 3_600_000).toISOString();
+const past = new Date(NOW - 60_000).toISOString();
+
+console.log("\n[assetStatus · 三态判定]");
+
+test("落盘成功且未到期 → 可用", () => {
+  assert.equal(assetStatus({ runId: "run_x", cached: true, expiresAt: future, rows: [], totalRows: 1 }, NOW), "available");
+});
+
+test("落盘失败 → 快照（不能翻页、不能引用）", () => {
+  assert.equal(assetStatus({ runId: "run_x", cached: false, rows: [], totalRows: 1 }, NOW), "snapshot");
+});
+
+test("没有 runId → 快照", () => {
+  assert.equal(assetStatus({ cached: true, rows: [], totalRows: 1 }, NOW), "snapshot");
+});
+
+test("已过期 → 过期（即使 cached=true）", () => {
+  assert.equal(assetStatus({ runId: "run_x", cached: true, expiresAt: past, rows: [], totalRows: 1 }, NOW), "expired");
+});
+
+console.log("\n[过期优先于 cached —— 这是设计文档明确要求的顺序]");
+
+test("cached=true 但已过期，必须是 expired 而不是 available", () => {
+  // 24 小时前落盘成功的表：cached 仍是 true，但数据已经没了
+  const stale = { runId: "run_x", cached: true, expiresAt: past, rows: [], totalRows: 100 };
+  assert.equal(assetStatus(stale, NOW), "expired");
+});
+
+test("没有 expiresAt 的旧数据不当成过期（避免误标历史数据）", () => {
+  assert.equal(assetStatus({ runId: "run_x", cached: true, rows: [], totalRows: 1 }, NOW), "available");
+});
+
+console.log("\n[canPageMore · 翻页条件]");
+
+test("可用 + 还有更多 + 未显示完 → 可以翻", () => {
+  const a = { runId: "run_x", cached: true, expiresAt: future, rows: [], totalRows: 1000 };
+  assert.equal(canPageMore(a, 100, true, NOW), true);
+});
+
+test("已过期 → 不能翻", () => {
+  const a = { runId: "run_x", cached: true, expiresAt: past, rows: [], totalRows: 1000 };
+  assert.equal(canPageMore(a, 100, true, NOW), false);
+});
+
+test("未落盘 → 不能翻", () => {
+  const a = { runId: "run_x", cached: false, rows: [], totalRows: 1000 };
+  assert.equal(canPageMore(a, 100, true, NOW), false);
+});
+
+test("服务端说没有更多 → 不能翻", () => {
+  const a = { runId: "run_x", cached: true, expiresAt: future, rows: [], totalRows: 1000 };
+  assert.equal(canPageMore(a, 100, false, NOW), false);
+});
+
+test("已显示完 totalRows → 不能翻（防重复请求）", () => {
+  const a = { runId: "run_x", cached: true, expiresAt: future, rows: [], totalRows: 100 };
+  assert.equal(canPageMore(a, 100, true, NOW), false);
+});
+
+console.log("\n[formatExpiry]");
+
+test("剩余小时数", () => {
+  assert.equal(formatExpiry(new Date(NOW + 3 * 3_600_000).toISOString(), NOW), "3 小时后过期");
+});
+
+test("不足 1 小时按分钟", () => {
+  assert.equal(formatExpiry(new Date(NOW + 12 * 60_000).toISOString(), NOW), "12 分钟后过期");
+});
+
+test("已过期", () => {
+  assert.equal(formatExpiry(past, NOW), "已过期");
+});
+
+test("没有到期时间 → 空串（不显示一个假时间）", () => {
+  assert.equal(formatExpiry(undefined, NOW), "");
+});
+
+test("刚过期不到 1 分钟不会显示「0 分钟后过期」", () => {
+  assert.equal(formatExpiry(new Date(NOW + 10_000).toISOString(), NOW), "1 分钟后过期");
+});
+
+console.log("\n[shownRatio]");
+
+test("正常比例", () => {
+  assert.equal(shownRatio(250, 1000), 0.25);
+});
+
+test("总数未知 → null（不编数字）", () => {
+  assert.equal(shownRatio(10, 0), null);
+});
+
+test("显示数超过总数时钳制到 1", () => {
+  assert.equal(shownRatio(120, 100), 1);
+});
+
+console.log(`\n${failed === 0 ? "全部通过" : "有失败"}：${passed} passed, ${failed} failed`);
+process.exit(failed === 0 ? 0 : 1);

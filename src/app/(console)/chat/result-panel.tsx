@@ -44,6 +44,7 @@ import {
 import { cn } from "@/components/ui/cn";
 import { formatNumber } from "@/lib/utils";
 import type { TaskOutcome } from "./chat-types";
+import { DatasetAssetCard } from "./dataset-asset-card";
 
 const PALETTE = ["#1E40AF", "#D97706", "#059669", "#7C3AED", "#DC2626", "#0891B2", "#65A30D", "#DB2777"];
 const TOOLTIP_STYLE: React.CSSProperties = {
@@ -66,6 +67,9 @@ export function ResultPanel({ outcome }: { outcome: Partial<TaskOutcome> }) {
   return (
     <div className="space-y-4">
 
+      {/* 结果集资产：身份 / 可用性 / 翻页（多步分析后结果是一张 PG 表） */}
+      {outcome.dataset && <DatasetAssetCard dataset={outcome.dataset} />}
+
       {/* 数据与图表 */}
       {outcome.dataset && outcome.dataset.rows.length > 0 && (
         <section className="overflow-hidden rounded-xl border border-slate-200 bg-white">
@@ -73,9 +77,9 @@ export function ResultPanel({ outcome }: { outcome: Partial<TaskOutcome> }) {
             <div className="flex items-center gap-1.5">
               <BarChart3 className="h-3.5 w-3.5 text-slate-400" />
               <h3 className="text-[12px] font-semibold uppercase tracking-wide text-slate-500">结果</h3>
-              <span className={cn("num text-[11px]", outcome.dataset.hasMore ? "text-amber-700" : "text-slate-400")}>
+              <span className={cn("num text-[11px]", outcome.dataset.isComplete === false ? "text-amber-700" : "text-slate-400")}>
                 {formatNumber(outcome.dataset.totalRows)} 行
-                {outcome.dataset.hasMore ? "（已截断）" : ""}
+                {outcome.dataset.isComplete === false ? " · 未取全" : ""}
               </span>
             </div>
             <DownloadCsv rows={outcome.dataset.rows} />
