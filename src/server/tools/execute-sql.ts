@@ -158,7 +158,7 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
      * workspace 模式：不连任何物理数据源，只用 PG 的 runner 账号。
      * 方言固定 postgres —— 结果表就长在 PG 里。
      */
-    const ws = workspaceStatus();
+    const ws = await workspaceStatus();
     if (!ws.enabled) {
       throw new ToolError(`结果工作区不可用：${ws.reason}`, "internal", [
         "多步分析需要对结果做二次计算，当前部署没有启用结果工作区",
@@ -610,7 +610,7 @@ async function persistResult(args: {
   rows: Record<string, unknown>[];
   warnings: string[];
 }): Promise<boolean> {
-  const ws = workspaceStatus();
+  const ws = await workspaceStatus();
   if (!ws.enabled) {
     args.warnings.push(`结果未落盘（${ws.reason}）：无法翻页，也无法用 abi:// 引用本结果`);
     return false;

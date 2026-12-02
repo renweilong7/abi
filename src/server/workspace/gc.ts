@@ -47,7 +47,7 @@ export async function gcExpiredRuns(opts: { limit?: number } = {}): Promise<GcRe
    * GC 只需要 **writer**（DROP + 台账更新），不需要 runner。
    * 用完整的 `workspaceStatus()` 会让「配了 writer 但没配 runner」的部署永远不清理。
    */
-  const ws = writerEnabled();
+  const ws = await writerEnabled();
   if (!ws.enabled) return { dropped: 0, failed: 0, skipped: true, reason: ws.reason };
 
   const expired = await findExpiredRuns(opts.limit ?? GC_BATCH);
@@ -72,7 +72,7 @@ export async function gcExpiredRuns(opts: { limit?: number } = {}): Promise<GcRe
  * @returns `{ allowed: true }` 或 `{ allowed: false, reason }`（后者让调用方走降级路径）
  */
 export async function reserveSlot(userId: string): Promise<{ allowed: boolean; reason?: string }> {
-  const ws = writerEnabled();
+  const ws = await writerEnabled();
   if (!ws.enabled) return { allowed: false, reason: ws.reason };
 
   try {

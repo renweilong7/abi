@@ -80,7 +80,7 @@ export async function GET(req: NextRequest) {
       });
     }
     if (refs.length === 0) {
-      const ws = workspaceStatus();
+      const ws = await workspaceStatus();
       return Response.json({ assets: [], workspace: { enabled: ws.enabled, reason: ws.reason ?? "" } });
     }
 
@@ -142,7 +142,7 @@ export async function GET(req: NextRequest) {
      * 附带结果工作区的启用状态：全部是 snapshot 时，前端要能告诉用户
      * 「是部署没配 ABI_WORKSPACE_URL」还是「写入失败，可重试」——两者处理方式完全不同。
      */
-    const workspace = workspaceStatus();
+    const workspace = await workspaceStatus();
     return Response.json({
       assets,
       workspace: { enabled: workspace.enabled, reason: workspace.reason ?? "" },

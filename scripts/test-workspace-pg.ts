@@ -41,7 +41,7 @@ const mkRows = (n: number) =>
 
 console.log("\n[工作区集成测试]");
 
-const status = pool.workspaceStatus();
+const status = await pool.workspaceStatus();
 if (!status.enabled) {
   skipped++;
   console.log(`  - SKIP：${status.reason}`);

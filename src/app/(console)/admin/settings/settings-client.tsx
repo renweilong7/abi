@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { PageHeader, EmptyState, Tabs } from "@/components/ui/primitives";
 import { RecallSettingsPanel } from "./recall-settings-panel";
+import { WorkspaceSettingsPanel } from "./workspace-settings-panel";
 import { formatDateTime } from "@/lib/utils";
 import { cn } from "@/components/ui/cn";
 
@@ -147,7 +148,12 @@ export function SettingsPage({
       />
 
       <div className="mt-3">
-        {tab === "settings" && <RecallSettingsPanel canEdit={canEditSettings} />}
+        {tab === "settings" && (
+          <div className="space-y-4">
+            <RecallSettingsPanel canEdit={canEditSettings} />
+            <WorkspaceSettingsPanel canEdit={canEditSettings} />
+          </div>
+        )}
         {tab === "audit" &&
           (isAdmin ? (
             <>

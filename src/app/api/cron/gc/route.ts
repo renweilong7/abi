@@ -21,7 +21,7 @@ import { logAudit } from "@/server/audit";
 export async function GET() {
   return handle(async () => {
     await requirePermission("settings:write");
-    const ws = workspaceStatus();
+    const ws = await workspaceStatus();
     if (!ws.enabled) return Response.json({ enabled: false, reason: ws.reason });
     const tables = await listCacheTables();
     return Response.json({
@@ -37,7 +37,7 @@ export async function GET() {
 export async function POST() {
   return handle(async () => {
     const user = await requirePermission("settings:write");
-    const ws = workspaceStatus();
+    const ws = await workspaceStatus();
     if (!ws.enabled) return fail(503, `结果工作区未启用：${ws.reason}`);
 
     const result = await gcExpiredRuns({ limit: 500 });

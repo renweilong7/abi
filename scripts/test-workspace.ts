@@ -21,6 +21,7 @@ import {
   stripWrappers,
   typeNameFromCode,
 } from "../src/server/workspace/types";
+import { databaseOf, maskUrl, validatePgUrl } from "../src/server/workspace/config";
 
 let passed = 0;
 let failed = 0;
@@ -263,6 +264,47 @@ test("inferValueType：数字字符串仍是 TEXT（'007' 不该变数字）", (
 
 test("quoteIdent：内嵌双引号被转义", () => {
   assert.equal(quoteIdent('a"b'), '"a""b"');
+});
+
+
+console.log("\n[workspace config · 校验与脱敏]");
+
+test("合法 postgres 连接串通过", () => {
+  assert.equal(validatePgUrl("postgres://u:p@127.0.0.1:5432/mcp_workspace").ok, true);
+  assert.equal(validatePgUrl("postgresql://u:p@host/db").ok, true);
+});
+
+test("非 postgres 协议被拒（防止误把 mysql 串填进来）", () => {
+  const r = validatePgUrl("mysql://u:p@host:3306/db");
+  assert.equal(r.ok, false);
+});
+
+test("缺库名被拒（否则连上去是默认库，建表错地方）", () => {
+  assert.equal(validatePgUrl("postgres://u:p@host:5432").ok, false);
+});
+
+test("空串被拒", () => {
+  assert.equal(validatePgUrl("").ok, false);
+});
+
+test("maskUrl 永远不暴露密码", () => {
+  const masked = maskUrl("postgres://alice:s3cret-pw@db.internal:5432/prod");
+  assert.ok(!masked.includes("s3cret-pw"), masked);
+  assert.ok(masked.includes("******"), masked);
+  assert.ok(masked.includes("alice"), "用户名可保留（便于辨认是哪个账号）");
+});
+
+test("maskUrl 对无密码的串也不出错", () => {
+  assert.ok(maskUrl("postgres://u@host/db").includes("host"));
+});
+
+test("maskUrl 对无法解析的串返回占位而不是抛错", () => {
+  assert.equal(maskUrl("not a url"), "（无法解析）");
+});
+
+test("databaseOf 从 URL 取库名", () => {
+  assert.equal(databaseOf("postgres://u:p@h:5432/mcp_workspace?sslmode=require"), "mcp_workspace");
+  assert.equal(databaseOf(""), "");
 });
 
 console.log(`\n${failed === 0 ? "全部通过" : "有失败"}：${passed} passed, ${failed} failed`);

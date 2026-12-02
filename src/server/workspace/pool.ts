@@ -20,6 +20,7 @@
  */
 import { Pool, types, type PoolClient } from "pg";
 import { applyPgTypeParsers } from "@/server/connectors";
+import { getWorkspaceConfig } from "./config";
 
 export type WorkspaceStatus = { enabled: boolean; reason?: string };
 
@@ -29,20 +30,28 @@ export const RUNNER_WORK_MEM = "32MB";
 /** 写入 / 建表 / 读页（服务端自己干的活，给得宽一点） */
 export const WRITER_STATEMENT_TIMEOUT_MS = 30_000;
 
-type Pools = { writer: Pool; runner: Pool | null };
+type Pools = { writer: Pool; runner: Pool | null; signature: string };
 const globalForWs = globalThis as unknown as { __abiWorkspace?: Pools };
 
-function writerUrl(): string | undefined {
-  return process.env.ABI_WORKSPACE_URL || undefined;
-}
-
 /**
- * runner 的连接串：优先 `ABI_WORKSPACE_RUNNER_URL`；
- * **不回落到 writer** —— 少配一个变量不能让模型 SQL 拿到写权限，
- * 那样隔离就形同虚设。缺了就禁用 workspace 的执行能力。
+ * 解析当前生效的连接串：**数据库配置优先，环境变量兜底**。
+ *
+ * 每次取池都会读一次配置（config.ts 里不缓存），但只有**签名变化**时才重建池 ——
+ * 管理页保存后下一条查询就用新配置，不用重启。
  */
-function runnerUrl(): string | undefined {
-  return process.env.ABI_WORKSPACE_RUNNER_URL || undefined;
+type Resolved = { writer: string; runner: string | null; signature: string };
+
+async function resolveUrls(): Promise<Resolved | null> {
+  const cfg = await getWorkspaceConfig();
+  if (!cfg.writerUrl) return null;
+  /**
+   * runner 缺配置时**不**用 writer 顶替：
+   * 少配一个账号不能让模型 SQL 拿到写权限，那样隔离就形同虚设。
+   */
+  const runner = cfg.runnerUrl || null;
+  // 签名含密码：改了密码也要重建池，否则旧连接继续用旧凭据
+  const signature = `${cfg.writerUrl}\u0000${runner ?? ""}`;
+  return { writer: cfg.writerUrl, runner, signature };
 }
 
 function makePool(conn: string, appName: string, max: number): Pool {
@@ -59,36 +68,49 @@ function makePool(conn: string, appName: string, max: number): Pool {
   });
 }
 
-function getPools(): Pools | null {
-  const w = writerUrl();
-  if (!w) return null;
+/** 当前池 + 它对应的配置签名；签名变了就整体重建 */
+function getPools(resolved: Resolved): Pools {
   const existing = globalForWs.__abiWorkspace;
-  if (existing) return existing;
+  if (existing && existing.signature === resolved.signature) return existing;
+
+  // 配置变了：旧池上可能还有正在跑的事务，**不能立刻 end()**，
+  // 只把它从全局摘掉，让它自然空闲回收（TCP 层超时兜底）
   const pools: Pools = {
-    writer: makePool(w, "abi-workspace-writer", 4),
-    // runner 缺配置时**不**用 writer 顶替
-    runner: runnerUrl() ? makePool(runnerUrl()!, "abi-workspace-runner", 4) : null,
+    writer: makePool(resolved.writer, "abi-workspace-writer", 4),
+    runner: resolved.runner ? makePool(resolved.runner, "abi-workspace-runner", 4) : null,
+    signature: resolved.signature,
   };
   // Next.js dev 下模块会被反复求值，挂到 globalThis 上复用连接
   globalForWs.__abiWorkspace = pools;
   return pools;
 }
 
+async function current(): Promise<Pools | null> {
+  const resolved = await resolveUrls();
+  if (!resolved) {
+    globalForWs.__abiWorkspace = undefined;
+    return null;
+  }
+  return getPools(resolved);
+}
+
 /**
  * 只要 writer 就能做的事（建表 / 写入 / GC / 配额）。
  * 与 `workspaceStatus()` 的区别：后者要求 runner 也在（模型 SQL 要跑）。
  */
-export function writerEnabled(): WorkspaceStatus {
-  const p = getPools();
-  if (!p) return { enabled: false, reason: "未配置 ABI_WORKSPACE_URL" };
+export async function writerEnabled(): Promise<WorkspaceStatus> {
+  const p = await current();
+  if (!p) return { enabled: false, reason: "结果工作区未配置（系统设置里填连接串，或设 ABI_WORKSPACE_URL）" };
   return { enabled: true };
 }
 
 /** 当前工作区是否可用（用于工具层决定「落盘 / 降级」） */
-export function workspaceStatus(): WorkspaceStatus {
-  const p = getPools();
-  if (!p) return { enabled: false, reason: "未配置 ABI_WORKSPACE_URL" };
-  if (!p.runner) return { enabled: false, reason: "未配置 ABI_WORKSPACE_RUNNER_URL（模型 SQL 没有只读账号可用）" };
+export async function workspaceStatus(): Promise<WorkspaceStatus> {
+  const p = await current();
+  if (!p) return { enabled: false, reason: "结果工作区未配置（系统设置里填连接串，或设 ABI_WORKSPACE_URL）" };
+  if (!p.runner) {
+    return { enabled: false, reason: "缺少模型 SQL 的只读账号（系统设置里填 runner 连接串）" };
+  }
   return { enabled: true };
 }
 
@@ -106,7 +128,7 @@ export type TxOptions = {
  * 绝不在里面执行模型 SQL。
  */
 export async function withWriter<T>(opts: TxOptions, fn: (c: PoolClient) => Promise<T>): Promise<T> {
-  const pools = getPools();
+  const pools = await current();
   if (!pools) throw new Error("结果工作区未配置");
   return inTx(pools.writer, opts, fn);
 }
@@ -116,8 +138,8 @@ export async function withWriter<T>(opts: TxOptions, fn: (c: PoolClient) => Prom
  * 租户、超时、work_mem、search_path 全部 `SET LOCAL`。
  */
 export async function withRunner<T>(opts: TxOptions, fn: (c: PoolClient) => Promise<T>): Promise<T> {
-  const pools = getPools();
-  if (!pools?.runner) throw new Error("结果工作区未配置 runner 账号（ABI_WORKSPACE_RUNNER_URL）");
+  const pools = await current();
+  if (!pools?.runner) throw new Error("结果工作区未配置 runner 账号（系统设置或 ABI_WORKSPACE_RUNNER_URL）");
   return inTx(pools.runner, { ...opts, readOnly: true }, fn);
 }
 
@@ -144,7 +166,7 @@ async function inTx<T>(pool: Pool, opts: TxOptions, fn: (c: PoolClient) => Promi
 /** 探活：给启动检查与 `/api/health` 之类用，失败只返回状态不抛 */
 export async function pingWorkspace(): Promise<{ ok: boolean; message: string; latencyMs: number }> {
   const start = Date.now();
-  const st = workspaceStatus();
+  const st = await workspaceStatus();
   if (!st.enabled) return { ok: false, message: st.reason ?? "未启用", latencyMs: 0 };
   try {
     await withRunner({ userId: "probe", statementTimeoutMs: 3_000 }, (c) => c.query("SELECT 1"));

@@ -93,10 +93,18 @@ npm run typecheck  # 类型检查
 export ABI_WORKSPACE_ADMIN_URL=postgres://postgres:<pw>@127.0.0.1:5432/postgres
 npm run db:workspace        # 会生成两个低权限账号的密码并只打印一次
 
-# 2) 把打印出来的值写进 .env
-ABI_WORKSPACE_URL=postgres://workspace_writer:<pw>@127.0.0.1:5432/mcp_workspace
-ABI_WORKSPACE_RUNNER_URL=postgres://workspace_runner:<pw>@127.0.0.1:5432/mcp_workspace
+# 2) 二选一填连接串：
+
+#    A. 前端配置（推荐）：管理员登录 → 系统设置 → 结果工作区
+#       填 writer / runner 两个连接串，点「测试连接」验证后保存，**立即生效、无需重启**。
+#       连接串加密存在平台库里，页面上只显示脱敏形态。
+
+#    B. 环境变量（适合容器化部署 / 配置注入）：
+#       ABI_WORKSPACE_URL=postgres://workspace_writer:<pw>@127.0.0.1:5432/mcp_workspace
+#       ABI_WORKSPACE_RUNNER_URL=postgres://workspace_runner:<pw>@127.0.0.1:5432/mcp_workspace
 ```
+
+> 两者同时存在时**以界面配置为准**，环境变量作为兜底（清空界面配置即回落到环境变量）。
 
 隔离是怎么做的（详见 `docs/multi-step-analysis-landing.md`）：
 
