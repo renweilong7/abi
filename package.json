@@ -20,7 +20,8 @@
     "mcp:stdio": "tsx scripts/mcp-stdio.ts",
     "test:tasks": "tsx scripts/test-task-stream.ts",
     "test:chat": "tsx scripts/test-conversations.ts",
-    "test:tokens": "tsx scripts/test-tokens.ts"
+    "test:tokens": "tsx scripts/test-tokens.ts",
+    "test:workspace:pg": "tsx scripts/test-workspace-pg.ts"
   },
   "dependencies": {
     "@clickhouse/client": "^1.25.0",
