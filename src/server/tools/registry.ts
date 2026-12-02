@@ -119,9 +119,13 @@ import { checkJoinPathTool } from "./check-join-path";
 import { probeColumnValuesTool } from "./probe-column-values";
 import { executeSqlTool } from "./execute-sql";
 import { readQueryResultTool } from "./read-query-result";
+import { listQueryRunsTool } from "./list-query-runs";
 
 /**
- * 全部工具（顺序即 tools/list 的展示顺序，按典型调用流程排列）。
+ * 全部工具（顺序只影响 tools/list 的展示顺序：先概览、再探查、最后执行）。
+ *
+ * 展示顺序**不代表调用顺序**：模型按问题自行决定编排，工具之间只有各自
+ * description 里声明的「前置契约」，没有固定的全局流程。
  *
  * 类型上它们各自不同，注册表统一收成 `ToolDef<any, any>`；
  * 单测与 Agent SDK 都通过 `toolNames()` / `getToolDef()` 访问，不直接 import 具体文件。
@@ -137,6 +141,7 @@ export const ALL_TOOLS: ToolDef<any, any>[] = [
   probeColumnValuesTool,
   executeSqlTool,
   readQueryResultTool,
+  listQueryRunsTool,
 ];
 
 const BY_NAME = new Map(ALL_TOOLS.map((t) => [t.name, t]));

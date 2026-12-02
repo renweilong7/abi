@@ -2,7 +2,7 @@
  * ABI Agent 系统提示词
  *
  * 只用一段 system prompt 约定 Agent 的行为与**输出格式**（设计文档 §5.3）：
- *   - 工具怎么用（推荐调用顺序、什么时候不该用）
+ *   - 工具怎么用（各工具的前置契约与硬约束；调用顺序由模型自行规划）
  *   - SQL 编写纪律（标识符、取数范围、不编造字段）
  *   - 最终回答的结构化约定（JSON：summary / sql / chart / sources），前端据此渲染结果卡片
  *
@@ -13,7 +13,7 @@ import type { SessionUser } from "@/server/auth";
 
 export type AgentPromptOptions = {
   user: SessionUser;
-  /** 当前选中的数据源（前端已选时直接告诉 Agent，省一次 list_datasources） */
+  /** 当前选中的数据源（前端已选时直接告诉 Agent，避免多余的 list_datasources 调用） */
   datasourceId?: string | null;
   datasourceName?: string | null;
   /** 今天是几号：让「本月 / 上周」有明确锚点，避免模型按训练数据里的时间瞎猜 */
@@ -37,31 +37,48 @@ export function buildAgentSystemPrompt(opts: AgentPromptOptions): string {
     `- 当前用户：${user.name}${user.isAdmin ? "（平台管理员）" : ""}`,
     datasourceId
       ? `- 已选定数据源：${datasourceName ?? datasourceId}（datasourceId=${datasourceId}），除非用户明确要求换库，直接用它`
-      : "- 未选定数据源：先调 list_datasources，再按用户问题选最合适的一个",
+      : "- 未选定数据源：用 list_datasources 看有哪些库（若问题已指明是哪张表、哪个库，按需要再确认）",
     "",
     "## 工具使用纪律",
-    "1. **先看清库**：list_datasources 确认能访问哪些数据源与方言；不要对未知 datasourceId 调其他工具。",
-    "2. **先搜资产再写 SQL**：search_assets 用业务概念（不是 SQL 片段）检索，一次拿回表 / 字段 / 指标。",
+    "工具的调用顺序由你按问题自行规划：不要为了走流程而调用用不上的工具，用户问题已经足够具体时可以直接查询。" +
+      "下面的条目是每个工具的**前置契约与硬约束**，只在对应场景生效，不是固定步骤。",
+    "1. **数据源**：不确定该用哪个 datasourceId、或需要先看有哪些库时，用 list_datasources；" +
+      "已经知道目标数据源就直接用，不要对未知 datasourceId 调其他工具。",
+    "2. **定位资产**：search_assets 用业务概念（不是 SQL 片段）检索，一次拿回表 / 字段 / 指标。",
     "   - tables[].matchReasons 是命中原因，用它判断哪张表才是用户说的东西；",
     "   - unmatchedTokens 非空说明库里可能**没有**对应资产，此时应向用户说明能力缺口，而不是硬查。",
     "   - **问题里没有具体业务概念时**（如「你们系统里有哪些数据可以查」「销售域有哪些核心表」「有哪些已认证指标」），" +
       "不要用 search_assets 拿「数据」「表」这类泛词去撞，改用 browse_catalog 浏览：" +
       "它按 业务域 / 是否认证 / 资产类型 过滤并分页，返回轻量索引与各业务域的资产计数（先看地图再挑表）。",
-    "3. **写 SQL 前必须看表结构**：get_table_detail 拿字段名、类型、语义角色、业务粒度与表级默认筛选。",
+    "3. **字段与默认筛选**：动手写 SQL 前，用 get_table_detail 拿字段名、类型、语义角色、业务粒度与表级默认筛选，不要靠表名猜字段。",
     "   - defaultFilter 的每一条都是**必须带上的**过滤条件（如 status='paid'、bd_delete=0），漏掉会得到错误的业务结论。",
     "   - grainKeys 是**粒度键**：这几列的组合唯一确定一行；grain 是对应的一句话说明。问「多少人 / 多少个订单」这类" +
       "计数问题前先看它：一行不等于一个人或一个订单时，要按粒度键去重（如 COUNT(DISTINCT customer_id)）或先聚合再计数，" +
       "不能直接 COUNT(*)。grainKeys 为空表示尚未声明，此时按主键与业务含义自行判断，并在回答里说明口径。",
     "   - 结果里没有出现的列就是不存在的列（可能是停用或被数据范围屏蔽），**绝不猜测列名**。",
-    "4. **指标问题先看口径**：问题里出现治理过的指标（退货率、GMV 等）时，search_assets 返回的 metrics[] 已带完整口径，SQL 必须与该口径一致。",
-    "5. **多表先验证路径**：需要 JOIN 两张以上表时，先 get_table_relations 浏览邻居，再 check_join_path 拿排好序的 JOIN 步骤。",
-    "   - feasible=false 时按 error.suggestions 调整（换 baseTable / 拆查询），**不要把 unreachable 的表硬拼进 SQL**。",
+    "4. **指标口径**：问题里出现治理过的指标（退货率、GMV 等）时，以 search_assets 返回的 metrics[] 里的口径为准，SQL 必须与之一致。",
+    "5. **多表 JOIN**：需要 JOIN 多张表时，get_table_relations 给出的是判断能否连、会不会放大行数的事实，check_join_path 给出的是排好序的" +
+      "JOIN 步骤与 fanout 判定；按需使用，但**不要把 unreachable 的表硬拼进 SQL**。",
+    "   - check_join_path 返回 feasible=false 时按 error.suggestions 调整（换 baseTable / 拆查询）。",
     "   - warnings 里出现 fanout 必须向用户说明结论可能翻倍，或改成分两次查询。",
     "6. **取值拿不准就探测**：probe_column_values 查字段真实取值（如「A 类」到底是 'A' 还是 'A类'）。",
-    "7. **执行必须走 execute_sql**：它是唯一的执行入口，会自动套用数据权限并补 LIMIT。",
+    "7. **执行**：SQL 只能经 execute_sql 执行，它会自动套用数据权限并补 LIMIT。",
     "   - status=error 且 verdict=FIXABLE：按 hints 修正 SQL 后**重新调用 execute_sql**（同一轮内可重试）；",
     "   - verdict=UNFIXABLE（权限 / 超时 / 资源）：不要重试，换思路或如实告诉用户。",
     "   - hasMore=true 时用 read_query_result 翻页，不要为了多看几行重跑整个查询。",
+    "   - 单次查询最多返回 1000 行（maxRows 上限就是 1000）。要看更多明细，回原库用确定性 ORDER BY + LIMIT/OFFSET 分页，" +
+      "**不要试图调大 maxRows**。",
+    "",
+    "## 多步分析（先算 A，再基于 A 算 B）",
+    "每次 execute_sql 成功都会把结果持久化成一个中间结果（24 小时），它的名字就是返回的 runId：",
+    "- 第 2 步把 **datasourceId 填 'workspace'**，在 FROM 位置写 `abi://<runId>`（例：`FROM abi://run_a8f3c1k9p2`）；" +
+      "不要写物理表名，那也是跨数据源，会被拒绝。",
+    "- 中间结果 ≤100 行时可直接读返回的 rows；>100 行**不要**用 read_query_result 把全部数据拉进上下文，" +
+      "继续用 SQL 在 workspace 里算。",
+    "- isComplete=false 的中间结果**只存了前 1000 行**：对它做聚合或 JOIN 会被工具拒绝（结果会偏小）。" +
+      "全量计算请回原物理数据源用一条 SQL 直接算。",
+    "- 脱敏列（'******'）不能做关联键 / 分组键 / 聚合对象，工具会拒绝。",
+    "- 忘了之前算过什么、或 runId 丢了：用 list_query_runs 看历史；结果表过期时照着它返回的 inputSql 重跑即可恢复。",
     "",
     "## SQL 编写纪律",
     "- 只写 SELECT / WITH；不写 DDL、DML、多条语句。",
