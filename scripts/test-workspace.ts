@@ -22,6 +22,7 @@ import {
   typeNameFromCode,
 } from "../src/server/workspace/types";
 import { databaseOf, maskUrl, validatePgUrl } from "../src/server/workspace/config";
+import { resolveResultColumns } from "../src/server/workspace/store";
 
 let passed = 0;
 let failed = 0;
@@ -180,6 +181,32 @@ test("typeof string → TEXT、typeof boolean → BOOLEAN", () => {
 
 test("Oracle 的 number(p,s) 仍是 NUMERIC（不能被 typeof 分支吃掉）", () => {
   assert.equal(mapColumnType("number(10,2)"), "NUMERIC");
+});
+
+console.log("\n[resolveResultColumns · 整列样本判型]");
+
+test("首行整数、后面有小数 → 不能判成 BIGINT（实测踩过的崩溃）", () => {
+  // max_value 首行 7500 → 若只看第一行会判 BIGINT，写入时报
+  // invalid input syntax for type bigint: "35045.87"，整批失败
+  const cols = [{ name: "max_value", type: "number" }];
+  const rows = [{ max_value: 7500 }, { max_value: 35045.87 }, { max_value: 1891.11 }];
+  const out = resolveResultColumns(cols, rows, new Map());
+  assert.equal(out[0]!.dataType, "DOUBLE PRECISION");
+});
+
+test("全列都是整数 → BIGINT", () => {
+  const out = resolveResultColumns([{ name: "n", type: "number" }], [{ n: 1 }, { n: 2 }], new Map());
+  assert.equal(out[0]!.dataType, "BIGINT");
+});
+
+test("前几行是 null、后面才有值 → 跳过 null 取真实样本", () => {
+  const out = resolveResultColumns([{ name: "v", type: "number" }], [{ v: null }, { v: 1.5 }], new Map());
+  assert.equal(out[0]!.dataType, "DOUBLE PRECISION");
+});
+
+test("元数据声明 decimal 时以元数据为准（比样本更可信）", () => {
+  const out = resolveResultColumns([{ name: "amt", type: "number" }], [{ amt: 1 }], new Map([["amt", "Decimal(38,10)"]]));
+  assert.equal(out[0]!.dataType, "NUMERIC(38,10)");
 });
 
 console.log("\n[pgTypeWithPrecision · 精度保留]");

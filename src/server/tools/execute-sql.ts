@@ -54,6 +54,7 @@ import { rankError, type RankedError } from "./error-codes";
 import {
   bulkInsert,
   createResultTable,
+  dropResultTable,
   resolveResultColumns,
   runModelSql,
   type ResultColumn,
@@ -647,6 +648,17 @@ async function persistResult(args: {
     const msg = (e as Error).message.slice(0, 300);
     console.error("[workspace] 结果落盘失败", args.runId, msg);
     args.warnings.push(`本次结果缓存失败（${msg}），无法翻页`);
+    /**
+     * **必须把建了一半的表删掉**。
+     *
+     * 写入失败时表已经建好了（空表），台账却记 `cache_active=0`。
+     * 不清理的话，这些空表会变成孤儿：用户看不到、GC 也不会删除它们
+     * （GC 只按台账里 active=1 的行找表），只会白占磁盘。
+     * 实测踩过：一次「类型不匹配」的写入失败就留下了一张空表。
+     */
+    await dropResultTable(args.runId, args.userId).catch((err) => {
+      console.error("[workspace] 清理失败的半成品表也失败了", args.runId, (err as Error).message);
+    });
     return false;
   }
 }

@@ -198,6 +198,16 @@ export function inferValueType(v: unknown): PgType | null {
    * 反过来把整列按数值落地，遇到 `"007"` 这种前导零就会丢格式。
    */
   if (typeof v === "string") return "TEXT";
+  /**
+   * 数值样本一律按**可容纳小数**的类型落地，不按「样本恰好是整数」判 BIGINT。
+   *
+   * 实测踩过：`max_value` 第一行是 7500（整数）→ 判定 BIGINT，
+   * 而第二行是 35045.87 → 整批写入报 `invalid input syntax for type bigint`，
+   * 结果表没建成，用户看到的是「未持久化」。
+   *
+   * 一个样本不能代表整列。调用方 `resolveResultColumns` 会先扫描**整列**样本：
+   * 只有全列都是整数才给 BIGINT，这里作为单值兜底必须是 DOUBLE PRECISION。
+   */
   if (typeof v === "number") return Number.isInteger(v) ? "BIGINT" : "DOUBLE PRECISION";
   if (v instanceof Date) return "TIMESTAMPTZ";
   if (typeof v === "object") return "JSONB";

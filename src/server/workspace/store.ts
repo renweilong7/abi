@@ -233,7 +233,11 @@ export function resolveResultColumns(
   const norm = normalizeColumns(raw);
   return norm.map(({ name, sourceName }) => {
     const rawCol = raw.find((c) => c.name === sourceName);
-    const sample = samples.find((r) => name in r)?.[name];
+    /**
+     * **扫整列**而不是取第一行：第一行是整数、后面有小数的情况很常见
+     * （实测：max_value 首行 7500，第二行 35045.87 → 误判 BIGINT，整批写入失败）。
+     */
+    const sample = firstNonNull(samples, name);
     const meta = knowTypes?.get(sourceName.toLowerCase());
     // 驱动类型码已由调用方翻成类型名；裸数字（未翻）跳过
     const fromDriver = rawCol?.type && !/^\d+$/.test(rawCol.type) ? rawCol.type : undefined;
@@ -241,10 +245,33 @@ export function resolveResultColumns(
     /**
      * 传 sample 进去：驱动给的是 `typeof` 的 `"number"` 时，只有样本能区分
      * 整数（BIGINT）与浮点（DOUBLE PRECISION）。
+     * 这里传的是「整列是否含小数」的结果，不再依赖单个样本。
      */
     if (declared) return { name, dataType: pgTypeWithPrecision(declared, sample) };
     return { name, dataType: inferValueType(sample) ?? "TEXT" };
   });
+}
+
+/**
+ * 取某列的**代表样本**：先找第一个非 null 值；若整列存在小数，就返回一个小数。
+ *
+ * 为什么不是「取第一行」：`max_value` 首行 7500 / 次行 35045.87 的列会被判成
+ * BIGINT，写入时报 `invalid input syntax for type bigint`，整批失败（实测）。
+ * 判定数值类型必须看整列。
+ */
+function firstNonNull(samples: Record<string, unknown>[], column: string): unknown {
+  let first: unknown = undefined;
+  let fraction: number | undefined;
+  for (const row of samples) {
+    const v = row?.[column];
+    if (v === null || v === undefined) continue;
+    if (first === undefined) first = v;
+    if (typeof v === "number" && !Number.isInteger(v)) {
+      fraction = v;
+      break;
+    }
+  }
+  return fraction ?? first;
 }
 
 /** 导出给测试 / 调用方复用 */

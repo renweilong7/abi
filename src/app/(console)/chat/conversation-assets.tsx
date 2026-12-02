@@ -14,7 +14,7 @@
  * 塞进对话流会和每一轮的结果卡重复，还会把对话拉长。
  */
 import { useCallback, useEffect, useState } from "react";
-import { AlertTriangle, Check, Copy, Database, History, Loader2, RefreshCw } from "lucide-react";
+import { AlertTriangle, Check, ChevronDown, ChevronRight, Copy, Database, History, Loader2, RefreshCw } from "lucide-react";
 import { cn } from "@/components/ui/cn";
 import { formatNumber } from "@/lib/utils";
 
@@ -154,6 +154,38 @@ export function ConversationAssets({
 
 function AssetRow({ asset }: { asset: ConversationAsset }) {
   const [copied, setCopied] = useState(false);
+  const [open, setOpen] = useState(false);
+  /** 数据只在**展开时**拉：列表里几十个资产，不该一进来就全请求一遍 */
+  const [preview, setPreview] = useState<{ rows: Record<string, unknown>[]; columns: { name: string; type: string }[] } | null>(null);
+  const [loadingRows, setLoadingRows] = useState(false);
+  const [rowsErr, setRowsErr] = useState("");
+
+  const toggle = async () => {
+    if (open) {
+      setOpen(false);
+      return;
+    }
+    setOpen(true);
+    if (preview || asset.status !== "available") return;
+    setLoadingRows(true);
+    setRowsErr("");
+    try {
+      const res = await fetch(`/api/query-runs/${encodeURIComponent(asset.runId)}?offset=0&limit=20`);
+      const body = (await res.json()) as Record<string, unknown>;
+      if (!res.ok) {
+        setRowsErr(res.status === 410 ? "结果表已过期" : String(body.error ?? "读取失败"));
+        return;
+      }
+      setPreview({
+        rows: (body.rows as Record<string, unknown>[]) ?? [],
+        columns: (body.columns as { name: string; type: string }[]) ?? asset.columns,
+      });
+    } catch (e) {
+      setRowsErr((e as Error).message);
+    } finally {
+      setLoadingRows(false);
+    }
+  };
 
   const copy = async () => {
     try {
@@ -180,9 +212,19 @@ function AssetRow({ asset }: { asset: ConversationAsset }) {
       )}
     >
       <div className="flex items-start justify-between gap-2">
-        <p className="min-w-0 flex-1 truncate text-[12px] text-slate-700" title={title}>
-          {title}
-        </p>
+        <button
+          type="button"
+          onClick={() => void toggle()}
+          className="flex min-w-0 flex-1 items-start gap-1 text-left"
+          title="展开查看前 20 行"
+        >
+          {open ? (
+            <ChevronDown className="mt-0.5 h-3 w-3 shrink-0 text-slate-400" />
+          ) : (
+            <ChevronRight className="mt-0.5 h-3 w-3 shrink-0 text-slate-400" />
+          )}
+          <span className="min-w-0 truncate text-[12px] text-slate-700">{title}</span>
+        </button>
         {asset.status === "available" && (
           <span className="shrink-0 rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 ring-1 ring-emerald-200">
             可用
@@ -237,6 +279,61 @@ function AssetRow({ asset }: { asset: ConversationAsset }) {
           <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
           当时没有写入结果表（部署未启用结果工作区，或写入失败），只有这次对话里的快照。
         </p>
+      )}
+
+      {/* 展开：前 20 行预览 */}
+      {open && (
+        <div className="mt-2 border-t border-slate-100 pt-2">
+          {loadingRows && (
+            <p className="flex items-center gap-1 text-[11px] text-slate-400">
+              <Loader2 className="h-3 w-3 animate-spin" />
+              读取中…
+            </p>
+          )}
+          {rowsErr && <p className="text-[11px] text-rose-600">{rowsErr}</p>}
+          {!loadingRows && !rowsErr && asset.status !== "available" && (
+            <p className="text-[11px] leading-snug text-slate-500">
+              {asset.status === "expired"
+                ? "结果表已过期，数据取不到了。可以复制下方的原 SQL 重新执行来恢复。"
+                : "当时没有持久化，数据取不到了——它已经不在任何地方（只有这一轮对话里用过它的中间结果）。"}
+            </p>
+          )}
+          {preview && preview.rows.length > 0 && (
+            <div className="max-h-64 overflow-auto rounded border border-slate-200">
+              <table className="w-full border-collapse text-[10.5px]">
+                <thead className="sticky top-0 bg-slate-50">
+                  <tr>
+                    {preview.columns.map((c) => (
+                      <th key={c.name} className="whitespace-nowrap border-b border-slate-200 px-1.5 py-1 text-left font-medium text-slate-500">
+                        {c.name}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {preview.rows.map((r, i) => (
+                    <tr key={i} className="odd:bg-white even:bg-slate-50/60">
+                      {preview.columns.map((c) => (
+                        <td key={c.name} className="max-w-[160px] truncate border-b border-slate-100 px-1.5 py-0.5 text-slate-700" title={String(r[c.name] ?? "")}>
+                          {r[c.name] === null || r[c.name] === undefined ? <span className="text-slate-300">null</span> : String(r[c.name])}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          {preview && preview.rows.length === 0 && !rowsErr && (
+            <p className="text-[11px] text-slate-400">这一页没有数据</p>
+          )}
+          <details className="mt-1.5">
+            <summary className="cursor-pointer text-[10.5px] text-slate-400 hover:text-slate-600">查看原 SQL</summary>
+            <pre className="mt-1 max-h-40 overflow-auto rounded bg-slate-50 p-1.5 font-mono text-[10px] leading-relaxed text-slate-600">
+              {asset.inputSql}
+            </pre>
+          </details>
+        </div>
       )}
     </div>
   );
