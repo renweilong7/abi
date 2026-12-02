@@ -161,6 +161,26 @@ test("未知类型 + 有样本 → 按样本推断", () => {
   assert.equal(mapColumnType("weird_type", { a: 1 }), "JSONB");
 });
 
+console.log("\n[JS typeof 字面量（ClickHouse 驱动的列元信息）]");
+
+test("typeof number + 整型样本 → BIGINT（不是 NUMERIC）", () => {
+  assert.equal(mapColumnType("number", 1), "BIGINT");
+  assert.equal(pgTypeWithPrecision("number", 1), "BIGINT");
+});
+
+test("typeof number + 浮点样本 → DOUBLE PRECISION", () => {
+  assert.equal(pgTypeWithPrecision("number", 1.5), "DOUBLE PRECISION");
+});
+
+test("typeof string → TEXT、typeof boolean → BOOLEAN", () => {
+  assert.equal(mapColumnType("string"), "TEXT");
+  assert.equal(mapColumnType("boolean"), "BOOLEAN");
+});
+
+test("Oracle 的 number(p,s) 仍是 NUMERIC（不能被 typeof 分支吃掉）", () => {
+  assert.equal(mapColumnType("number(10,2)"), "NUMERIC");
+});
+
 console.log("\n[pgTypeWithPrecision · 精度保留]");
 
 test("Decimal(38,10) → NUMERIC(38,10)（定点精度不丢）", () => {

@@ -26,6 +26,14 @@ export type ToolContext = {
   conversationId?: string | null;
   /** 客户端信息（MCP initialize 的 clientInfo），只用于审计 */
   clientInfo?: { name?: string; version?: string } | null;
+  /**
+   * 调用凭证的观测标签：`pat:<last4>` / `conv:<id>` / `user:<id>`。
+   *
+   * **只写进 `query_runs.scope_key` 供排查，不参与任何访问判定**：
+   * 取消 saveAs 之后 runId 唯一确定一张结果表，收窄作用域只会制造
+   * 「同一个 runId 换条令牌就 not_found」的困惑（见落地文档 §4.4）。
+   */
+  scopeKey?: string;
 
   /** 取某个数据源的访问计划（含行/列规则），带进程内缓存 */
   accessPlan: (datasourceId: string) => Promise<AccessPlan>;

@@ -1,16 +1,22 @@
 /**
  * T8 · execute_sql —— **唯一的 SQL 执行网关**
  *
- * 所有 SQL 必须经过此工具。执行前管线（不可绕过，设计文档 §3 T8）：
+ * 执行前管线（不可绕过，设计文档 §3 T8）：
  *
  *   Agent SQL
  *     ↓ ① sql-fixup：中文标识符引号修复（方言感知）
  *     ↓ ② schema 限定：裸表名 → schema.table（ClickHouse / PG）
+ *     ↓ ①.5 派生字段展开（现状在 ② 之后，保持不变）
  *     ↓ ③ guard：DDL/DML 拦截 + 表级权限 + blockedColumns + 系统库 + 自动 LIMIT
  *     ↓ ④ scope rewrite（行级）：rowRules → WHERE 注入（源表子查询下推）
  *     ↓ ⑤ scope rewrite（列级）：mask → 替换为 '******'
  *     ↓ ⑥ default filter 注入：enforceDefaultFilters → 最内层查询块
- *     ↓ ⑦ 执行 → 结果缓存 → 审计日志
+ *     ↓ ⑦ 执行 → 结果物化成 PG 表 → query_runs 台账 → 审计日志
+ *
+ * ## 多步分析（docs/multi-step-analysis-landing.md）
+ *
+ * 每次**成功执行都会持久化**结果（`runId` 即中间结果的名字，不再有 saveAs）。
+ * 落盘失败只降级（`cached=false`），绝不让查询本身失败。
  *
  * 错误处理：复用 sql-retry.ts 的 classifyError，FIXABLE（语法错、列名拼错）返回修复建议，
  * Agent 可以修正 SQL 重新调用，不需要特殊重试协议；UNFIXABLE（权限、超时）直接拒绝。
@@ -27,37 +33,68 @@ import { expandDerivedFields } from "@/server/fields/expand";
 import { fixChineseIdentifiers } from "@/server/sql/fixup";
 import { buildSchemaIndex, qualifyTableRefs } from "@/server/sql/qualify";
 import { loadDefaultFilters } from "@/server/govern/default-filter";
+import { checkJoins, loadJoinGovernance, type JoinCheck } from "@/server/govern/join-check";
+import { logAudit } from "@/server/audit";
 import { shouldRetryExecution } from "@/server/sql/retry";
-import { withTimeout } from "@/server/connectors";
+import { withTimeout, type Dialect, type Driver } from "@/server/connectors";
 import type { AppliedFilters, AppliedMasks } from "@/server/policy/scope";
 import { ToolError, type ToolContext } from "./context";
-import { saveRun } from "./result-cache";
+import { rankError, type RankedError } from "./error-codes";
+import {
+  bulkInsert,
+  createResultTable,
+  resolveResultColumns,
+  runModelSql,
+  type ResultColumn,
+} from "@/server/workspace/store";
+import { workspaceStatus } from "@/server/workspace/pool";
+import { typeNameFromCode } from "@/server/workspace/types";
+import { RESULT_TTL_SECONDS, registerRunRow } from "./result-runs";
 
 export const executeSqlInput = z.object({
-  datasourceId: z.string().describe("数据源 ID"),
+  datasourceId: z.string().describe("数据源 ID；对已有结果做二次计算时填 'workspace'"),
   sql: z.string().min(1).describe("要执行的 SELECT / WITH 查询（单条语句）"),
-  maxRows: z.number().int().min(1).max(5000).optional().describe("最大返回行数，默认 1000，上限 5000"),
-});
+  maxRows: z.number().int().min(1).max(1000).optional().describe("最大持久化及返回行数，默认 1000，上限 1000"),
+  dryRun: z
+    .boolean()
+    .optional()
+    .describe("为 true 时只跑改写 + EXPLAIN：返回改写后的 SQL 与估算扫描行数/计划，不拉取任何数据（默认 false）"),
+  label: z.string().max(128).optional().describe("可选：简短标注本次查询目的，便于 list_query_runs 快速辨认"),
+}).strict();
 
 export type ExecuteSqlInput = z.infer<typeof executeSqlInput>;
 
+/** `workspace` 是虚拟数据源 id：代表「对已有结果表做二次计算」 */
+export const WORKSPACE_DATASOURCE = "workspace";
+
 export type ExecuteSqlOutput = {
-  /** 执行结果 ID，用于 read_query_result 翻页 */
+  /** 本次执行 ID；结果已落盘时它也是 `abi://<runId>` 的引用名 */
   runId: string;
   status: "success" | "error";
   error?: {
+    /** 失败分类码（列表见 error-codes.ts），空白表示未分类 */
+    code: string;
     message: string;
     /** 错误可修复性判定：FIXABLE 时可以改 SQL 重试 */
     verdict: "FIXABLE" | "UNFIXABLE";
     hints: string[];
+    /** 仅 CACHE_EXPIRED：原查询信息，供模型先重跑恢复 */
+    expiredRun?: { runId: string; datasourceId: string; inputSql: string; sourceRunIds: string[] };
   };
-  columns?: { name: string; type: string }[];
-  /** 前 N 行数据（嵌入在响应里，避免小结果集还要再调 read_query_result） */
+  columns?: ResultColumn[];
+  /** 前 N 行数据（正常 ≤100；落盘失败时是全部行，见 §5.2） */
   rows?: Record<string, unknown>[];
-  /** 总行数 */
+  /** 本次结果表的行数（≤ maxRows） */
   totalRows?: number;
-  /** 是否有更多行需要用 read_query_result 翻页 */
+  /** 是否还有行需要用 read_query_result 翻页 */
   hasMore?: boolean;
+  /** 未被 maxRows 截断；false 表示原库还有更多数据 */
+  isComplete?: boolean;
+  /** == !isComplete，保留独立字段便于模型按名理解 */
+  truncatedByMaxRows?: boolean;
+  maskedColumns?: string[];
+  /** 结果是否已落盘（false = 降级：无法翻页、无法用 abi:// 引用） */
+  cached?: boolean;
   durationMs?: number;
   /** 安全闸门应用的改写信息 */
   appliedRewrites: {
@@ -65,52 +102,87 @@ export type ExecuteSqlOutput = {
     columnMasks: AppliedMasks[];
     defaultFilters: { table: string; sql: string }[];
     limitAppended: boolean;
+    /** workspace 查询解析到的上游 runId */
+    resolvedRefs?: string[];
   };
   /** 实际执行的 SQL（改写后） */
   executedSql: string;
   warnings: string[];
+  /** JOIN 是否落在治理关系内（只陈述事实，判定交给模型） */
+  joinChecks?: JoinCheck[];
+  /** dryRun=true 时的 EXPLAIN 结果（不执行、不取数） */
+  dryRun?: {
+    ok: boolean;
+    estimatedRows?: number;
+    plan: string;
+    error?: string;
+  };
 };
 
 /** 内联返回的行数上限：超过这个数就必须用 read_query_result 翻页 */
 const INLINE_ROWS = 100;
 
 export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Promise<ExecuteSqlOutput> {
-  const maxRows = Math.min(input.maxRows ?? 1000, 5000);
+  const maxRows = Math.min(input.maxRows ?? 1000, 1000);
   const startedAt = Date.now();
 
-  // ---- 数据源与权限
-  const [ds] = await db.select().from(datasources).where(eq(datasources.id, input.datasourceId)).limit(1);
-  if (!ds) throw new ToolError(`数据源 ${input.datasourceId} 不存在`, "not_found", ["先用 list_datasources 确认 datasourceId"]);
-  const plan = await ctx.accessPlan(input.datasourceId);
-  const { driver, dialect } = await ctx.driver(input.datasourceId);
+  /* ================================================================ 第 0 步：分流 */
+  const isWorkspace = input.datasourceId === WORKSPACE_DATASOURCE;
 
-  const objs = await db
-    .select()
-    .from(objects)
-    .where(and(eq(objects.datasourceId, input.datasourceId), eq(objects.missing, 0)));
-  const visible = objs.filter((o) => tableAllowed(plan, `${o.schemaName}.${o.name}`, o.name));
+  /* ---- 数据源与权限（workspace 模式没有物理数据源） */
+  let visible: (typeof objects.$inferSelect)[] = [];
+  let allowedTables: { schema: string; name: string }[] = [];
+  let blockedColumns: string[] = [];
+  let dialect: Dialect = "postgres";
+  let driver: Driver | null = null;
 
-  /**
-   * 闸门白名单 = **用户有权访问的全部表**，不是某个召回子集：
-   * 桥接表 / 维表可能不在 Agent 看到的候选里，但授权是合法的，不该被误判成越权。
-   */
-  /**
-   * 禁用字段以 `表.列` 二元组交给闸门（§4.2 S3）。
-   * 这里必须与 `allowedTables` 同口径：都取「授权内全部可见表」，
-   * 否则「没被召回的表上的禁用列」照样能过闸门（旧管线踩过的坑）。
-   */
-  const disabledCols = visible.length
-    ? await db
-        .select({ name: cols.name, objectId: cols.objectId })
-        .from(cols)
-        .where(and(inArray(cols.objectId, visible.map((o) => o.id)), eq(cols.enabled, 0)))
-    : [];
-  const blockedColumns = disabledCols.map((c) => {
-    const o = visible.find((x) => x.id === c.objectId)!;
-    return `${o.name}.${c.name}`;
-  });
-  /** 闸门 / 库限定用的表清单：schema + name */
-  const allowedTables = visible.map((o) => ({ schema: o.schemaName, name: o.name }));
+  if (!isWorkspace) {
+    const [ds] = await db.select().from(datasources).where(eq(datasources.id, input.datasourceId)).limit(1);
+    if (!ds) throw new ToolError(`数据源 ${input.datasourceId} 不存在`, "not_found", ["先用 list_datasources 确认 datasourceId"]);
+    const resolved = await ctx.driver(input.datasourceId);
+    driver = resolved.driver;
+    dialect = resolved.dialect;
+  } else {
+    /**
+     * workspace 模式：不连任何物理数据源，只用 PG 的 runner 账号。
+     * 方言固定 postgres —— 结果表就长在 PG 里。
+     */
+    const ws = workspaceStatus();
+    if (!ws.enabled) {
+      throw new ToolError(`结果工作区不可用：${ws.reason}`, "internal", [
+        "多步分析需要对结果做二次计算，当前部署没有启用结果工作区",
+        "请改用 datasourceId=<物理数据源>，在一条 SQL 里完成计算",
+      ]);
+    }
+  }
+
+  const plan = isWorkspace ? null : await ctx.accessPlan(input.datasourceId);
+
+  if (!isWorkspace) {
+    visible = (
+      await db
+        .select()
+        .from(objects)
+        .where(and(eq(objects.datasourceId, input.datasourceId), eq(objects.missing, 0)))
+    ).filter((o) => tableAllowed(plan!, `${o.schemaName}.${o.name}`, o.name));
+
+    /**
+     * 闸门白名单 = **用户有权访问的全部表**，不是某个召回子集：
+     * 桥接表 / 维表可能不在 Agent 看到的候选里，但授权是合法的，不该被误判成越权。
+     */
+    const disabledCols = visible.length
+      ? await db
+          .select({ name: cols.name, objectId: cols.objectId })
+          .from(cols)
+          .where(and(inArray(cols.objectId, visible.map((o) => o.id)), eq(cols.enabled, 0)))
+      : [];
+    blockedColumns = disabledCols.map((c) => {
+      const o = visible.find((x) => x.id === c.objectId)!;
+      return `${o.name}.${c.name}`;
+    });
+    /** 闸门 / 库限定用的表清单：schema + name */
+    allowedTables = visible.map((o) => ({ schema: o.schemaName, name: o.name }));
+  }
 
   const rewrites: ExecuteSqlOutput["appliedRewrites"] = {
     rowFilters: [],
@@ -155,6 +227,15 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
   );
   if (expand.expanded.length > 0) sql = expand.sql;
 
+  /* ================================================================ ②.6 JOIN 治理校验
+   *
+   * 「这条 SQL 的 JOIN 是否落在治理关系内」。放在闸门之前、用改写后的 SQL（表名已限定、派生字段已展开），
+   * 此时 `scanFromTables` 拿到的引用最干净。
+   *
+   * only 出 warning、不拦截：治理覆盖率不可能是 100%，硬拦会把正常查询打死。
+   */
+  const joinCheck = await checkSqlJoins(input.datasourceId, sql);
+
   /* ================================================================ ③ 安全闸门 */
 
   const guarded = guardSql(sql, dialect, { allowedTables, blockedColumns }, maxRows);
@@ -167,13 +248,17 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
     ]);
   }
   sql = guarded.sql;
-  const warnings: string[] = [...guarded.warnings];
+  const warnings: string[] = [...guarded.warnings, ...joinCheck.warnings];
   rewrites.limitAppended = guarded.warnings.some((w) => w.includes("自动追加"));
 
   /* ================================================================ ④⑤ 行级 / 列级 */
 
-  const { byKey: defaultFilters } = await loadDefaultFilters(input.datasourceId, dialect);
-  const rewritten = applyRowRules(dialect, sql, plan.scope, input.datasourceId, { defaultFilters });
+  const { byKey: defaultFilters } = isWorkspace
+    ? { byKey: new Map() }
+    : await loadDefaultFilters(input.datasourceId, dialect);
+  const rewritten = applyRowRules(dialect, sql, plan?.scope ?? { roles: [], scopes: [] }, input.datasourceId, {
+    defaultFilters,
+  });
   sql = rewritten.sql;
   rewrites.rowFilters = rewritten.filters;
   rewrites.columnMasks = rewritten.masks;
@@ -187,116 +272,369 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
     ]);
   }
 
+  /* ================================================================ ⑥.5 dryRun */
+
+  /**
+   * dryRun：走完全部改写，然后**只跑 EXPLAIN**，不拉数据、不落盘。
+   *
+   * 目的：让模型在真正执行前验证 SQL 是否可跑、会不会全表扫描。
+   * 用 EXPLAIN（不是 EXPLAIN ANALYZE）：不真实执行，拿的是**估算**行数与计划树，
+   * 因此对源库没有额外负载 —— 这正是不放在独立工具里、而是挂在 execute_sql 上的代价与收益平衡点。
+   */
+  if (input.dryRun === true) {
+    if (!driver) {
+      throw new ToolError("workspace 模式不支持 dryRun", "invalid_input", ["去掉 dryRun 直接执行，或改用物理数据源"]);
+    }
+    const dry = await explainSql(driver, dialect, sql);
+    return {
+      runId: "",
+      status: dry.ok ? "success" : "error",
+      ...(dry.ok
+        ? {}
+        : {
+            error: {
+              code: "EXPLAIN_FAILED",
+              message: `EXPLAIN 失败：${dry.error}`,
+              verdict: "FIXABLE" as const,
+              hints: ["检查表名与字段是否存在"],
+            },
+          }),
+      appliedRewrites: rewrites,
+      executedSql: sql,
+      warnings,
+      joinChecks: joinCheck.checks,
+      dryRun: dry,
+    };
+  }
+
   /* ================================================================ ⑦ 执行 */
 
-  const runId = newId("run");
+  const runId = newId("run").slice(0, 14); // run_[0-9a-z]{10}
   try {
-    const result = await withTimeout(
-      driver.execute(sql, { timeoutMs: 60_000, maxRows }),
-      65_000,
-      "查询超时",
-    );
+    const result = driver
+      ? await withTimeout(driver.execute(sql, { timeoutMs: 60_000, maxRows: maxRows + 1 }), 65_000, "查询超时")
+      : await runModelSql(sql, ctx.user.id, maxRows + 1);
     const durationMs = Date.now() - startedAt;
-    const rows = result.rows;
-    const truncated = rows.length >= maxRows || result.truncated === true;
-    if (truncated) warnings.push(`结果达到上限 ${maxRows} 行，可能被截断；用 read_query_result 翻页或缩小范围`);
 
-    // 结果缓存：供 read_query_result 翻页（TTL 见 result-cache.ts）
-    await saveRun({
+    /**
+     * `maxRows + 1` 的约定（设计文档 §3.4）：
+     * 取回行数 > maxRows 说明**原库还有更多**，我们截掉多取的那一行落盘，
+     * 并把 `isComplete` 置 false。用户自己写了更小的 LIMIT 时不会触发这条。
+     */
+    const rawRows = result.rows;
+    const truncatedByMaxRows = rawRows.length > maxRows || result.truncated === true;
+    const rows = rawRows.slice(0, maxRows);
+    const isComplete = !truncatedByMaxRows;
+    if (truncatedByMaxRows) warnings.push(`结果达到上限 ${maxRows} 行，原库还有更多数据未取；isComplete=false`);
+
+    /**
+     * 列类型解析：驱动 oid → 元数据 → 样本推断（store.ts 的三级链）。
+     * 元数据按**列名**匹配（驱动给的列名 = 源库列名，别名除外）。
+     */
+    const knowTypes = isWorkspace ? new Map<string, string>() : await loadColumnTypes(input.datasourceId, visible);
+    const columns = resolveResultColumns(
+      result.columns.map((c) => ({
+        name: c.name,
+        type: translateTypeCode(dialect, c.type),
+      })),
+      rows,
+      knowTypes,
+    );
+
+    /* ---- 落盘（失败只降级） */
+    const cached = await persistResult({
       runId,
       userId: ctx.user.id,
-      datasourceId: input.datasourceId,
-      columns: result.columns,
+      columns,
       rows,
-      sql,
+      warnings,
     });
 
-    // query_runs：问数记录（历史页与「热门问题」依赖它）
-    await db.insert(queryRuns).values({
-      id: runId,
-      conversationId: ctx.conversationId ?? null,
+    /* ---- query_runs 台账：成功与降级都写，失败由 catch 写 */
+    await registerRunRow({
+      runId,
       userId: ctx.user.id,
+      scopeKey: ctx.scopeKey ?? "",
+      conversationId: ctx.conversationId ?? null,
       datasourceId: input.datasourceId,
-      question: `[agent] ${input.sql.slice(0, 200)}`,
+      label: input.label ?? "",
+      inputSql: input.sql,
+      executedSql: sql,
+      columns,
+      maskedColumns: [...new Set(rewrites.columnMasks.map((m) => m.column))],
+      totalRows: rows.length,
+      isComplete,
+      cacheActive: cached,
       status: "success",
-      sqlText: input.sql.slice(0, 20000),
-      guardedSql: sql.slice(0, 20000),
-      rowCount: rows.length,
+      errorCode: "",
+      errorMessage: "",
       durationMs,
-      contextUsed: JSON.stringify({ origin: ctx.origin, rewrites }),
-      createdAt: nowSeconds(),
+      sourceRunIds: rewrites.resolvedRefs ?? [],
+      contextUsed: { origin: ctx.origin, rewrites },
     });
 
-    const inline = rows.slice(0, INLINE_ROWS);
+    /**
+     * 内联行数（§5.2）：
+     *   - 落盘成功：只内联 100 行，其余用 read_query_result 翻页（数据在 PG 里，不占上下文）
+     *   - 落盘失败：**全部返回** —— 结果表没落成，再截断就是白丢数据
+     */
+    const inline = cached ? rows.slice(0, INLINE_ROWS) : rows;
     return {
       runId,
       status: "success",
-      columns: result.columns,
+      columns,
       rows: inline,
       totalRows: rows.length,
       hasMore: rows.length > inline.length,
+      isComplete,
+      truncatedByMaxRows,
+      maskedColumns: [...new Set(rewrites.columnMasks.map((m) => m.column))],
+      cached,
       durationMs,
       appliedRewrites: rewrites,
       executedSql: sql,
       warnings,
+      joinChecks: joinCheck.checks,
     };
   } catch (e) {
-    const message = (e as Error).message ?? "执行失败";
-    const verdict = shouldRetryExecution(message, 0, 2);
+    const ranked = rankError((e as Error).message ?? "执行失败");
+    const verdict = ranked.verdict === "UNFIXABLE" ? { retry: false } : { retry: shouldRetryExecution(ranked.message, 0, 2).retry };
     const durationMs = Date.now() - startedAt;
 
-    await db
-      .insert(queryRuns)
-      .values({
-        id: runId,
-        conversationId: ctx.conversationId ?? null,
-        userId: ctx.user.id,
-        datasourceId: input.datasourceId,
-        question: `[agent] ${input.sql.slice(0, 200)}`,
-        status: "error",
-        sqlText: input.sql.slice(0, 20000),
-        guardedSql: sql.slice(0, 20000),
-        rowCount: 0,
-        durationMs,
-        errorMessage: message.slice(0, 2000),
-        createdAt: nowSeconds(),
-      })
-      .catch(() => {});
+    /** 失败也落一条台账（runId 保留），便于 list_query_runs 回溯「当时干了什么」 */
+    await registerRunRow({
+      runId,
+      userId: ctx.user.id,
+      scopeKey: ctx.scopeKey ?? "",
+      conversationId: ctx.conversationId ?? null,
+      datasourceId: input.datasourceId,
+      label: input.label ?? "",
+      inputSql: input.sql,
+      executedSql: sql,
+      columns: [],
+      maskedColumns: [],
+      totalRows: 0,
+      isComplete: true,
+      cacheActive: false,
+      status: "error",
+      errorCode: ranked.code,
+      errorMessage: ranked.message.slice(0, 2000),
+      durationMs,
+      sourceRunIds: rewrites.resolvedRefs ?? [],
+      contextUsed: { origin: ctx.origin, rewrites },
+    }).catch(() => {});
 
-    /**
-     * 执行失败**不抛 ToolError**：它是「可被 Agent 修正的业务结果」而不是「工具坏了」。
-     * 返回 status=error + verdict/hints，让 Agent 在同一轮里改写 SQL 再试。
-     */
     return {
       runId,
       status: "error",
       error: {
-        message: message.slice(0, 2000),
+        code: ranked.code,
+        message: ranked.message.slice(0, 2000),
         verdict: verdict.retry ? "FIXABLE" : "UNFIXABLE",
-        hints: verdict.retry
-          ? [
-              "只使用 get_table_detail 里真实存在的字段名，不要臆造",
-              "注意方言差异（日期函数、标识符引号、聚合函数名）",
-              "若提示字段不存在，检查是否把中文别名当成了字段名",
-              verdict.hint ?? "",
-            ].filter(Boolean)
-          : [verdict.reason, "这类错误重写 SQL 也不会好转，请换思路或告知用户限制"],
+        hints: verdict.retry ? buildFixHints(ranked) : [ranked.hint, "这类错误重写 SQL 也不会好转，请换思路或告知用户限制"],
       },
       durationMs,
       appliedRewrites: rewrites,
       executedSql: sql,
       warnings,
+      joinChecks: joinCheck.checks,
     };
   }
+}
+
+/* ================================================================ 辅助 */
+
+/**
+ * 把结果写进 `run_cache`。
+ *
+ * **失败绝不抛出**：结果是已经算出来的，PG 抖动不该让用户看不到数据。
+ * 失败时返回 false，调用方据此把 `cache_active` 置 0 并在 warnings 里说明。
+ */
+async function persistResult(args: {
+  runId: string;
+  userId: string;
+  columns: ResultColumn[];
+  rows: Record<string, unknown>[];
+  warnings: string[];
+}): Promise<boolean> {
+  const ws = workspaceStatus();
+  if (!ws.enabled) {
+    args.warnings.push(`结果未落盘（${ws.reason}）：无法翻页，也无法用 abi:// 引用本结果`);
+    return false;
+  }
+  try {
+    const created = await createResultTable(args.runId, args.columns, args.userId);
+    if (!created.ok) {
+      /**
+       * **建不了表就是降级，不是错误。**
+       *
+       * 但要用一种调用方看得懂的方式说出来：超列数（>200）是确定性限制，
+       * 模型下一轮可以主动收窄 SELECT 列表；其它失败（PG 抖动）则只是暂时不可用。
+       * 两种都置 `cached=false`，让 `execute_sql` 返回 `cached:false` + warning，
+       * 模型据此知道「这份结果不能被 abi:// 引用」。
+       */
+      args.warnings.push(`本次结果缓存失败（${created.message}），无法翻页也无法用 abi:// 引用`);
+      return false;
+    }
+    const ins = await bulkInsert(args.runId, args.columns, args.rows, args.userId);
+    if (ins.inserted !== args.rows.length) {
+      args.warnings.push(`结果只写入了 ${ins.inserted}/${args.rows.length} 行，请以 rows 为准`);
+    }
+    return true;
+  } catch (e) {
+    const msg = (e as Error).message.slice(0, 300);
+    console.error("[workspace] 结果落盘失败", args.runId, msg);
+    args.warnings.push(`本次结果缓存失败（${msg}），无法翻页`);
+    return false;
+  }
+}
+
+/**
+ * 驱动返回的类型码翻译：PG 是 oid 数字、MySQL 是 FieldPacket.type 数字。
+ * 认不出就原样返回（`resolveResultColumns` 会跳过裸数字，交给元数据 / 样本兜底）。
+ */
+function translateTypeCode(dialect: Dialect, code: string): string | undefined {
+  if (!code) return undefined;
+  if (!/^\d+$/.test(code)) return code;
+  return typeNameFromCode(dialect as "postgres" | "mysql" | "sqlite" | "clickhouse", code) ?? undefined;
+}
+
+/** 载入源库列类型（按**列名小写**索引；同名不同表时后出现的覆盖前者，足够用于类型推断） */
+async function loadColumnTypes(
+  datasourceId: string,
+  visible: { id: string; schemaName: string; name: string }[],
+): Promise<Map<string, string>> {
+  const map = new Map<string, string>();
+  if (visible.length === 0) return map;
+  const rows = await db
+    .select({ name: cols.name, dataType: cols.dataType })
+    .from(cols)
+    .where(inArray(cols.objectId, visible.map((o) => o.id)));
+  for (const r of rows) {
+    const key = r.name.toLowerCase();
+    if (!map.has(key)) map.set(key, r.dataType);
+  }
+  return map;
+}
+
+/** 各驱动的 EXPLAIN 前缀 */
+function explainPrefix(dialect: Dialect): string {
+  if (dialect === "mysql") return "EXPLAIN ";
+  // PG / SQLite / ClickHouse 都接受 EXPLAIN
+  return "EXPLAIN ";
+}
+
+/**
+ * 跑一次 EXPLAIN，拿执行计划与估算行数。**不取数。**
+ *
+ * 各方言的计划格式差异很大，「估算行数」只在能从计划里解析出来时返回：
+ *   - MySQL：EXPLAIN 返回表格，`rows` 列是估算行数
+ *   - PG：EXPLAIN 返回文本，形如 `Seq Scan on t  (cost=0.00..1834.00 rows=100634 width=8)`
+ *   - SQLite：EXPLAIN QUERY PLAN 只有计划文本，没有行数估算
+ *   - ClickHouse：EXPLAIN 计划里有 `Est. rows`
+ */
+async function explainSql(driver: Driver, dialect: Dialect, sql: string): Promise<NonNullable<ExecuteSqlOutput["dryRun"]>> {
+  const explainSqlText = dialect === "sqlite" ? `EXPLAIN QUERY PLAN ${sql}` : `${explainPrefix(dialect)}${sql}`;
+  try {
+    const res = await withTimeout(driver.execute(explainSqlText, { timeoutMs: 30_000, maxRows: 200 }), 35_000, "EXPLAIN 超时");
+    const rows = res.rows ?? [];
+    // MySQL 的 EXPLAIN 是结构化表格；其余方言把计划当文本拼
+    const planText =
+      dialect === "mysql"
+        ? JSON.stringify(rows.map((r) => r))
+        : rows
+            .map((r) =>
+              Object.values(r as Record<string, unknown>)
+                .map((v) => String(v))
+                .join("  "),
+            )
+            .join("\n") || JSON.stringify(rows);
+    return { ok: true, plan: planText.slice(0, 8000), estimatedRows: extractEstimatedRows(planText) };
+  } catch (e) {
+    return { ok: false, plan: "", error: (e as Error).message.slice(0, 500) };
+  }
+}
+
+/**
+ * 从计划里抠**估算扫描行数**；抠不到返回 undefined（宁可不给，也不编一个）。
+ *
+ * 关键：不能取计划里第一个 `rows=` —— 那通常是顶层 `Limit`/`Aggregate` 的**输出**行数，
+ * 会把「扫 5 万行聚合出 5 组」说成「只扫 5 行」。这里取所有节点行数的**最大值**，
+ * 即瓶颈节点的扫描量，才符合「预计扫描行数」的语义。
+ */
+export function extractEstimatedRows(plan: string): number | undefined {
+  const nums: number[] = [];
+  const push = (m: RegExpExecArray | null) => {
+    if (!m) return;
+    const n = Number(m[1]);
+    if (Number.isFinite(n)) nums.push(n);
+  };
+  // PG: (cost=0.00..1858.47 rows=54818 width=4) ；ClickHouse: Est. rows: 12345
+  const re = /rows[=:]\s*(\d+)/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(plan))) push(m);
+  // MySQL JSON：{"rows": 1234}
+  const reJson = /"rows"\s*:\s*(\d+)/gi;
+  while ((m = reJson.exec(plan))) push(m);
+  if (nums.length === 0) return undefined;
+  return Math.max(...nums);
+}
+
+/** 可修复错误给模型的改法提示 */
+function buildFixHints(ranked: RankedError): string[] {
+  return [
+    "只使用 get_table_detail 里真实存在的字段名，不要臆造",
+    "注意方言差异（日期函数、标识符引号、聚合函数名）",
+    "若提示字段不存在，检查是否把中文别名当成了字段名",
+    ranked.hint,
+  ].filter(Boolean);
+}
+
+/**
+ * JOIN 治理校验：载入该数据源的关联图，比对 SQL 里的 JOIN。
+ *
+ * 出问题不等于「错」—— 只是「与治理配置不同」。但**反复出现的偏离本身就说明治理配置可能缺失**，
+ * 所以除了下发给模型，还要落一条审计（action=`join_rule_deviation`），供治理侧反哺。
+ * 审计是 fire-and-forget：绝不能因为写日志失败影响查询结果。
+ */
+async function checkSqlJoins(datasourceId: string, sql: string): Promise<{ checks: JoinCheck[]; warnings: string[] }> {
+  let result: { checks: JoinCheck[]; warnings: string[] };
+  try {
+    const gov = await loadJoinGovernance(datasourceId);
+    result = checkJoins(sql, gov);
+  } catch {
+    // 关联图读不到（库异常 / 表结构问题）时静默跳过：这是辅助校验，不能拖垮主流程
+    return { checks: [], warnings: [] };
+  }
+
+  const deviated = result.checks.filter((c) => c.status !== "governed");
+  if (deviated.length > 0) {
+    void logAudit({
+      action: "join_rule_deviation",
+      targetType: "datasource",
+      targetId: datasourceId,
+      detail: JSON.stringify(
+        deviated.map((c) => ({ left: c.left, right: c.right, status: c.status, sqlKeys: c.sqlKeys, via: c.via })),
+      ).slice(0, 2000),
+    }).catch(() => {});
+  }
+  return result;
 }
 
 export const executeSqlTool = {
   name: "execute_sql",
   description:
     "**唯一的 SQL 执行入口**：执行单条 SELECT / WITH 查询。执行前会自动套用数据权限（行级过滤、列级脱敏、表级默认筛选）并自动补 LIMIT。" +
-    "返回 runId、前 100 行数据与改写明细；结果超过 100 行时用 read_query_result 按 runId 翻页。" +
-    "执行失败会返回 verdict=FIXABLE/UNFIXABLE 与修复提示：FIXABLE 请修正 SQL 后重新调用本工具，UNFIXABLE 要换思路。",
+    "每次成功执行都会把结果持久化成中间结果（返回 runId）：下一步把 datasourceId 填 'workspace'、" +
+    "在 FROM 位置写 `abi://<runId>` 就能对它二次计算，数据不需要读进上下文。" +
+    "返回前 100 行数据与改写明细；结果超过 100 行时用 read_query_result 按 runId 翻页。" +
+    "单次最多 1000 行（maxRows 上限 1000）；要看更多明细，回原库用确定性 ORDER BY + LIMIT/OFFSET 分页，不要试图调大 maxRows。" +
+    "执行失败会返回 error.code + verdict=FIXABLE/UNFIXABLE 与修复提示：FIXABLE 请修正 SQL 后重新调用本工具，UNFIXABLE 要换思路。" +
+    "warnings 里可能包含 JOIN 治理校验结论（与治理配置的连接键不同、或没有治理关联），那是事实提示，不是报错。" +
+    "dryRun=true 时只跑改写与 EXPLAIN（不拉数据、不落盘）。",
   input: executeSqlInput,
   mutates: true,
   handler: executeSql,
 };
+
+export { RESULT_TTL_SECONDS };

@@ -88,11 +88,24 @@ export async function buildToolContext(user: SessionUser, opts: BuildContextOpti
   // 预热 scope 表查询，减少首个工具的等待（失败不影响主流程）
   scopeRowsPromise.catch(() => undefined);
 
+  /**
+   * 观测标签（写进 query_runs.scope_key）：
+   * MCP 外部调用看令牌末 4 位、内置 Agent 看对话 id，都没有就用用户 id。
+   * 只用于事后排查「同一条令牌并发跑了几套分析」，**不参与访问判定**。
+   */
+  const scopeKey =
+    opts.credential?.kind === "pat" && opts.credential.patLast4
+      ? `pat:${opts.credential.patLast4}`
+      : opts.conversationId
+        ? `conv:${opts.conversationId}`
+        : `user:${user.id}`;
+
   return {
     user,
     origin: opts.origin,
     conversationId: opts.conversationId ?? null,
     clientInfo: opts.clientInfo ?? null,
+    scopeKey,
     accessPlan,
     driver,
     audit,

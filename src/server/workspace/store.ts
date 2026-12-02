@@ -22,7 +22,15 @@
  *
  * 设计文档：docs/multi-step-analysis-landing.md §3.3 / §4.1
  */
-import { MAX_IDENT, inferValueType, normalizeColumns, pgTypeWithPrecision, quoteIdent, type RawColumn, type ResultColumn } from "./types";
+import {
+  MAX_IDENT,
+  inferValueType,
+  normalizeColumns,
+  pgTypeWithPrecision,
+  quoteIdent,
+  type RawColumn,
+  type ResultColumn,
+} from "./types";
 import { RUNNER_STATEMENT_TIMEOUT_MS, withRunner, withWriter } from "./pool";
 
 /** 租户列的列名：RLS 策略用，永远不出现在 columns[] 里 */
@@ -199,11 +207,13 @@ export async function listCacheTables(): Promise<{ name: string; rows: number; b
  * 把驱动返回的原始列转成**可建表**的 ResultColumn。
  *
  * 三级取类型（设计文档 §3.3 A7）：
- *   1. 驱动给的类型码 → 类型名（PG oid / MySQL type code）
- *   2. 都拿不到时，用源库元数据里的 `dataType`（由调用方按列名查好后传进来）
+ *   1. 源库元数据里的 `dataType`（按列名匹配；最精确，带完整 (p,s) 与 unsigned）
+ *   2. 驱动返回的类型码已由调用方翻成类型名（PG oid / MySQL type code）
  *   3. 仍然没有 → 按样本值推断，最后兜底 TEXT
  *
- * `knowTypes` 是 `Map<列名(小写), 源库类型名>`，来自 `objects/columns` 元数据。
+ * 注意第 3 级的顺序：**元数据优先于驱动类型码**，因为驱动给的是结果列的运行期类型
+ * （`count(*)` 在 MySQL 里是 LONGLONG、在 PG 里是 int8），而元数据说的是源表**声明的**类型，
+ * 对「结果表要保存什么精度」更有意义。
  */
 export function resolveResultColumns(
   raw: RawColumn[],
@@ -214,16 +224,19 @@ export function resolveResultColumns(
   return norm.map(({ name, sourceName }) => {
     const rawCol = raw.find((c) => c.name === sourceName);
     const sample = samples.find((r) => name in r)?.[name];
-    // 1) 元数据（最精确：带完整 (p,s) 与 unsigned）
     const meta = knowTypes?.get(sourceName.toLowerCase());
-    // 2) 驱动类型码已由调用方翻成类型名放在 rawCol.type 里；若它看起来像裸数字（还没翻），跳过
+    // 驱动类型码已由调用方翻成类型名；裸数字（未翻）跳过
     const fromDriver = rawCol?.type && !/^\d+$/.test(rawCol.type) ? rawCol.type : undefined;
     const declared = meta ?? fromDriver;
-    if (declared) return { name, dataType: pgTypeWithPrecision(declared) };
-    // 3) 样本推断
+    /**
+     * 传 sample 进去：驱动给的是 `typeof` 的 `"number"` 时，只有样本能区分
+     * 整数（BIGINT）与浮点（DOUBLE PRECISION）。
+     */
+    if (declared) return { name, dataType: pgTypeWithPrecision(declared, sample) };
     return { name, dataType: inferValueType(sample) ?? "TEXT" };
   });
 }
 
 /** 导出给测试 / 调用方复用 */
 export { MAX_IDENT };
+export type { ResultColumn, RawColumn };

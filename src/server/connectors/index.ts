@@ -421,15 +421,27 @@ async function mysqlDriver(cfg: ConnectionConfig): Promise<Driver> {
 
 /* ------------------------------------------------------------------ PostgreSQL */
 
-async function postgresDriver(cfg: ConnectionConfig): Promise<Driver> {
-  const { Pool, types } = await import("pg");
-  // int8 / numeric 转字符串会破坏图表，这里统一转 number（超出安全整数时保留字符串）
+/**
+ * pg 的类型解析约定（**全局单例**，`pg.types` 是模块级对象）。
+ *
+ * int8 / numeric 默认会被解析成字符串：直接给前端会破坏图表，给模型也会让
+ * `{"cnt": "15863"}` 这种结果看起来像文本。统一转 number，超出安全整数时保留字符串。
+ *
+ * 结果工作区的连接池也要调它 —— 否则同一条查询从 `run_cache` 读回来是 `"1"`、
+ * 从源库读回来是 `1`，模型会以为类型变了。
+ */
+export function applyPgTypeParsers(types: typeof import("pg").types): void {
   types.setTypeParser(1700, (v) => (v === null ? null : Number(v)));
   types.setTypeParser(20, (v) => {
     if (v === null) return null;
     const n = Number(v);
     return Number.isSafeInteger(n) ? n : v;
   });
+}
+
+async function postgresDriver(cfg: ConnectionConfig): Promise<Driver> {
+  const { Pool, types } = await import("pg");
+  applyPgTypeParsers(types);
   const pool = new Pool({
     host: cfg.host,
     port: Number(cfg.port) || 5432,

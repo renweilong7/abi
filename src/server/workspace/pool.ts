@@ -18,7 +18,8 @@
  * `ABI_WORKSPACE_URL` 为空 → 整体禁用，所有函数返回 `{ enabled: false }`。
  * 调用方据此降级（查询照常返回、结果不落盘），而不是抛错把查询打挂。
  */
-import { Pool, type PoolClient } from "pg";
+import { Pool, types, type PoolClient } from "pg";
+import { applyPgTypeParsers } from "@/server/connectors";
 
 export type WorkspaceStatus = { enabled: boolean; reason?: string };
 
@@ -45,6 +46,8 @@ function runnerUrl(): string | undefined {
 }
 
 function makePool(conn: string, appName: string, max: number): Pool {
+  // 与源库 PG 驱动同一套 int8 / numeric 解析，保证「源库读回来」与「结果表读回来」类型一致
+  applyPgTypeParsers(types);
   return new Pool({
     connectionString: conn,
     max,

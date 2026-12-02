@@ -119,6 +119,16 @@ export type PgType =
  * **精度由 `pgTypeWithPrecision` 负责**：本函数只回答「哪一类」，因为
  * `varchar(255)` 落 TEXT 时不该带精度，只有 numeric 系才需要保留 `(p, s)`。
  */
+/**
+ * JS `typeof` 的字面量 → PG 类型。只有「整名的两个字面量」才命中，
+ * `"string"` 会被当成文本列，`"number"` 交给样本区分整数/浮点（见调用处）。
+ */
+function jsTypeOf(lower: string): PgType | null {
+  if (lower === "boolean") return "BOOLEAN";
+  if (lower === "string" || lower === "object") return lower === "string" ? "TEXT" : "JSONB";
+  return null;
+}
+
 export function mapColumnType(rawType: string | undefined | null, sample?: unknown): PgType {
   const t = stripWrappers(String(rawType ?? "").trim());
   const lower = t.toLowerCase();
@@ -142,7 +152,18 @@ export function mapColumnType(rawType: string | undefined | null, sample?: unkno
 
   /* ---- 浮点 / 定点 */
   if (/^(float|double|real|float32|float64)\b/.test(lower)) return "DOUBLE PRECISION";
-  if (/^(decimal|numeric|number|dec|fixed|money|newdecimal)\b/.test(lower)) return "NUMERIC";
+  /**
+   * ClickHouse 驱动的列元信息是 **JS `typeof` 字面量**（"number" / "string" / "boolean"），
+   * 不是数据库类型名。必须先识别它们，否则 `number` 会被下面的 Oracle `number` 分支
+   * 当成定点数 —— `SELECT 1 AS a` 就会被建成 NUMERIC（实测踩过）。
+   */
+  // `number` 本身无法区分整数与浮点：交给样本（调用方传了 sample）
+  if (lower === "number") return inferValueType(sample) ?? "NUMERIC";
+  const jsType = jsTypeOf(lower);
+  if (jsType) return jsType;
+
+  // `number` / `number(p,s)` 是 Oracle 的 NUMERIC 别名
+  if (/^(decimal|numeric|dec|fixed|money|newdecimal|number)\b/.test(lower)) return "NUMERIC";
 
   /* ---- 整型：超 64 位无符号必须走 NUMERIC 防溢出 */
   if (/^u?int(128|256)$/.test(lower)) return "NUMERIC";
@@ -170,6 +191,13 @@ export function inferValueType(v: unknown): PgType | null {
   if (v === null || v === undefined) return null;
   if (typeof v === "boolean") return "BOOLEAN";
   if (typeof v === "bigint") return "BIGINT";
+  /**
+   * 数字字符串：**不能当数字**。源库把 DECIMAL 读成字符串时（pg / mysql2 都是如此），
+   * 把 `"1.25"` 推断成 NUMERIC 会让 `SELECT 1 AS a` 这类字面量整数列也变成 NUMERIC。
+   * 这里统一按 TEXT 落地 —— 反正结果表只用来做二次计算，`CAST(x AS numeric)` 随时可加；
+   * 反过来把整列按数值落地，遇到 `"007"` 这种前导零就会丢格式。
+   */
+  if (typeof v === "string") return "TEXT";
   if (typeof v === "number") return Number.isInteger(v) ? "BIGINT" : "DOUBLE PRECISION";
   if (v instanceof Date) return "TIMESTAMPTZ";
   if (typeof v === "object") return "JSONB";
@@ -274,8 +302,8 @@ export function stripWrappers(t: string): string {
  * 为什么不直接对映射结果拼：`varchar(255)` 落成 `TEXT` 时不该带精度，
  * 只有 `numeric / decimal` 才需要保留精度，且 PG 的 NUMERIC 上限是 1000 位精度。
  */
-export function pgTypeWithPrecision(rawType: string | undefined | null): string {
-  const base = mapColumnType(rawType);
+export function pgTypeWithPrecision(rawType: string | undefined | null, sample?: unknown): string {
+  const base = mapColumnType(rawType, sample);
   if (base !== "NUMERIC") return base;
   const t = stripWrappers(String(rawType ?? ""));
   const m = /(?:decimal|numeric|number|dec|fixed)\s*\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\)/i.exec(t);

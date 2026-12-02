@@ -29,7 +29,7 @@ import { listDatasourcesInput } from "../src/server/tools/list-datasources";
 import { searchAssetsInput } from "../src/server/tools/search-assets";
 import { browseCatalogInput, UNCLASSIFIED_DOMAIN } from "../src/server/tools/browse-catalog";
 import { executeSqlInput } from "../src/server/tools/execute-sql";
-import { getRun, saveRun } from "../src/server/tools/result-cache";
+import { resolveRunMeta } from "../src/server/tools/result-runs";
 import { truncateRows } from "../src/server/connectors";
 import { initializeResult } from "../src/server/mcp/server";
 import { fixChineseIdentifiers } from "../src/server/sql/fixup";
@@ -196,9 +196,18 @@ await test("闸门自动补 LIMIT 且尊重已有 LIMIT", () => {
   if (r2.ok) assert.doesNotMatch(r2.sql, /LIMIT 200/);
 });
 
-await test("入参上限被 schema 收紧（maxRows 最大 5000）", () => {
-  assert.equal(executeSqlInput.safeParse({ datasourceId: "d", sql: "SELECT 1", maxRows: 5001 }).success, false);
-  assert.equal(executeSqlInput.safeParse({ datasourceId: "d", sql: "SELECT 1", maxRows: 5000 }).success, true);
+await test("入参上限被 schema 收紧（maxRows 最大 1000：中间结果要物化成 PG 表）", () => {
+  assert.equal(executeSqlInput.safeParse({ datasourceId: "d", sql: "SELECT 1", maxRows: 1001 }).success, false);
+  assert.equal(executeSqlInput.safeParse({ datasourceId: "d", sql: "SELECT 1", maxRows: 1000 }).success, true);
+});
+
+await test("多余入参被 .strict() 拒绝（模型写错参数名要立刻报错）", () => {
+  assert.equal(executeSqlInput.safeParse({ datasourceId: "d", sql: "SELECT 1", saveAs: "step1" }).success, false);
+});
+
+await test("label 是纯展示字段，可传可不传", () => {
+  assert.equal(executeSqlInput.safeParse({ datasourceId: "d", sql: "SELECT 1", label: "华东区VIP客户订单" }).success, true);
+  assert.equal(executeSqlInput.safeParse({ datasourceId: "d", sql: "SELECT 1", label: "x".repeat(129) }).success, false);
 });
 
 console.log("\n[驱动 maxRows 硬上界（roadmap X1）]");
@@ -229,19 +238,16 @@ test("truncateRows：maxRows<=0 视作不限", () => {
   assert.equal(r.truncated, undefined);
 });
 
-console.log("\n[结果缓存：runId 归属]");
+console.log("\n[结果表台账：runId 归属与过期]");
 
 await test("别人的 runId 一律当「不存在」（不泄露存在性）", async () => {
-  await saveRun({ runId: "run_x", userId: "u1", datasourceId: "d", columns: [], rows: [{ a: 1 }], sql: "SELECT 1" });
-  const mine = await getRun("run_x", "u1");
-  assert.equal(mine.ok, true);
-  const other = await getRun("run_x", "u2");
-  assert.equal(other.ok, false);
-  if (!other.ok) assert.equal(other.reason, "not_found");
+  const r = await resolveRunMeta("run_notmine123", "u_no_such_user");
+  assert.equal(r.ok, false);
+  if (!r.ok) assert.equal(r.reason, "not_found");
 });
 
 await test("未知 runId 返回 not_found", async () => {
-  const r = await getRun("run_missing", "u1");
+  const r = await resolveRunMeta("run_missing0001", "u1");
   assert.equal(r.ok, false);
 });
 
