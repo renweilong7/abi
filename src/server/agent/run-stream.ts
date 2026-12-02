@@ -179,7 +179,7 @@ export type TraceItem = {
  *
  * 判定依据不是「工具属于哪个模块」，而是「它在流程里起什么作用」：
  *   list_datasources 是确认环境；两个 search/get 是同一次「定位资产」；
- *   relations / join_path / probe 都是「读数之前先搞清楚字段与路径」。
+ *   relations 是「读数之前先把表与口径搞清楚」。
  */
 const TOOL_PHASE: Record<string, StepPhase> = {
   list_datasources: "env",
@@ -187,8 +187,6 @@ const TOOL_PHASE: Record<string, StepPhase> = {
   browse_catalog: "discover",
   get_table_detail: "inspect",
   get_table_relations: "inspect",
-  check_join_path: "inspect",
-  probe_column_values: "inspect",
   execute_sql: "execute",
   read_query_result: "execute",
 };
@@ -210,9 +208,7 @@ export const STEP_LABEL: Record<string, string> = {
   search_assets: "检索治理资产",
   browse_catalog: "浏览资产目录",
   get_table_detail: "读取表结构",
-  get_table_relations: "浏览关联关系",
-  check_join_path: "验证关联路径",
-  probe_column_values: "探测字段取值",
+  get_table_relations: "分析关联子图",
   execute_sql: "执行查询",
   read_query_result: "翻页读取结果",
 };
@@ -223,7 +219,7 @@ export const STEP_LABEL: Record<string, string> = {
  * search_assets 必须独立：「定位资产」是用户最关心的决策点，折叠掉就看不出 Agent 在找什么。
  * list_datasources 与 get_table_detail 等是查资料的动作，塞进所属步骤的 sideCalls 更清爽。
  */
-const STANDALONE = new Set(["search_assets", "check_join_path", "execute_sql"]);
+const STANDALONE = new Set(["search_assets", "execute_sql"]);
 
 export function isStandalone(tool: string): boolean {
   return STANDALONE.has(tool);
@@ -277,7 +273,12 @@ export function summarizeToolResult(tool: string, text: string): string {
     }
     case "get_table_relations": {
       const edges = (d.edges as unknown[] | undefined) ?? [];
-      return `${edges.length} 条关联`;
+      const tables = (d.tables as unknown[] | undefined) ?? [];
+      const comps = (d.components as { tables?: string[]; rootTable?: string }[] | undefined) ?? [];
+      const bits = [`${tables.length} 张表`, `${edges.length} 条关联`];
+      if (comps.length > 1) bits.push(`${comps.length} 个互不相连的组`);
+      else if (comps[0]?.rootTable) bits.push(`根表 ${comps[0].rootTable}`);
+      return bits.join(" · ");
     }
     case "check_join_path":
       return d.feasible ? `${((d.joinSteps as unknown[] | undefined) ?? []).length} 步 JOIN，路径可行` : `不可行：${String((d.error as { code?: string })?.code ?? "")}`;

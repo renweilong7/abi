@@ -9,6 +9,21 @@
  *
  * 安全：所有涉及的表必须在用户权限内；不执行任何 SQL，纯图算法。
  */
+
+/**
+ * ⚠️ **已取消注册（软删除，2026-12-02）**
+ *
+ * 本工具不再进入 `ALL_TOOLS`，模型看不到、也调不到它。文件**保留**以便随时恢复
+ * （在 `registry.ts` 里取消注释即可），因为它的实现本身没有问题，只是**当前架构不再需要它**：
+ *
+ * 工具当前的定位是「执行网关 + 资产检索」，而**语义护栏已经下移到 `execute_sql`**：
+ *   - JOIN 治理（`govern/join-check.ts`）：每条 SQL 都校验，不再依赖模型主动来问；
+ *   - 值探测：模型可以直接用 `execute_sql` 跑一次 `SELECT DISTINCT col ... LIMIT n`，
+ *     权限、默认筛选、脱敏都由同一条管线统一生效，不必维护第二套 SQL 生成路径。
+ *
+ * 保留文件的原因：这两套逻辑的**纯函数部分**（路径装配、扇出判定、取值探测的权限判定）
+ * 仍有单测覆盖，且是将来「JOIN 规划器 / 值字典」的现成素材。
+ */
 import { z } from "zod";
 import { db } from "@/server/db";
 import { columns as cols, objects, semanticRelations } from "@/server/db/schema";
@@ -71,7 +86,7 @@ const SUGGESTIONS: Record<string, string[]> = {
   multiple_paths: ["提供 joinHints 指定 fromTable / toTable / fromColumns / toColumns 消歧"],
   direction_violation: ["换一个「多端」事实表作为 baseTable，或确认统计粒度确实是「一对多」"],
   fanout: ["拆成两次查询分别聚合，再在结果层合并", "或改用只含一个事实表的统计口径"],
-  unreachable_table: ["用 get_table_relations 确认关联配置", "若确实无关，拆成独立查询"],
+  unreachable_table: ["用 get_table_relations(tables=[...]) 看 pairs[].hint 确认关联配置", "若确实无关，拆成独立查询"],
   not_found: ["先用 search_assets 检索表名，拿到准确的物理表名"],
 };
 
@@ -299,7 +314,7 @@ export const checkJoinPathTool = {
   name: "check_join_path",
   description:
     "验证一组表能否按治理配置的关联关系 JOIN 起来，并返回**排好序的 JOIN 步骤**（含 ON 子句、基数、lookup 自动展开列）与 fanout 警告。" +
-    "多表查询在 execute_sql 之前必须调用它：不要把 unreachable 或 direction_violation 的表硬塞进 SQL。" +
+    "把 unreachable 或 direction_violation 的表硬塞进 SQL 会得到错误结果，遇到这类结论请先调整表组合。" +
     "若有多条等长路径会返回 multiple_paths，此时用 joinHints 消歧。",
   input: checkJoinPathInput,
   handler: checkJoinPath,

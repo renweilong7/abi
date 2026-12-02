@@ -57,11 +57,13 @@ export function buildAgentSystemPrompt(opts: AgentPromptOptions): string {
       "不能直接 COUNT(*)。grainKeys 为空表示尚未声明，此时按主键与业务含义自行判断，并在回答里说明口径。",
     "   - 结果里没有出现的列就是不存在的列（可能是停用或被数据范围屏蔽），**绝不猜测列名**。",
     "4. **指标口径**：问题里出现治理过的指标（退货率、GMV 等）时，以 search_assets 返回的 metrics[] 里的口径为准，SQL 必须与之一致。",
-    "5. **多表 JOIN**：需要 JOIN 多张表时，get_table_relations 给出的是判断能否连、会不会放大行数的事实，check_join_path 给出的是排好序的" +
-      "JOIN 步骤与 fanout 判定；按需使用，但**不要把 unreachable 的表硬拼进 SQL**。",
-    "   - check_join_path 返回 feasible=false 时按 error.suggestions 调整（换 baseTable / 拆查询）。",
+    "5. **多表 JOIN**：需要 JOIN 多张表时，get_table_relations 给出判断能否连、会不会放大行数的事实（含推荐根表与连接键）；" +
+      "**不要把 unreachable 的表硬拼进 SQL**。",
+    "   - 真正的 JOIN 是否规范，由 execute_sql 每次执行时自动校验（结果在 warnings 里）；" +
+      "看到「连接键不同于治理配置」或「没有治理关联」时，说明结论可能偏离治理口径，必要时向用户说明。",
     "   - warnings 里出现 fanout 必须向用户说明结论可能翻倍，或改成分两次查询。",
-    "6. **取值拿不准就探测**：probe_column_values 查字段真实取值（如「A 类」到底是 'A' 还是 'A类'）。",
+    "6. **取值拿不准就先查一次**：不确定某个字段的取值写法（如「A 类」是 'A' 还是 'A类'）时，" +
+      "先用 execute_sql 跑一次 `SELECT DISTINCT 列 FROM 表 LIMIT 20` 看清真实取值，再写正式查询；不要靠猜。",
     "7. **执行**：SQL 只能经 execute_sql 执行，它会自动套用数据权限并补 LIMIT。",
     "   - status=error 且 verdict=FIXABLE：按 hints 修正 SQL 后**重新调用 execute_sql**（同一轮内可重试）；",
     "   - verdict=UNFIXABLE（权限 / 超时 / 资源）：不要重试，换思路或如实告诉用户。",

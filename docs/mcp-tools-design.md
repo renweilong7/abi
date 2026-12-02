@@ -89,13 +89,19 @@
 | T3 | `get_table_detail` | "这张表怎么用？" | 无 | column deny/mask |
 | T4 | ~~`get_metric_definition`~~ | 已移除：口径随 `search_assets` 的 `metrics[]` 返回 | — | — |
 | T5 | `get_table_relations` | "这张表能关联谁？" | 无 | grant 过滤 |
-| T6 | `check_join_path` | "这几张表怎么 JOIN？" | 无 | 路径合法性校验 |
-| T7 | `probe_column_values` | "这个字段都有哪些值？" | 只读 SQL | grant + scope |
+| T6 | ~~`check_join_path`~~ | 已取消注册（软删除，2026-12-02），见下方说明 | — | — |
+| T7 | ~~`probe_column_values`~~ | 已取消注册（软删除，2026-12-02），见下方说明 | — | — |
 | T8 | `execute_sql` | "执行这条查询" | 只读 SQL + 审计 | guard + scope + audit |
 | T9 | `read_query_result` | "翻页读结果" | 无 | runId 归属校验 |
+| T10 | `list_query_runs` | "我之前算过什么？" | 无 | user_id 隔离 |
 
-> **JOIN 治理校验有两道**：`check_join_path`（主动问路径，**未删除，仍保留**）与
-> `execute_sql` 的 `joinChecks`（每写一次 SQL 都自动检查，只出 warning）。后者覆盖前者测不到的子查询 / CTE / 手写 JOIN。
+**当前实际注册 8 个工具**（T1 / T2 / T2b / T3 / T5 / T8 / T9 / T10）。
+
+> **T6 / T7 软删除的决策依据**：这两个工具的作用已被现有架构吸收——`check_join_path` 的
+> 「这条 JOIN 合不合规」由 `execute_sql` 的 `joinChecks` 每次自动校验（覆盖面更大：
+> 子查询 / CTE / 手写 JOIN 都能查）；`probe_column_values` 的「这个值怎么写」直接用
+> `execute_sql` 跑一次 `SELECT DISTINCT … LIMIT n` 即可，且权限 / 默认筛选 / 脱敏走同一条管线，
+> 不需要维护第二套 SQL 生成路径。**文件保留、可实现恢复**（`registry.ts` 里取消注释即可）。
 
 ### 工具 SRP 原则
 
@@ -103,7 +109,9 @@
 
 > **一个工具 = 一个决策意图 / 一个安全边界**
 
-反例：如果把 `get_table_relations` 和 `check_join_path` 合并成一个工具，Agent 需要在"浏览邻居"和"验证路径"之间做模态切换——这会增加 prompt 复杂度和误调率。
+反例：如果把「浏览邻居」（`get_table_relations`）和「排 JOIN 步骤」（原 `check_join_path`）合并成一个工具，
+Agent 需要在两种模态之间切换——这会增加 prompt 复杂度和误调率。现在后者已取消注册：
+排 JOIN 是模型的本职工作，规范校验交给 `execute_sql` 的自动治理校验。
 
 反例：如果把 `search_assets` 按资产类型拆成 `search_tables`、`search_columns`、`search_metrics`、`search_glossary`，Agent 无法预判业务概念落在哪个注册表——需要盲猜调 4 次。
 
@@ -124,7 +132,7 @@
 - `search_assets`：**给定 query，回答「像什么」**。输出按相关度排序，带 `matchReasons`，`unmatchedTokens` 表达能力缺口。
 - `browse_catalog`：**不给 query，回答「有什么」**。输出是某个过滤范围内的**全集视图**（分页），外加各业务域的计数（数据地图）。
 
-这与 `get_table_relations`（浏览邻居）↔ `check_join_path`（验证路径）的拆分是同一个逻辑：
+这与 `get_table_relations`（浏览邻居）↔ 原 `check_join_path`（验证路径）的拆分是同一个逻辑：
 浏览负责**发现**，决策负责**验证**。
 
 不合并的另外两个理由：
@@ -878,6 +886,10 @@ type GetTableRelationsOutput = {
 
 ### T6 · `check_join_path`
 
+> ⚠️ **已取消注册（软删除，2026-12-02）**：`check_join_path` 不再出现在 `ALL_TOOLS` 里，
+> 下面保留的是历史设计，供恢复时参考。代码文件仍在（`src/server/tools/check-join-path.ts`），
+> 在 `registry.ts` 里取消注释即可恢复注册。
+
 **意图**：验证性工具——给定一组表，计算确定性 JOIN 路径并检测 fanout 风险。
 
 **输入 Schema**：
@@ -1005,6 +1017,10 @@ type CheckJoinPathOutput = {
 ---
 
 ### T7 · `probe_column_values`
+
+> ⚠️ **已取消注册（软删除，2026-12-02）**：`probe_column_values` 不再出现在 `ALL_TOOLS` 里，
+> 下面保留的是历史设计，供恢复时参考。代码文件仍在（`src/server/tools/probe-column-values.ts`），
+> 在 `registry.ts` 里取消注释即可恢复注册。
 
 **意图**：受控的值探测——Agent 需要知道某个字段的候选值来写 WHERE 条件。
 
@@ -1507,7 +1523,7 @@ type AuditEntry = {
 };
 ```
 
-`execute_sql` 和 `probe_column_values` 额外记录实际执行的 SQL。
+`execute_sql` 额外记录实际执行的 SQL。
 
 ---
 

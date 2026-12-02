@@ -50,8 +50,8 @@ test("辅助工具折进阶段，只累加 sideCalls", () => {
   const { folder, events } = makeFolder();
   folder.push({ type: "tool_start", tool: "get_table_detail", args: { tableId: "t1" } });
   folder.onToolDone("get_table_detail", true, 20, tool("get_table_detail", { name: "t1", columns: [] }));
-  folder.push({ type: "tool_start", tool: "probe_column_values", args: { tableName: "t1", columnName: "c" } });
-  folder.onToolDone("probe_column_values", true, 10, tool("probe_column_values", { columnName: "c", values: [] }));
+  folder.push({ type: "tool_start", tool: "get_table_relations", args: { tableNames: ["t1"] } });
+  folder.onToolDone("get_table_relations", true, 10, tool("get_table_relations", { tables: [], edges: [] }));
 
   const steps = events.filter((e) => e.type === "step").map((e) => (e as Extract<TaskStreamEvent, { type: "step" }>).step);
   // 只应有一条「读取结构与口径」步骤，辅助调用折叠成 ×2
@@ -70,10 +70,10 @@ test("主工具独立成行（检索 / 验证路径 / 执行）", () => {
 
 test("并行调用同一工具：两次开始与两次结束一一配对", () => {
   const { folder, events } = makeFolder();
-  folder.push({ type: "tool_start", tool: "probe_column_values", args: { columnName: "a" } });
-  folder.push({ type: "tool_start", tool: "probe_column_values", args: { columnName: "b" } });
-  folder.onToolDone("probe_column_values", true, 10, tool("probe_column_values", { columnName: "a", values: [] }));
-  folder.onToolDone("probe_column_values", true, 12, tool("probe_column_values", { columnName: "b", values: [] }));
+  folder.push({ type: "tool_start", tool: "get_table_relations", args: { tableNames: ["a"] } });
+  folder.push({ type: "tool_start", tool: "get_table_relations", args: { tableNames: ["b"] } });
+  folder.onToolDone("get_table_relations", true, 10, tool("get_table_relations", { tables: [], edges: [] }));
+  folder.onToolDone("get_table_relations", true, 12, tool("get_table_relations", { tables: [], edges: [] }));
   const steps = events.filter((e) => e.type === "step").map((e) => (e as Extract<TaskStreamEvent, { type: "step" }>).step);
   assert.equal(steps[steps.length - 1].sideCalls, 2);
 });
@@ -117,7 +117,7 @@ test("每个阶段只播报一次，且按真实流程顺序出现", () => {
     "search_assets",
     "get_table_detail",
     "get_table_detail",
-    "probe_column_values",
+    "get_table_relations",
     "execute_sql",
   ];
   for (const t of seq) {
@@ -347,9 +347,9 @@ test("工具调用：参数与返回都进轨迹（与步骤互不影响）", ()
 test("辅助工具也进轨迹（步骤会折叠，轨迹不折叠）", () => {
   const { folder, events } = makeFolder();
   // 三次查资料：步骤折叠成 1 条带 sideCalls，轨迹应有 3 条
-  for (const col of ["a", "b", "c"]) {
-    folder.push({ type: "tool_start", tool: "probe_column_values", args: { columnName: col } });
-    folder.onToolDone("probe_column_values", true, 5, tool("probe_column_values", { columnName: col, values: [] }));
+  for (const name of ["a", "b", "c"]) {
+    folder.push({ type: "tool_start", tool: "get_table_relations", args: { tableNames: [name] } });
+    folder.onToolDone("get_table_relations", true, 5, tool("get_table_relations", { tables: [], edges: [] }));
   }
   const items = lastTrace(events);
   assert.equal(items.filter((i) => i.kind === "tool").length, 3);

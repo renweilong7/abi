@@ -5,11 +5,10 @@
  *
  * 覆盖：
  *   - registry：Zod → JSON Schema（MCP 描述）、参数校验、未知入参不越界
- *   - 工具定义完整性：10 个工具齐全、描述不为空、入参 schema 可转 JSON Schema
+ *   - 工具定义完整性：8 个工具齐全、描述不为空、入参 schema 可转 JSON Schema
  *   - search_assets 的 L1 recall：给定 query，期望表出现在 TopK 的命中率（需要库里有数据才有意义）
  *   - browse_catalog：无关键词冷启动（过滤 / 分页 / 业务域计数 / 越权不外泄），是 search_assets 的**浏览模态**
  *   - execute_sql 前置管线：中文别名、方言引号、禁止 DDL、空表清单拒绝
- *   - check_join_path 的纯逻辑（失败码 → 建议映射与 fanout 判定）
  *   - 结果表台账：runId 归属校验（别人的结果一律 not_found）
  *
  * 说明：涉及数据库的用例在库为空时自动跳过（打印 SKIP），不把「没数据」当成失败。
@@ -74,8 +73,6 @@ const EXPECTED_TOOLS = [
   "browse_catalog",
   "get_table_detail",
   "get_table_relations",
-  "check_join_path",
-  "probe_column_values",
   "execute_sql",
   "read_query_result",
   "list_query_runs",
@@ -85,7 +82,7 @@ const EXPECTED_TOOLS = [
 
 console.log("\n[工具注册器]");
 
-await test("10 个工具全部注册，名称与设计文档一致", () => {
+await test("8 个工具全部注册，名称与设计文档一致", () => {
   assert.deepEqual(toolNames().sort(), [...EXPECTED_TOOLS].sort());
 });
 

@@ -175,11 +175,13 @@ export const TOOL_LABEL: Record<string, string> = {
   search_assets: "检索治理资产",
   browse_catalog: "浏览资产目录",
   get_table_detail: "读取表结构",
-  get_table_relations: "浏览关联关系",
+  get_table_relations: "分析关联子图",
+  // 已取消注册（软删除）；保留映射是为了历史对话回放时仍显示当时的工具名
   check_join_path: "验证关联路径",
   probe_column_values: "探测字段取值",
   execute_sql: "执行查询",
   read_query_result: "翻页读取结果",
+  list_query_runs: "查看历史结果",
 };
 
 export function stepLabel(step: TaskStep): string {

@@ -115,8 +115,12 @@ import { searchAssetsTool } from "./search-assets";
 import { browseCatalogTool } from "./browse-catalog";
 import { getTableDetailTool } from "./get-table-detail";
 import { getTableRelationsTool } from "./get-table-relations";
-import { checkJoinPathTool } from "./check-join-path";
-import { probeColumnValuesTool } from "./probe-column-values";
+/**
+ * 已取消注册（软删除）：文件保留，需要恢复时把下面两行连同列表里的条目一起放开。
+ * 见各文件头部「已取消注册」的说明。
+ */
+// import { checkJoinPathTool } from "./check-join-path";
+// import { probeColumnValuesTool } from "./probe-column-values";
 import { executeSqlTool } from "./execute-sql";
 import { readQueryResultTool } from "./read-query-result";
 import { listQueryRunsTool } from "./list-query-runs";
@@ -137,8 +141,8 @@ export const ALL_TOOLS: ToolDef<any, any>[] = [
   browseCatalogTool,
   getTableDetailTool,
   getTableRelationsTool,
-  checkJoinPathTool,
-  probeColumnValuesTool,
+  // checkJoinPathTool,      // 软删除：JOIN 治理已在 execute_sql 内每次校验
+  // probeColumnValuesTool,  // 软删除：值探测用 execute_sql 的 SELECT DISTINCT 即可
   executeSqlTool,
   readQueryResultTool,
   listQueryRunsTool,
