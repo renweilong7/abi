@@ -233,6 +233,8 @@ async function seedPlatform(demoTables: number, demoOrders: number) {
   // 与线上老库保持一致：执行幂等迁移
   const { migrate } = await import("../src/server/db/migrate");
   await migrate();
+  // 权限清单以 validation.ts 为唯一来源（seed 不再手抄一份，见下方 perm 的注释）
+  const { PERMISSIONS } = await import("../src/server/validation");
 
   // 库已存在：只补结构，不写演示数据。
   // 演示数据里的 id（object_id / table_id 等）每次运行都会重新生成，
@@ -252,25 +254,51 @@ async function seedPlatform(demoTables: number, demoOrders: number) {
   }
 
   const t = now();
+  /**
+   * 权限清单的唯一来源是 `validation.ts` 的 `PERMISSIONS`。
+   *
+   * 这里**不再手抄一份**：以前 seed 自己维护 `PERM`，删掉术语链路后仍留着
+   * `glossary:read/write`，同时漏掉了后来新增的 `data:export` / `settings:write` ——
+   * 于是新建的库里，管理员以外的角色（甚至在 `isAdmin` 之外的判断路径上）
+   * 会拿到一份「有一半是废键、另一半缺项」的权力清单。从定义处派生，漂移就不会再发生。
+   */
   const perm = {
     admin: "*",
     analyst: [
       "catalog:read", "catalog:write", "source:read", "scan:run",
-      "glossary:read", "glossary:write", "metric:read", "metric:write",
-      "quality:read", "quality:write",
-      "ask:use", "audit:read",
+      "metric:read", "metric:write", "quality:read", "quality:write",
+      "ask:use", "data:export", "audit:read",
     ],
-    biz: ["catalog:read", "glossary:read", "metric:read", "quality:read", "ask:use"],
-    viewer: ["catalog:read", "glossary:read", "metric:read"],
+    biz: ["catalog:read", "metric:read", "quality:read", "ask:use", "data:export"],
+    viewer: ["catalog:read", "metric:read"],
+    /**
+     * 开源版「开箱即用」用的角色：**拥有全部功能权限，且不受数据范围限制**。
+     *
+     * 为什么不是「删掉权限」：权限（行级过滤 / 列级遮蔽 / 表级白名单）是 ABI 的
+     * 安全底座，也是治理能力的来源。删掉它得到的不是「精简版」，而是
+     * 「谁都能查全库、脱敏失效」的版本 —— 出事的是使用者的数据、背锅的是平台。
+     *
+     * 正确做法是**降低配置门槛**：装在本地、库是自己的、只有自己一个人用的时候，
+     * 不该逼用户先配角色、授权、数据范围才能问第一个问题。
+     * 需要治理时，把用户换回 analyst / biz_user 即可，体系原样都在。
+     */
+    demo: Object.keys(PERMISSIONS),
   };
 
   /* 角色 */
-  const roleId = { admin: id(), analyst: id(), biz: id(), viewer: id() };
+  const roleId = { admin: id(), analyst: id(), biz: id(), viewer: id(), demo: id() };
   const roleRows = [
-    [roleId.admin, "admin", "超级管理员", "拥有全部权限，含用户、权限与模型配置", JSON.stringify(Object.keys(PERM))],
+    [roleId.admin, "admin", "超级管理员", "拥有全部权限，含用户、权限与模型配置", JSON.stringify(Object.keys(PERMISSIONS))],
     [roleId.analyst, "analyst", "数据分析师", "治理资产维护 + 智能问数，可查看全量数据", JSON.stringify(perm.analyst)],
     [roleId.biz, "biz_user", "业务用户", "面向业务人员的问数角色，受数据范围限制", JSON.stringify(perm.biz)],
     [roleId.viewer, "viewer", "只读访客", "仅浏览数据目录与指标口径", JSON.stringify(perm.viewer)],
+    [
+      roleId.demo,
+      "demo_full_access",
+      "演示·全放行",
+      "开源版开箱即用：全部功能权限、不受数据范围限制。仅适合本机单人使用，接入真实数据前请换回受控角色",
+      JSON.stringify(perm.demo),
+    ],
   ];
   for (const r of roleRows) {
     await db.execute({ sql: "INSERT INTO roles SELECT ?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM roles WHERE key = ?)", args: [r[0], r[1], r[2], r[3], r[4], 1, t, r[1]] });
@@ -291,6 +319,14 @@ async function seedPlatform(demoTables: number, demoOrders: number) {
     });
     await db.execute({ sql: "INSERT OR IGNORE INTO user_roles VALUES (?,?)", args: [uid as string, rid as string] });
   }
+  /**
+   * 给「数据分析师」再挂一个「演示·全放行」。
+   *
+   * 为什么不直接换掉原本的受限角色：演示环境的价值之一就是**同一问题对比不同权限**的结果
+   * （行级过滤、脱敏）。挂上全放行后 analyst 不再受限，但那两个受限角色（east / viewer）
+   * 与「超级管理员」都还在，对比路径不受影响；而开源用户拿到的第一个账号就该能直接问数。
+   */
+  await db.execute({ sql: "INSERT OR IGNORE INTO user_roles VALUES (?,?)", args: [analystId, roleId.demo] });
 
   /* 数据源：演示 SQLite */
   const dsId = id();
@@ -356,6 +392,15 @@ async function seedPlatform(demoTables: number, demoOrders: number) {
     [id(), "role", roleId.biz, dsId, "*", "allow", scopeEast],
     [id(), "role", roleId.biz, dsId, "dim_customer", "allow", scopeMask],
     [id(), "user", viewerId, dsId, "*", "deny", null],
+    /**
+     * 「演示·全放行」：整库放行、**不挂数据范围**（不脱敏、不过滤）。
+     *
+     * 这是开源版的开箱即用路径：装在本机、库是自己的、只有自己一个人用 ——
+     * 不该为了问第一个问题先配角色、授权、数据范围。
+     * 注意它**没有绕过**任何权限体系：仍然走 grant → 可见表 → 闸门这条线，
+     * 只是把所有表都授权了、把数据范围留空。接入真实数据时把用户换回受控角色即可。
+     */
+    [id(), "role", roleId.demo, dsId, "*", "allow", null],
   ];
   for (const g of grants) {
     await db.execute({ sql: "INSERT INTO datasource_grants VALUES (?,?,?,?,?,?,?)", args: g as never[] });
@@ -440,15 +485,20 @@ async function seedPlatform(demoTables: number, demoOrders: number) {
   for (let i = 0; i < cols.length; i++) {
     const [tbl, name, type, sem, cls, comment, pk, display] = cols[i];
     await db.execute({
-      sql: "INSERT INTO columns SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM columns WHERE object_id = ? AND name = ?)",
       // 列顺序：id, object_id, name, position, data_type, semantic_type, role, enabled,
-      //          comment, display_name, classification, is_pk, is_nullable, stats
+      //          comment, display_name, classification, is_pk, is_nullable, stats,
+      //          aliases, keywords, tags
+      // 后三列是字段级召回资产（见 docs/field-recall-assets-v2-concept.md），
+      // 演示数据不预置，全部给空数组 —— 新建库必须把 17 列都写全，
+      // 否则 `INSERT INTO columns SELECT` 会因为列数不匹配直接失败（开源用户第一次 `npm run db:seed` 就卡在这里）。
+      sql: "INSERT INTO columns SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM columns WHERE object_id = ? AND name = ?)",
       args: [
         id(), objId[tbl], name, i, type, sem,
         // 业务角色默认：数值型→指标，其余→维度
         sem === "measure" ? "metric" : "dimension",
         1, /* enabled */
         comment, display, cls, pk, name === "order_id" || name === "customer_id" ? 0 : 1, "{}",
+        "[]", "[]", "[]",
         objId[tbl], name,
       ],
     });
@@ -589,14 +639,6 @@ async function seedPlatform(demoTables: number, demoOrders: number) {
     );
   }
 }
-
-// 权限清单（与 src/server/validation.ts 保持一致）
-const PERM: Record<string, string> = {
-  "catalog:read": "", "catalog:write": "", "source:read": "", "source:write": "", "scan:run": "",
-  "glossary:read": "", "glossary:write": "", "metric:read": "", "metric:write": "",
-  "quality:read": "", "quality:write": "",
-  "ask:use": "", "user:read": "", "user:write": "", "model:write": "", "audit:read": "",
-};
 
 async function main() {
   const force = process.argv.includes("--force");

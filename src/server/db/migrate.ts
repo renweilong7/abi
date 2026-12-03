@@ -133,6 +133,10 @@ export async function migrate(): Promise<string[]> {
 
   const droppedDomain = await dropObjectsDomain();
   if (droppedDomain) applied.push(`objects.domain(已删除：业务域改由列标签推导，丢弃 ${droppedDomain} 行历史值)`);
+
+  // 角色权限对齐当前 PERMISSIONS：清掉已下线功能的废键，补给内置角色该有的新权限
+  const rolesReconciled = await reconcileRolePermissions();
+  if (rolesReconciled > 0) applied.push(`roles.permissions(对齐当前权限清单，${rolesReconciled} 个角色)`);
   return applied;
 }
 
@@ -398,4 +402,64 @@ async function makeFieldsObjectIdNullable(): Promise<boolean> {
   await client.execute("CREATE UNIQUE INDEX IF NOT EXISTS fields_uq ON fields(object_id, key) WHERE object_id IS NOT NULL");
   await client.execute("CREATE INDEX IF NOT EXISTS fields_kind_idx ON fields(kind)");
   return true;
+}
+
+/**
+ * 把已落库角色的权限清单对齐到当前代码。
+ *
+ * 为什么需要：`roles.permissions` 是**落库的 JSON 快照**，而权限清单在
+ * `validation.ts` 里随功能演进。删功能时（如原 `glossary:*` 术语链路下线）旧键会留在库里；
+ * 加功能时（如 `data:export` / `settings:write`）老库里的角色又拿不到新键。
+ * 结果是「一个角色既有一半废键、又缺一半新能力」，而 `can()` 只做包含判断，不会报错，
+ * 只表现为「某个按钮点了没反应 / 某个接口 403」，极难排查（管理员因为 `isAdmin` 短路看不出问题）。
+ *
+ * 处理方式：
+ *   - **废弃键**（不在当前 `PERMISSIONS` 里）→ 直接删除，它们已不对应任何能力；
+ *   - **新增键**（当前有、角色没有）→ 只补给「内置角色」（key 在 `BUILTIN_ROLES` 里），
+ *     且按该角色的**功能定位**增量补，而不是统一全给（否则「只读访客」会突然能改治理资产）。
+ *
+ * 幂等：没有任何变化时返回 0，不写库。
+ */
+const BUILTIN_ROLE_UPGRADES: Record<string, string[]> = {
+  // 内置角色 → 新增功能时默认应获得的权限
+  admin: [],
+  analyst: ["data:export"],
+  biz_user: ["data:export"],
+  viewer: [],
+  demo_full_access: [],
+};
+
+async function reconcileRolePermissions(): Promise<number> {
+  const { PERMISSIONS } = await import("../validation");
+  const valid = new Set(Object.keys(PERMISSIONS));
+  let changed = 0;
+
+  const rows = await client.execute("SELECT id, key, permissions FROM roles");
+  for (const row of rows.rows) {
+    const key = String(row.key);
+    const id = String(row.id);
+    let current: string[];
+    try {
+      const parsed = JSON.parse(String(row.permissions ?? "[]"));
+      if (!Array.isArray(parsed)) continue;
+      current = parsed.filter((x): x is string => typeof x === "string");
+    } catch {
+      continue;
+    }
+
+    const kept = current.filter((p) => valid.has(p));
+    const additions = (BUILTIN_ROLE_UPGRADES[key] ?? []).filter((p) => !kept.includes(p));
+    const next = [...kept, ...additions];
+
+    // 顺序无关，按集合比较，避免每次都写库
+    const same = next.length === current.length && next.every((p) => current.includes(p));
+    if (same) continue;
+
+    await client.execute({
+      sql: "UPDATE roles SET permissions = ? WHERE id = ?",
+      args: [JSON.stringify(next), id],
+    });
+    changed++;
+  }
+  return changed;
 }
