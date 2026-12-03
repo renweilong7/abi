@@ -130,8 +130,17 @@ export const objects = sqliteTable(
     rowCount: real("row_count"),
     sizeBytes: real("size_bytes"),
     sensitivity: text("sensitivity").notNull().default("internal"), // public | internal | confidential | restricted
-    /** 业务域，用于问数检索时缩小候选集 */
-    domain: text("domain").notNull().default(""),
+    /**
+     * 业务域**不在这里**（历史上有过 objects.domain，已删除）。
+     *
+     * 表级业务域只有一个来源：该表**启用列**的 `field_tags` 标签 domain 并集，
+     * 由 `govern/field-assets.ts` 的 `tableDomains()` 运行时推导（列 → 表，单向）。
+     * 任何读取「这张表属于哪个业务域」的地方都必须走这个推导，不要另找一个字段存一份。
+     *
+     * 删掉的原因：它曾是扫描期自动归类写的值（`guessDomain`），写入入口关闭后只剩残留，
+     * 而 search_assets / get_table_detail 仍在直读它，于是同一个问题下
+     * 召回工具输出「能源能耗」、浏览工具输出「公有数据」，模型收到自相矛盾的业务域。
+     */
     owner: text("owner").notNull().default(""),
     certified: integer("certified").notNull().default(0),
     popularity: integer("popularity").notNull().default(0),

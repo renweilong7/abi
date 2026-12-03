@@ -130,8 +130,76 @@ export async function migrate(): Promise<string[]> {
 
   const freed = await makeFieldsObjectIdNullable();
   if (freed) applied.push("fields.object_id(改为可空：指标不再归属单张表)");
+
+  const droppedDomain = await dropObjectsDomain();
+  if (droppedDomain) applied.push(`objects.domain(已删除：业务域改由列标签推导，丢弃 ${droppedDomain} 行历史值)`);
   return applied;
 }
+
+/**
+ * 删除 `objects.domain`（历史遗留的表级业务域）。
+ *
+ * 为什么删：它是扫描期自动归类（`guessDomain`）留下的值，写入入口关闭后只剩残留；
+ * 而 `search_assets` / `get_table_detail` 仍在直读它，于是同一张表在召回工具里是「能源能耗」、
+ * 在浏览工具里是「公有数据」。表级业务域的唯一来源改为**启用列标签的 domain 并集**
+ * （`govern/field-assets.ts` 的 `tableDomains()`），不再需要一个列来存第二份。
+ *
+ * 幂等：列已不存在时直接返回 0。
+ * 数据后果：丢弃有值的历史行（本库 25 行「能源能耗 / 设备物联」等）——这些域在 `field_tags`
+ * 里没有对应标签，本来就只作只读展示，不参与任何召回。
+ */
+async function dropObjectsDomain(): Promise<number> {
+  const info = await client.execute("PRAGMA table_info(objects)");
+  const has = info.rows.some((r) => String(r.name) === "domain");
+  if (!has) return 0;
+
+  // SQLite 3.35+ 支持 DROP COLUMN。objects.domain 没被任何索引引用，可以直接删。
+  // 更老的引擎（理论上不会出现）退化成重建表：把除 domain 之外的列拷过去。
+  const version = await client.execute("SELECT sqlite_version() AS v");
+  const [major, minor] = String(version.rows[0]?.v ?? "0.0").split(".").map(Number);
+  const supportsDrop = major > 3 || (major === 3 && minor >= 35);
+
+  const discarded = await client.execute("SELECT count(*) AS n FROM objects WHERE domain != ''");
+  const rows = Number(discarded.rows[0]?.n ?? 0);
+
+  if (supportsDrop) {
+    await client.execute("ALTER TABLE objects DROP COLUMN domain");
+  } else {
+    const keep = (info.rows.map((r) => String(r.name)) as string[]).filter((n) => n !== "domain");
+    const cols = keep.join(", ");
+    await client.execute("ALTER TABLE objects RENAME TO objects_old");
+    await client.execute(OBJECTS_DDL_WITHOUT_DOMAIN);
+    await client.execute(`INSERT INTO objects (${cols}) SELECT ${cols} FROM objects_old`);
+    await client.execute("DROP TABLE objects_old");
+    await client.execute("CREATE UNIQUE INDEX IF NOT EXISTS objects_uq ON objects(datasource_id, schema_name, name)");
+  }
+  return rows;
+}
+
+/** 老引擎兜底用的 objects 建表语句（与 ddl.ts 保持一致，不含 domain） */
+const OBJECTS_DDL_WITHOUT_DOMAIN = `CREATE TABLE objects (
+  id TEXT PRIMARY KEY,
+  datasource_id TEXT NOT NULL,
+  schema_name TEXT NOT NULL,
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'table',
+  comment TEXT NOT NULL DEFAULT '',
+  display_name TEXT NOT NULL DEFAULT '',
+  description TEXT NOT NULL DEFAULT '',
+  row_count REAL,
+  size_bytes REAL,
+  sensitivity TEXT NOT NULL DEFAULT 'internal',
+  owner TEXT NOT NULL DEFAULT '',
+  certified INTEGER NOT NULL DEFAULT 0,
+  popularity INTEGER NOT NULL DEFAULT 0,
+  last_synced_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  synced_comment TEXT NOT NULL DEFAULT '',
+  time_dimension TEXT NOT NULL DEFAULT '',
+  default_filter TEXT NOT NULL DEFAULT '[]',
+  grain TEXT NOT NULL DEFAULT '[]',
+  grain_note TEXT NOT NULL DEFAULT '',
+  missing INTEGER NOT NULL DEFAULT 0
+)`;
 
 /**
  * 字段标签词表的基线：只建**词表本身**，不往任何列回填。

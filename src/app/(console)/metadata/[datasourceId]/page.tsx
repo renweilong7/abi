@@ -140,7 +140,6 @@ export default async function Page({
           // 表级默认筛选：下游使用这张表时必须带上的条件
           defaultFilter: normalizeDefaultFilter(o.defaultFilter),
           domains,
-          historicalDomain: o.domain,
           inSemanticLayer: Boolean(sem),
           showColumnsCount: tc.showColumns?.length ?? 0,
           columns: objCols.map((c) => ({

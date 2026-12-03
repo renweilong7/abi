@@ -19,6 +19,7 @@ import { loadFieldsOfTables, type Field } from "@/server/fields/store";
 import { loadVisibleScope } from "./access-scope";
 import { buildLexicon, matchLexicon, significantTokens, splitQuestion, type LexiconEntry, type LexiconHit } from "@/server/search/lexicon";
 import { columnRuleAction } from "./policy";
+import { tableDomains } from "@/server/govern/field-assets";
 import type { ColumnRule } from "@/server/db/schema";
 import type { MatchReason, ToolContext } from "./context";
 
@@ -42,7 +43,12 @@ export type SearchAssetsOutput = {
     domain: string;
     certified: boolean;
     matchReasons: MatchReason[];
-    /** 该表下匹配到的字段摘要（最多 5 个），帮 Agent 判断是不是目标表 */
+    /**
+     * 该表下匹配到的字段摘要（最多 5 个），帮 Agent 判断是不是目标表。
+     * 每列的 matchReasons 会带上命中依据（字段名 / 别名 / 关键词 / **标签** / 注释 / 样例值）——
+     * 标签命中尤其重要：它表示「这一列属于某个业务主题」（如边界信息），
+     * 是判断「这个业务概念由哪几张表共同构成」的直接证据。
+     */
     matchedColumns: {
       name: string;
       displayName: string;
@@ -50,9 +56,9 @@ export type SearchAssetsOutput = {
       role: string;
       matchReasons: MatchReason[];
     }[];
-    /** 综合相关性分数（0~1，按本次结果的最高分归一） */
+    /** **相对分**：本次最高分 = 1，其余按比例折算。只用于横向比较候选之间的差距 */
     score: number;
-    /** 未归一的原始分，便于 Agent 判断强弱差异 */
+    /** **绝对分**（真实打分值）。判断「这组候选是否真的相关」看它，不要看 score */
     rawScore: number;
   }[];
   /**
@@ -120,8 +126,11 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
   /** 字段 id → 字段（含原生），用于解析指标的输入来自哪张表 */
   const fieldById = new Map(allFieldList.map((f) => [f.id, f]));
 
-  const tagRows = await db.select().from(fieldTags);
-  const tagMap = new Map(tagRows.filter((t) => t.enabled === 1).map((t) => [t.key, t]));
+  /** 标签词表（FieldTag 形状，与 tableDomains / browse_catalog 共用）；下面按 raw 行取也用它 */
+  const tagList = await db.select().from(fieldTags).then((rows) =>
+    rows.map((t) => ({ id: t.id, key: t.key, name: t.name, domain: t.domain, enabled: t.enabled === 1 })),
+  );
+  const tagMap = new Map(tagList.filter((t) => t.enabled).map((t) => [t.key, t]));
 
   /* ---------------------------------------------------------------- 列级权限 */
 
@@ -308,7 +317,17 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
     for (const h of colHits.get(c.id) ?? []) {
       const w = h.entry.weight * h.strength;
       if (h.entry.kind === "tag") {
+        /**
+         * 标签只**加分**、不按逐字累加（封顶 TAG_BONUS_CAP），但**必须留下命中原因**。
+         *
+         * 旧实现这里 `continue` 掉了，于是「标签命中」这一路只加分数、不产出 reason：
+         * 列分 0.4 是真的，`matchedColumns[].matchReasons` 却是空数组。
+         * 模型看到的就是「这几个列莫名其妙有分、却说不清为什么相关」——
+         * 而标签恰恰是治理人员给的业务主题结论（如「边界信息」挂在新能源出力 / 联络线计划的关键列上），
+         * 是判断「该拉哪几张表」的唯一依据。证据不能被计分规则吞掉。
+         */
         tagBonus = Math.min(tagBonus + w, TAG_BONUS_CAP);
+        reasons.push(toReason(h));
         continue;
       }
       score += w;
@@ -376,6 +395,21 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
     return { o, score: Number(score.toFixed(3)), reasons, matched };
   });
 
+  /**
+   * 表级业务域（列 → 表单向推导），与 `browse_catalog` 共用 `tableDomains` 一份实现。
+   *
+   * 这里**不再读 objects.domain**（该列已删除）：它曾是扫描期的自动归类值，
+   * 与列标签推导出的域可能完全不同（同一张表召回工具说「能源能耗」、浏览工具说「公有数据」），
+   * 模型据此判断该查哪张表时会被误导。
+   */
+  const domainsOf = new Map<string, string[]>();
+  for (const o of visible) {
+    const cols = enabledCols
+      .filter((c) => c.objectId === o.id)
+      .map((c) => ({ enabled: true, tags: parseJson<string[]>(c.tags, []) }));
+    domainsOf.set(o.id, tableDomains(cols, tagMap));
+  }
+
   const maxTableScore = Math.max(0, ...tableScored.map((t) => t.score));
   const tables = tableScored
     .filter((t) => t.score > 0)
@@ -388,7 +422,8 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
       name: t.o.name,
       displayName: t.o.displayName || t.o.name,
       description: t.o.description || t.o.comment,
-      domain: t.o.domain,
+      /** 推导出的首个业务域；空串 = 未分类（与 browse_catalog 的 domain 字段同口径） */
+      domain: (domainsOf.get(t.o.id) ?? [])[0] ?? "",
       certified: t.o.certified === 1,
       matchReasons: dedupeReasons(t.reasons),
       matchedColumns: t.matched.slice(0, 5).map((x) => ({
@@ -398,8 +433,17 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
         role: x.col.role,
         matchReasons: dedupeReasons(columnReasons.get(x.col.id) ?? []),
       })),
-      // 归一化到 0~1：Agent 看分数就知道「这张表和第一名差多少」
+      /**
+       * **相对分**：本次结果里最高分记为 1，其余按比例折算。
+       * 用来回答「这张表和第一名差多少」，**不是**「这条命中得多好」——
+       * 题库里最高的那条永远是 1，哪怕它本身只命中了一个弱信号。
+       */
       score: maxTableScore > 0 ? Number((t.score / maxTableScore).toFixed(3)) : 0,
+      /**
+       * **绝对分**：真实打分值（表名/别名/标签/注释等权重之和，未做任何缩放）。
+       * 判断「这组候选到底靠不靠谱」看它：rawScore 都很低（如 < 0.5）说明库里可能没有对应资产，
+       * 此时应如实告诉用户能力缺口，而不是挑第一名硬查。
+       */
       rawScore: t.score,
     }));
 
@@ -518,6 +562,10 @@ export const searchAssetsTool = {
   description:
     "统一的语义搜索：把业务概念（如「退货率」「客户名」「本月 GMV」）映射到治理资产，一次返回 表 / 指标 / 业务术语 三类候选，每条都带 matchReasons 说明命中原因。" +
     "返回的 tables[] 只是候选索引（不含字段与默认筛选）；metrics[] 里已带指标口径，可直接据此写 SQL。" +
+    "tables[].score 是**相对分**（本次最高分记为 1），只能用来比较候选之间的差距；" +
+    "判断相关性看 tables[].rawScore（绝对分）。" +
+    "matchedColumns[].matchReasons 是列级命中依据（含标签命中）——用户问的是业务概念时，" +
+    "**同时命中同一标签的多张表通常共同构成这个概念**，应当一起纳入，而不是只挑表名字面最像的那一张。" +
     "不要用它猜数据：分数为 0 的资产不会返回，unmatchedTokens 表示库里没有对应资产。",
   input: searchAssetsInput,
   handler: searchAssets,

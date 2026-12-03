@@ -50,8 +50,8 @@ export type TableNode = {
   grain: string[];
   /** 业务粒度的补充说明（如「只保留每个客户每天的首次访问」） */
   grainNote: string;
+  /** 业务域：由启用列的标签单向推导（只读），空数组 = 未标注 */
   domains: string[];
-  historicalDomain: string;
   inSemanticLayer: boolean;
   showColumnsCount: number;
   /** 表级默认筛选：下游使用该表时强制带上的条件（AND / OR / NOT + 括号） */

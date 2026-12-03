@@ -362,12 +362,14 @@ async function seedPlatform(demoTables: number, demoOrders: number) {
   }
 
   /* 数据目录（模拟一次扫描的结果，真实环境由「扫描」生成） */
+  // 表级业务域不再存在（objects.domain 已删）：演示库也不写 domain，
+  // 由字段标签推导（见 src/server/govern/field-assets.ts 的 tableDomains）。
   const tables = [
-    ["fact_orders", "订单事实表", "每一笔销售订单明细", "销售交易", "internal", 1, demoOrders],
-    ["dim_customer", "客户维度表", "客户主数据，含联系方式（敏感）", "客户主数据", "confidential", 1, 120],
-    ["dim_product", "商品维度表", "商品与价格", "商品主数据", "internal", 1, 10],
-    ["dim_region", "区域维度表", "大区与省份", "客户主数据", "public", 0, 10],
-    ["fact_visits", "访问行为事实表", "客户访问与浏览行为", "行为分析", "internal", 0, 6000],
+    ["fact_orders", "订单事实表", "每一笔销售订单明细", "internal", 1, demoOrders],
+    ["dim_customer", "客户维度表", "客户主数据，含联系方式（敏感）", "confidential", 1, 120],
+    ["dim_product", "商品维度表", "商品与价格", "internal", 1, 10],
+    ["dim_region", "区域维度表", "大区与省份", "public", 0, 10],
+    ["fact_visits", "访问行为事实表", "客户访问与浏览行为", "internal", 0, 6000],
   ];
   const objId: Record<string, string> = {};
   /** 演示表的时间维度：直接在数据目录上配置 */
@@ -383,15 +385,15 @@ async function seedPlatform(demoTables: number, demoOrders: number) {
     dim_region: ["region_id"],
     fact_visits: ["visit_id"],
   };
-  for (const [name, display, comment, domain, sens, cert, rows] of tables) {
+  for (const [name, display, comment, sens, cert, rows] of tables) {
     const oid = id();
     objId[name as string] = oid;
     await db.execute({
-      sql: "INSERT INTO objects VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-      // 列顺序见 src/server/db/ddl.ts 的 objects 表定义（含 synced_comment / time_dimension / grain / grain_note）
+      // 显式列名：objects 的列顺序不再与这里的位置绑定（domain 已删除）
+      sql: "INSERT INTO objects (id,datasource_id,schema_name,name,kind,comment,display_name,description,row_count,size_bytes,sensitivity,owner,certified,popularity,last_synced_at,synced_comment,time_dimension,grain,grain_note,missing) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
       args: [
         oid, dsId, "main", name as string, "table", comment as string, display as string,
-        comment as string, rows as number, 0, sens as string, domain as string, "", cert as number, 0,
+        comment as string, rows as number, 0, sens as string, "", cert as number, 0,
         t, /* last_synced_at */
         comment as string, /* synced_comment */
         timeDim[name as string] ?? "", /* time_dimension */

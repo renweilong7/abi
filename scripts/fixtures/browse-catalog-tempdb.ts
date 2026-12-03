@@ -11,7 +11,7 @@
  * 数据（全部为虚构）：
  *   数据源 ds_trade（sales 库）/ ds_hr（hr 库）
  *   表     fact_orders「销售交易」认证 / fact_returns「销售交易」/ dim_emp「人力资源」
- *           legacy_sales：objects.domain='销售交易' 但字段没标签 → 只能算未分类
+ *           legacy_sales：字段没标签 → 只能算未分类（表级再也没有 domain 可兜底）
  *   指标  退款金额 / GMV / 员工数（员工数在常模里但表对分析师不可见）
  *   术语  GMV（已审核）/ 履约（草稿）
  *   授权  列标签 domain:finance 已停用 → 打了它的表不算「财务结算」
@@ -28,14 +28,15 @@ const DB = [
   ["ds_trade", "sales", "clickhouse", "ok"],
   ["ds_hr", "hr", "sqlite", "ok"],
 ];
+// 注意：objects 里**没有** domain 列（表级业务域只由列标签推导）
 const OBJ = [
-  ["obj_orders", "ds_trade", "main", "fact_orders", "订单事实表", "每笔订单", "销售交易", 1],
-  ["obj_returns", "ds_trade", "main", "fact_returns", "退货事实表", "每笔退货", "销售交易", 0],
-  ["obj_emp", "ds_hr", "main", "dim_emp", "员工维度表", "员工主数据", "人力资源", 0],
-  // 历史值：字段没有标签，因此不应被当成「销售交易」
-  ["obj_legacy", "ds_trade", "main", "legacy_sales", "旧销售表", "", "销售交易", 0],
+  ["obj_orders", "ds_trade", "main", "fact_orders", "订单事实表", "每笔订单", 1],
+  ["obj_returns", "ds_trade", "main", "fact_returns", "退货事实表", "每笔退货", 0],
+  ["obj_emp", "ds_hr", "main", "dim_emp", "员工维度表", "员工主数据", 0],
+  // 字段没有标签 → 未分类
+  ["obj_legacy", "ds_trade", "main", "legacy_sales", "旧销售表", "", 0],
   // 打了已停用的标签，不应被当成「财务结算」
-  ["obj_fee", "ds_trade", "main", "fact_fee", "费用表", "费用", "", 0],
+  ["obj_fee", "ds_trade", "main", "fact_fee", "费用表", "费用", 0],
 ];
 const COL = [
   ["col_o_amt", "obj_orders", "amount", "ordertrade"],
@@ -68,10 +69,10 @@ async function main() {
   for (const [id, name, type, status] of DB) {
     await ins("INSERT INTO datasources (id,name,type,status) VALUES (?,?,?,?)", [id, name, type, status]);
   }
-  for (const [id, ds, schema, name, display, desc, historicDomain, cert] of OBJ) {
+  for (const [id, ds, schema, name, display, desc, cert] of OBJ) {
     await ins(
-      "INSERT INTO objects (id,datasource_id,schema_name,name,display_name,description,domain,certified) VALUES (?,?,?,?,?,?,?,?)",
-      [id, ds, schema, name, display, desc, historicDomain, cert],
+      "INSERT INTO objects (id,datasource_id,schema_name,name,display_name,description,certified) VALUES (?,?,?,?,?,?,?)",
+      [id, ds, schema, name, display, desc, cert],
     );
   }
   for (const [id, obj, name, tag] of COL) {
@@ -141,17 +142,21 @@ async function main() {
   const dmap = Object.fromEntries(map.domains.map((d) => [d.domain, d.count]));
   eq(dmap["销售交易"], 2, "fact_orders + fact_returns 应属于销售交易");
   eq(dmap["人力资源"], 1, "dim_emp 应属于人力资源");
-  eq(dmap["(未分类)"], 2, "legacy_sales（历史 domain 无标签）与 fact_fee（标签停用）应为未分类");
+  eq(dmap["(未分类)"], 2, "legacy_sales（无标签）与 fact_fee（标签停用）应为未分类");
   eq(dmap["财务结算"], undefined, "停用的标签不应产生业务域");
 
   const historyOnly = await run(adminCtx, { assetType: "table", domain: "销售交易" });
   const names = historyOnly.items.map((i) => i.name).sort();
-  eq(names, ["fact_orders", "fact_returns"], "历史 objects.domain 不应被当成业务域（不应召回 legacy_sales）");
+  eq(names, ["fact_orders", "fact_returns"], "无标签的 legacy_sales 不应被召回");
   eq(historyOnly.items[0].certified, true, "认证的表应排在前面");
   eq(historyOnly.items[0].name, "fact_orders", "销售交易域里只有 fact_orders 已认证");
 
   const unc = await run(adminCtx, { assetType: "table", domain: "(未分类)" });
   eq(unc.items.map((i) => i.name).sort(), ["fact_fee", "legacy_sales"], "(未分类) 过滤应精确命中无标签的表");
+
+  /* ---- 1b) 表级不再有 domain 列：唯一来源是列标签 ---- */
+  const info = await client.execute("PRAGMA table_info(objects)");
+  if (info.rows.some((r) => String(r.name) === "domain")) fail("objects 表不该再有 domain 列");
 
   /* ---- 2) 指标按涉及的表归属，且尊重权限 ---- */
   const metrics = await run(adminCtx, { assetType: "metric" });

@@ -19,6 +19,7 @@ import { can, getSessionUser } from "@/server/auth";
 import { PageHeader, StatCard, ProgressBar } from "@/components/ui/primitives";
 import { formatNumber, formatRelative } from "@/lib/utils";
 import { accessPlanFor, tableAllowed } from "@/server/policy/access";
+import { domainSummaryForMany } from "@/server/govern/field-assets";
 
 export const dynamic = "force-dynamic";
 
@@ -38,6 +39,9 @@ export default async function OverviewPage() {
       db.select({ c: sql<number>`count(*)` }).from(semanticTables),
       db.select().from(objects).where(eq(objects.missing, 0)).orderBy(desc(objects.popularity), desc(objects.certified)).limit(6),
     ]);
+
+  // 最近治理表 → 业务域：与 browse_catalog / 数据中心同口径（由列标签单向推导）
+  const recentDomains = await domainSummaryForMany(recentObj.map((o) => o.id));
 
   // 数据范围可视化：统计当前用户可见表数
   let visible = 0;
@@ -245,7 +249,7 @@ export default async function OverviewPage() {
                         {o.schemaName}.{o.name}
                       </p>
                     </td>
-                    <td className="text-slate-500">{o.domain || "—"}</td>
+                    <td className="text-slate-500">{recentDomains.get(o.id)?.join("、") || "—"}</td>
                     <td className="num text-right">{formatNumber(o.rowCount)}</td>
                     <td className="num text-right">{o.popularity}</td>
                     <td>{o.certified === 1 ? <span className="badge-amber">已认证</span> : <span className="badge-slate">普通</span>}</td>

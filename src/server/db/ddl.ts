@@ -86,7 +86,6 @@ export const DDL: string[] = [
     row_count REAL,
     size_bytes REAL,
     sensitivity TEXT NOT NULL DEFAULT 'internal',
-    domain TEXT NOT NULL DEFAULT '',
     owner TEXT NOT NULL DEFAULT '',
     certified INTEGER NOT NULL DEFAULT 0,
     popularity INTEGER NOT NULL DEFAULT 0,

@@ -160,12 +160,6 @@ export function TablePanels({
             <span className="text-[12px] text-slate-400">未标注——给字段打标签后自动推导</span>
           )}
         </div>
-        {table.historicalDomain && (
-          <p className="mt-2 flex items-center gap-1.5 text-[11.5px] text-slate-400">
-            历史值：{table.historicalDomain}
-            <span className="badge-slate">只读·不参与召回</span>
-          </p>
-        )}
         <p className="mt-2 text-[11.5px] text-slate-400">
           已打标签的字段：{table.columns.filter((c) => c.tags.length).length} / {table.columns.length}
         </p>

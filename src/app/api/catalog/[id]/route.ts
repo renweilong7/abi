@@ -13,6 +13,7 @@ import { checkPredicates, conditionTreeSql, groupSize, parseConditionTree, type 
 import { logAudit } from "@/server/audit";
 import { classifyColumn, guessColumnRole, guessSemanticType } from "@/server/govern/profile";
 import { GRAIN_NOTE_MAX_LEN, formatGrainKeys, parseGrainKeys, serializeGrainKeys, validateGrainKeys } from "@/server/govern/grain";
+import { domainSummaryFor } from "@/server/govern/field-assets";
 
 /** 表详情 + 字段 + 关联治理资产 + 样例数据 */
 export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
@@ -89,7 +90,8 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
         displayName: obj.displayName,
         comment: obj.comment,
         description: obj.description,
-        domain: obj.domain,
+        /** 业务域：由列标签单向推导（与 browse_catalog / 元数据页同口径） */
+        domains: (await domainSummaryFor(obj.id)).domains,
         owner: obj.owner,
         sensitivity: obj.sensitivity,
         certified: obj.certified === 1,

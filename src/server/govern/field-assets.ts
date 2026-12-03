@@ -8,12 +8,13 @@
  *   标签 tag      — 字段的**业务域归属**，取值来自受控词表 `field_tags`。
  *
  * 继承方向（硬约束）：**只能 列 → 表，不能 表 → 列。**
- *   - 列标签只由人工维护，不从 `objects.domain` 继承、不做任何回填、不自动生成；
+ *   - 列标签只由人工维护，不做任何回填、不自动生成；
  *   - 表级业务域 = 该表**启用列**的标签 domain 并集，运行时推导、只读；
- *   - `objects.domain` 已关闭写入口，仅作历史值只读展示，不参与召回。
+ *   - 表级不另存业务域：历史字段 `objects.domain` 已删除（见 db/migrate.ts 的 dropObjectsDomain），
+ *     所有读取方统一走本文件的 `tableDomains()`。
  */
 import { db } from "@/server/db";
-import { columns, fieldTags, objects } from "@/server/db/schema";
+import { columns, fieldTags } from "@/server/db/schema";
 import { and, eq } from "drizzle-orm";
 import { parseJson } from "@/lib/utils";
 
@@ -125,17 +126,13 @@ export async function loadTableFieldAssets(objectId: string) {
 
 /**
  * 派生某张表的业务域摘要（列表页 / 详情页共用）。
- * 注意：这是**只读派生**，任何写操作都不得反向修改列标签或 `objects.domain`。
+ * 注意：这是**只读派生**（列 → 表单向），任何写操作都不得反向修改列标签。
  */
-export async function domainSummaryFor(objectId: string): Promise<{ domains: string[]; historicalDomain: string }> {
-  const [obj] = await db.select().from(objects).where(eq(objects.id, objectId)).limit(1);
+export async function domainSummaryFor(objectId: string): Promise<{ domains: string[] }> {
   const cols = await loadTableFieldAssets(objectId);
   const list = await loadFieldTags();
   const tagMap = new Map(list.map((t) => [t.key, t]));
-  return {
-    domains: tableDomains(cols, tagMap),
-    historicalDomain: obj?.domain ?? "",
-  };
+  return { domains: tableDomains(cols, tagMap) };
 }
 
 /** 批量派生多张表的业务域（列表页用，避免 N+1 查询） */

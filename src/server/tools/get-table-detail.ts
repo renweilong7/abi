@@ -17,6 +17,7 @@ import { parseJson } from "@/lib/utils";
 import { tableAllowed } from "@/server/policy/access";
 import { normalizeDefaultFilter } from "@/server/govern/default-filter";
 import { describeGrain } from "@/server/govern/grain";
+import { loadFieldTags, tableDomains } from "@/server/govern/field-assets";
 import { conditionTreeSql, leavesOf, type PredicateGroup } from "@/server/govern/predicate";
 import type { Dialect } from "@/server/connectors";
 import { columnRuleAction, flatRules } from "./policy";
@@ -41,7 +42,19 @@ export type GetTableDetailOutput = {
   displayName: string;
   description: string;
   kind: "table" | "view" | "materialized_view";
-  domain: string;
+  /**
+   * 表级业务域列表（由**启用列的标签**单向推导，与 search_assets / browse_catalog 同口径）。
+   * 空数组 = 未分类。这里不再是单个字符串：一张表可以同时属于多个业务域。
+   */
+  domains: string[];
+  /**
+   * 挂在**本表字段上**的标签（去重）。
+   *
+   * 为什么必须给：标签是「这列属于哪个业务主题」的治理结论（例如「边界信息」挂在
+   * 新能源出力 / 联络线计划的关键列上）。召回时标签既是打分依据也是判断"该拉哪几张表"的唯一证据，
+   * 只在 search_assets 里有、详情里没有，模型做表选择时就看不到它。
+   */
+  tags: { key: string; name: string; domain: string; columns: string[] }[];
   certified: boolean;
   /** 时间维度字段名（为空表示未配置） */
   timeDimension: string;
@@ -175,6 +188,27 @@ export async function getTableDetail(input: GetTableDetailInput, ctx: ToolContex
     sql: conditionTreeSql({ items: [p] }, "", true, dialect),
   }));
 
+  /* 业务域与表级标签：唯一来源是**启用列的标签**（列 → 表单向推导） */
+  const tagList = await loadFieldTags();
+  const tagMap = new Map(tagList.map((t) => [t.key, t]));
+  const enabledTagged = allCols
+    .filter((c) => c.enabled === 1)
+    .map((c) => ({ enabled: true, tags: parseJson<string[]>(c.tags, []) }));
+  const domains = tableDomains(enabledTagged, tagMap);
+
+  /** key → { 标签定义, 挂了它的列名 }，只保留仍在词表里且启用的标签 */
+  const tagIndex = new Map<string, { key: string; name: string; domain: string; columns: string[] }>();
+  for (const c of allCols) {
+    if (c.enabled !== 1) continue;
+    for (const key of parseJson<string[]>(c.tags, [])) {
+      const t = tagMap.get(key);
+      if (!t) continue;
+      const entry = tagIndex.get(key) ?? { key, name: t.name, domain: t.domain, columns: [] };
+      entry.columns.push(c.name);
+      tagIndex.set(key, entry);
+    }
+  }
+
   return {
     objectId: obj.id,
     datasourceId: obj.datasourceId,
@@ -183,7 +217,8 @@ export async function getTableDetail(input: GetTableDetailInput, ctx: ToolContex
     displayName: obj.displayName || obj.name,
     description: obj.description || obj.comment,
     kind: (obj.kind as "table" | "view" | "materialized_view") ?? "table",
-    domain: obj.domain,
+    domains,
+    tags: [...tagIndex.values()].sort((a, b) => a.key.localeCompare(b.key)),
     certified: obj.certified === 1,
     timeDimension,
     grainKeys,

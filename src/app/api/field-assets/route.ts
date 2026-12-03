@@ -18,7 +18,8 @@ import { aliasConflicts, cleanWords, keywordSpread, loadFieldTags, loadTableFiel
  *   POST /api/field-assets   { action: "update_tag", ... }         修改标签
  *   POST /api/field-assets   { action: "delete_tag", id }          删除标签（同时从所有列移除）
  *
- * 硬约束：表级业务域只由列标签**单向推导**，任何写操作都不回写 objects.domain、也不反向改列。
+ * 硬约束：表级业务域只由列标签**单向推导**（列 → 表），任何写操作都不反向改列。
+ * 表级不存业务域（历史字段 objects.domain 已删除），见 db/migrate.ts 的 dropObjectsDomain。
  */
 export async function GET(req: NextRequest) {
   return handle(async () => {
