@@ -67,7 +67,14 @@ export type RunTaskResult = {
  */
 export async function runTask(params: RunTaskParams): Promise<RunTaskResult> {
   const startedAt = Date.now();
-  const folder = new TaskFolder(params.emit, params.user.id);
+  /**
+   * 折叠器与本轮的耗时共用同一个开始时刻。
+   *
+   * 不传的话折叠器会用「构造它的时刻」当零点，首条模型 span 的 startMs 就只剩
+   * 注册 + 读历史那几十毫秒（时间轴上模型块贴在 0 处），前端「最近轨迹」还会先显示
+   * 一条 0ms 的模型调用再被改掉。
+   */
+  const folder = new TaskFolder(params.emit, params.user.id, startedAt);
   /**
    * 登记「这一轮正在跑」+ 本轮的累积快照。
    *
@@ -116,17 +123,23 @@ export async function runTask(params: RunTaskParams): Promise<RunTaskResult> {
     folder.settle();
     folder.settleTrace();
     folder.finalize(outcome);
+    /**
+     * 耗时取「本轮总时长」而不是 `run.durationMs`（= runAgent 内部计时，从解析模型配置之后
+     * 才起算）：后者只覆盖 Agent 主体，注册、读历史、取数据源都在外面。
+     * 前端结束瞬间把秒表从本地时钟切成 durationMs，两者基准不一致会看到时间倒退。
+     */
+    const durationMs = Date.now() - startedAt;
     turnState.finish = {
       status,
       steps: folder.snapshot.steps,
       phases: folder.snapshot.phases,
       outcome,
       trace: folder.trace,
-      durationMs: run.durationMs,
+      durationMs,
     };
     finished = true;
-    params.emit({ type: "done", status, taskId: params.taskId, durationMs: run.durationMs });
-    return { status, outcome, trace: folder.trace, durationMs: run.durationMs };
+    params.emit({ type: "done", status, taskId: params.taskId, durationMs });
+    return { status, outcome, trace: folder.trace, durationMs };
   } catch (e) {
     const message = (e as Error)?.message ?? "任务执行失败";
     const durationMs = Date.now() - startedAt;

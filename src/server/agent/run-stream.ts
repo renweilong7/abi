@@ -220,7 +220,7 @@ export type TaskStreamEvent =
   /**
    * 新增 / 更新一个执行步骤。
    *
-   * `elapsedMs` 是**相对任务开始**的毫秒数：前端据此画「这一步已经跑了多久」，
+   * `elapsedMs` 是**相对本轮开始**的毫秒数：前端据此画「这一步已经跑了多久」，
    * 不用自己猜时间基准（多端时钟不同步时也不会跑偏）。
    */
   | { type: "step"; step: TaskStep; elapsedMs: number }
@@ -279,7 +279,7 @@ export type TaskStreamEvent =
  *   - thought 阶段小结（代码插入的「正在定位资产」这类说明）
  *   - error   过程中的错误
  *
- * `startMs` / `durationMs` 都相对任务开始，前端据此画泳道时间轴。
+ * `startMs` / `durationMs` 都相对**本轮开始**，前端据此画泳道时间轴。
  */
 export type TraceItem = {
   id: string;
@@ -479,6 +479,15 @@ export class TaskFolder {
   /* ---- 轨迹：模型与工具调用的完整记录 ---- */
   private traceItems: TraceItem[] = [];
   private traceSeq = 0;
+  /**
+   * 模型调用序号。
+   *
+   * 用折叠器自己计数，不用 `llm_start.index`：那个序号由 SDK 每一轮从 1 重新计，
+   * 而多轮会话里历史会被重放（见 sdk.ts 的 withHistory），重放出来的模型调用也会
+   * 报 index=1 —— 轨迹上就会出现「第 1 次模型调用」重复好几条，实时活动条上
+   * 「第 N 次调用」也会来回跳。
+   */
+  private llmCalls = 0;
   /** 当前进行中的模型调用（llm_start → llm_end 配对） */
   private runningModel: TraceItem | null = null;
   /** 上一次模型输出的结束时刻（给紧随其后的 assistant_message 用） */
@@ -486,8 +495,14 @@ export class TaskFolder {
   /** 当前进行中的工具调用（按 toolCallId 或 FIFO 配对） */
   private runningTools: TraceItem[] = [];
 
-  /** 任务开始时刻：所有 elapsedMs / startMs 都相对它 */
-  private readonly t0 = Date.now();
+  /**
+   * 时间基准：所有 elapsedMs / startMs 都相对它。
+   *
+   * 必须由调用方传入**这一轮的开始时刻**，不能在第一次用工具时才 `Date.now()`：
+   * 多轮会话里模型要先读完历史再发第一次调用，用「第一次工具调用的时刻」当零点会让
+   * 首条模型 span 落在负数上（轨迹时间轴错位）。
+   */
+  private readonly t0: number;
 
   /** 上一次 `tool_end` 收尾的 promise：保证「取首屏 → 落 outcome」不被后续事件插队 */
   private tail: Promise<void> | null = null;
@@ -499,7 +514,11 @@ export class TaskFolder {
     private readonly emit: (event: TaskStreamEvent) => void,
     /** 当前用户：`absorb` 按 runId 回持久化层取首屏时用它过归属校验 */
     private readonly userId = "",
-  ) {}
+    /** 本轮开始时刻（ms）。缺省取构造时刻，测试里可以直接给 */
+    startedAt = Date.now(),
+  ) {
+    this.t0 = startedAt;
+  }
 
   /** 回填模型名并刷新已产出的模型 span */
   setModelName(name: string): void {
@@ -566,7 +585,7 @@ export class TaskFolder {
       case "llm_start":
         this.runningModel = this.pushTrace({
           kind: "model",
-          title: `第 ${event.index} 次模型调用`,
+          title: `第 ${++this.llmCalls} 次模型调用`,
           status: "running",
           startMs: this.elapsed(),
           meta: { model: this.modelName },

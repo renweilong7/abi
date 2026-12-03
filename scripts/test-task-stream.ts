@@ -88,6 +88,31 @@ test("重复的结束事件不会重复派发步骤", async () => {
   assert.equal(after, before, "重复 end 不应再派发");
 });
 
+test("execute_sql 内联预览：直接当首屏用，不覆盖、不按需查库", async () => {
+  const { folder, events } = makeFolder();
+  const rows = [{ m: "2026-11", v: 193 }, { m: "2026-12", v: 7 }];
+  folder.push({ type: "tool_start", tool: "execute_sql", args: { sql: "SELECT 1", label: "明细" } });
+  await folder.onToolDone(
+    "execute_sql",
+    true,
+    30,
+    tool("execute_sql", {
+      status: "success",
+      columns: [{ name: "m", type: "text" }, { name: "v", type: "bigint" }],
+      rows,
+      totalRows: 2,
+      cached: true,
+    }),
+    { sql: "SELECT 1", label: "明细" },
+  );
+  const outcome = events.filter((e) => e.type === "outcome").pop() as Extract<TaskStreamEvent, { type: "outcome" }>;
+  const ds = outcome.outcome.dataset;
+  assert.ok(ds, "首屏必须有数据（不能因为结果表过期而清空）");
+  assert.deepEqual(ds!.rows, rows);
+  assert.equal(ds!.totalRows, 2);
+  assert.equal(outcome.outcome.results?.[0]?.label, "明细");
+});
+
 test("失败的工具调用把步骤标成 error", async () => {
   const { folder, events } = makeFolder();
   folder.push({ type: "tool_start", tool: "execute_sql", args: { sql: "SELECT 1" } });
@@ -559,6 +584,29 @@ test("中断时把未闭合的轨迹项收尾为 error", async () => {
   const items = lastTrace(events);
   assert.ok(items.every((i) => i.status !== "running"), "不应残留 running");
   assert.ok(items.some((i) => i.status === "error"));
+});
+
+test("轨迹时间从本轮开始算，而不是从折叠器被构造那一刻", async () => {
+  // 多轮会话里模型要先读历史再发第一次调用：基准若取成「首次调用时刻」，
+  // 首条模型 span 会被压到 ~0ms，时间轴与「开始」列都失真
+  const events: TaskStreamEvent[] = [];
+  const t0 = Date.now() - 5000;
+  const folder = new TaskFolder((e) => events.push(e), "", t0);
+  await new Promise((r) => setTimeout(r, 30));
+  folder.push({ type: "llm_start", index: 1 });
+  const model = lastTrace(events).find((i) => i.kind === "model")!;
+  assert.ok(model.startMs >= 5000, `startMs 应相对本轮开始，实际 ${model.startMs}`);
+});
+
+test("模型调用序号每轮从 1 递增，不受 SDK 重放 index 影响", async () => {
+  // Pi 每轮运行都从 index=1 报：历史重放会出现重复的「第 1 次模型调用」
+  const { folder, events } = makeFolder();
+  for (const index of [1, 1, 2]) {
+    folder.push({ type: "llm_start", index });
+    folder.push({ type: "llm_end", index, durationMs: 10, text: "", toolCalls: [] });
+  }
+  const titles = lastTrace(events).filter((i) => i.kind === "model").map((i) => i.title);
+  assert.deepEqual(titles, ["第 1 次模型调用", "第 2 次模型调用", "第 3 次模型调用"]);
 });
 
 test("模型名可回填到已产出的模型 span", async () => {
