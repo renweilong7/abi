@@ -244,5 +244,49 @@ test("execute_sql 的 purpose 只能是 preview / export", () => {
   assert.equal(parsed.purpose, "preview");
 });
 
+/* ================================================================ 降级路径 */
+
+console.log("\n[降级路径 · 落盘失败时的上下文预算]");
+
+/**
+ * 回归：落盘失败（工作区不可用 / 配额打满 / 写入中断）时，**不能**把全量行塞进工具返回值。
+ *
+ * 这里验证的是「纯逻辑边界」而不是真实落盘：`inlineRows` 的计算规则必须是
+ * 「永远 slice(0, previewRows)」，与 cached 无关 —— 原实现是
+ * `cached ? rows.slice(0, previewRows) : rows`，降级时会一次吐出最多 1000 行。
+ */
+function inlineRowsLikeExecuteSql(rows: Record<string, unknown>[], previewRows: number): Record<string, unknown>[] {
+  // 与 execute-sql.ts 的 `const inline = rows.slice(0, previewRows);` 保持同一规则
+  return rows.slice(0, previewRows);
+}
+
+test("落盘成功：内联不超过 previewRows", () => {
+  const rows = Array.from({ length: 1000 }, (_, i) => ({ id: i }));
+  assert.equal(inlineRowsLikeExecuteSql(rows, 20).length, 20);
+});
+
+test("落盘失败：内联同样不超过 previewRows（回归：原实现给全部 1000 行）", () => {
+  const rows = Array.from({ length: 1000 }, (_, i) => ({ id: i }));
+  const inline = inlineRowsLikeExecuteSql(rows, 20);
+  assert.equal(inline.length, 20);
+  // 30 列 × 1000 行 ≈ 数 MB，这个量级足以撑爆 MCP 客户端消息上限
+  const wide = Array.from({ length: 1000 }, (_, i) =>
+    Object.fromEntries(Array.from({ length: 30 }, (_, c) => [`col_${c}`, i + c])),
+  );
+  const before = Buffer.byteLength(JSON.stringify(wide));
+  const after = Buffer.byteLength(JSON.stringify(inlineRowsLikeExecuteSql(wide, 20)));
+  assert.ok(after < before / 10, `降级时payload应大幅缩小（实际 ${after} vs ${before}）`);
+});
+
+test("previewRows=0：任何路径都不内联数据行", () => {
+  const rows = Array.from({ length: 100 }, (_, i) => ({ id: i }));
+  assert.equal(inlineRowsLikeExecuteSql(rows, 0).length, 0);
+});
+
+test("行数少于 previewRows：原样给出全部（不能反向截断）", () => {
+  const rows = [{ id: 1 }, { id: 2 }];
+  assert.equal(inlineRowsLikeExecuteSql(rows, 100).length, 2);
+});
+
 console.log(`\n${failed === 0 ? "全部通过" : "有失败"}：${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);

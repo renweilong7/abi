@@ -117,7 +117,11 @@ export type ExecuteSqlOutput = {
     expiredRun?: { runId: string; datasourceId: string; inputSql: string; sourceRunIds: string[] };
   };
   columns?: ResultColumn[];
-  /** 前 N 行数据（正常 ≤100；落盘失败时是全部行，见 §5.2） */
+  /**
+   * 前 `previewRows` 行数据（**任何情况下都 ≤100**，落盘失败也一样）。
+   * `rows.length < totalRows` 说明没看全：看形状用 `profile`，
+   * 要明细用 `abi://<runId>`，要全量文件用 `export_data`。
+   */
   rows?: Record<string, unknown>[];
   /**
    * 本次结果表的行数（≤ maxRows）。
@@ -132,6 +136,7 @@ export type ExecuteSqlOutput = {
    * 结果的形状摘要。**只在 `totalRows > previewRows`（没看全）时出现**，
    * 全部行都已内联时不给（那时候 rows 本身就是全部信息）。
    *
+   * 落盘与否都会生成：`cached=false` 时它是在没有 `abi://` 可以查的情况下的**唯一**形状信息。
    * `scope=truncated` 时统计只代表前 maxRows 行，min/max 已省略，不能当全局结论。
    */
   profile?: ResultProfile;
@@ -140,7 +145,11 @@ export type ExecuteSqlOutput = {
   /** == !isComplete，保留独立字段便于模型按名理解 */
   truncatedByMaxRows?: boolean;
   maskedColumns?: string[];
-  /** 结果是否已落盘（false = 降级：无法翻页、无法用 abi:// 引用） */
+  /**
+   * 结果是否已落盘（false = 降级：无法翻页、无法用 `abi://` 引用、也无法 `export_data`）。
+   *
+   * false 时 `rows` 仍只给前 `previewRows` 行 —— 不会因为落盘失败就把全部行塞进上下文。
+   */
   cached?: boolean;
   durationMs?: number;
   /** 安全闸门应用的改写信息 */
@@ -631,24 +640,37 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
     });
 
     /**
-     * 内联行数（§5.2）：
-     *   - 落盘成功：只内联 previewRows 行，其余用 abi:// 在 workspace 里再查（数据在 PG 里，不占上下文）
-     *   - 落盘失败：**全部返回** —— 结果表没落成，再截断就是白丢数据
-     */
-    /**
      * 内联行数上限（硬约束）：**任何情况下都不超过 `previewRows`**。
      *
-     * 原来落盘失败时 `inline = rows`（最多 1000 行全塞进上下文）。一次 30 列 × 1000 行 ≈ 数 MB JSON，
-     * 足以撑爆模型上下文与 MCP 客户端的消息上限 —— 而落盘失败恰恰是工作区异常时最容易发生的。
-     * 落盘失败时给「行数 + 前 previewRows 行 + 明确提示」，比塞满更有用：用户还能用导出拿到全量。
+     * 两种情形都走这一条：
+     *   - 落盘成功：其余行用 `abi://<runId>` 在 workspace 里再查，数据不必进上下文；
+     *   - **落盘失败**：原来这里给 `inline = rows`（最多 1000 行全塞进上下文）。一次 30 列 × 1000 行
+     *     ≈ 数 MB JSON，足以撑爆模型上下文与 MCP 客户端的消息上限 —— 而落盘失败恰恰是
+     *     工作区异常、配额打满时最容易发生的。改成「行数 + 前 previewRows 行 + 明确提示」，
+     *     用户还能用导出 / 重新执行拿到全量，比塞满更有用。
      */
     const inline = rows.slice(0, previewRows);
+    const withheld = rows.length - inline.length;
+    if (!cached && withheld > 0) {
+      /**
+       * 降级提示必须自己说清楚「还有多少行没给你、去哪拿」。
+       * 不说的话，模型看到 20 行会当成全部，或在另一条路径上被
+       * `TRUNCATED_SOURCE` 之外的场景误导成「数据就这么多」。
+       */
+      warnings.push(
+        `结果没有落盘，本次只内联返回前 ${inline.length} 行（共 ${rows.length} 行，还有 ${withheld} 行未返回，无法翻页也无法用 abi:// 引用）` +
+          `；需要全部数据请让用户导出，或用同样的 SQL 重新执行（可调小 SELECT 列数 / 时间范围以降低体积）`,
+      );
+    }
 
     /**
      * profile **只在看不全时生成**：全部行已经内联时，再给一份统计只是重复信息。
+     *
+     * 落盘失败时**也要生成** —— 它现在是模型判断「这 1000 行长什么样」的唯一依据
+     * （以前靠把全部行塞进上下文，现在没有那个通道了）。`scope` 会如实标注统计口径。
      */
     const profile =
-      cached && rows.length > previewRows
+      rows.length > previewRows
         ? buildResultProfile(columns, rows, {
             maskedColumns: [...new Set(rewrites.columnMasks.map((m) => m.column))],
             isComplete,
@@ -768,7 +790,13 @@ async function persistResult(args: {
     }
     const ins = await bulkInsert(args.runId, args.columns, args.rows, args.userId);
     if (ins.inserted !== args.rows.length) {
-      args.warnings.push(`结果只写入了 ${ins.inserted}/${args.rows.length} 行，请以 rows 为准`);
+      /**
+       * 部分写入：结果表**不完整**，不能再当作「已落盘」用。
+       * 原来这里返回 true，模型会把缺行的表当全量去聚合 / 引用；
+       * 现在按降级处理（与完全失败同口径），调用方会说明「只能用前 N 行」。
+       */
+      args.warnings.push(`结果只写入了 ${ins.inserted}/${args.rows.length} 行，结果表不完整，已按未落盘处理`);
+      return false;
     }
     return true;
   } catch (e) {
