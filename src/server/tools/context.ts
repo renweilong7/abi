@@ -9,6 +9,7 @@
 import type { Dialect, Driver, SourceType } from "@/server/connectors";
 import type { SessionUser } from "@/server/auth";
 import type { AccessPlan } from "@/server/policy/access";
+import type { AskUserInput, AskUserOutput } from "@/server/agent/ask-user";
 
 /**
  * 工具执行上下文。
@@ -42,6 +43,14 @@ export type ToolContext = {
    * 「同一个 runId 换条令牌就 not_found」的困惑（见落地文档 §4.4）。
    */
   scopeKey?: string;
+  /**
+   * 向用户提问的通道（**只有 ABI 内置 Agent 有**）。
+   *
+   * MCP 调用里恒为 undefined：外部 Agent（Codex / Claude Code 等）自带提问能力，
+   * 我们不再经 MCP 暴露 ask_user，免得同一个客户端里出现两个「问用户」的工具。
+   * 见 `server/agent/ask-user.ts`。
+   */
+  ask?: (input: AskUserInput, signal?: AbortSignal) => Promise<AskUserOutput>;
 
   /** 取某个数据源的访问计划（含行/列规则），带进程内缓存 */
   accessPlan: (datasourceId: string) => Promise<AccessPlan>;

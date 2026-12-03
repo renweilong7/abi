@@ -19,8 +19,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TEMP_DB_SCRIPT } from "./fixtures/browse-catalog-tempdb";
-import { db } from "../src/server/db";
-import { datasources, objects, userRoles, users } from "../src/server/db/schema";
+import { client, db } from "../src/server/db";
+import { columns, datasources, fieldTags, objects, userRoles, users } from "../src/server/db/schema";
 import { eq } from "drizzle-orm";
 import { ALL_TOOLS, describeTools, getToolDef, runTool, toolNames, zodToJsonSchema } from "../src/server/tools/registry";
 import { buildToolContext } from "../src/server/tools/context-builder";
@@ -84,6 +84,13 @@ console.log("\n[工具注册器]");
 
 await test("9 个工具全部注册，名称与设计文档一致", () => {
   assert.deepEqual(toolNames().sort(), [...EXPECTED_TOOLS].sort());
+});
+
+await test("MCP 只暴露数据治理工具：不含 ask_user（外部 Agent 自带提问能力）", () => {
+  // ask_user 只给 ABI 内置 Agent 用（见 server/agent/ask-user.ts）。
+  // 若哪天有人把它塞进 ALL_TOOLS，外部 Agent（Codex / Claude Code）里会出现两个「问用户」工具。
+  assert.ok(!toolNames().includes("ask_user"), "ask_user 不能出现在 MCP 工具表里");
+  assert.ok(!describeTools().some((t) => t.name === "ask_user"));
 });
 
 await test("每个工具都有非空描述（模型靠它决定调不调）", () => {
@@ -279,6 +286,73 @@ if (!ds || !admin || objectCount === 0) {
       }
     });
 
+    /**
+     * 回归：标签命中必须留下 matchReasons。
+     *
+     * 旧实现里 `if (kind === "tag") { tagBonus += w; continue; }` 只加分不记原因，
+     * 于是「边界信息」这类靠标签召回的列：列分 0.4 是真的，`matchReasons` 却是空数组。
+     * 模型看到「有分数、没理由」的列，就说不清这些列为什么相关 —— 结果是它只拉了表名字面更像的联络线，
+     * 漏掉同样是边界的「新能源出力预测」。
+     */
+    await test("search_assets：标签命中的列必须在 matchReasons 里给出理由（不能只加分不留证据）", async () => {
+      // 找一列挂了启用标签的字段，用它的标签名当查询词
+      const tagRows = await db.select().from(fieldTags).where(eq(fieldTags.enabled, 1));
+      const tagged = await db
+        .select({ objectId: columns.objectId, name: columns.name, tags: columns.tags })
+        .from(columns)
+        .where(eq(columns.enabled, 1));
+      const withTag = tagged.find((c) => tagRows.some((t) => JSON.parse(c.tags || "[]").includes(t.key)));
+      if (!withTag) {
+        skip("标签命中留理由", "库里没有挂标签的启用列");
+        return;
+      }
+      const tag = tagRows.find((t) => JSON.parse(withTag.tags || "[]").includes(t.key))!;
+
+      const { result } = await runTool(getToolDef("search_assets")!, { query: tag.name, datasourceId: ds.id, topK: 50 }, ctx);
+      assert.equal(result.ok, true, !result.ok ? result.error.message : "");
+      if (!result.ok) return;
+
+      type Out = {
+        tables: {
+          name: string;
+          matchedColumns: { name: string; matchReasons: { kind: string; text: string }[] }[];
+        }[];
+      };
+      const out = result.data as Out;
+      const col = out.tables
+        .flatMap((t) => t.matchedColumns)
+        .find((c) => c.name === withTag.name);
+      assert.ok(col, `挂标签的列 ${withTag.name} 没有被召回`);
+      assert.ok(
+        col.matchReasons.length > 0,
+        `列 ${withTag.name} 有分数却没有 matchReasons —— 标签命中被计分规则吞掉了`,
+      );
+      assert.ok(
+        col.matchReasons.some((r) => r.kind === "tag"),
+        `列 ${withTag.name} 的 matchReasons 里没有 tag 命中：${JSON.stringify(col.matchReasons)}`,
+      );
+    });
+
+    await test("search_assets：score 是相对分（第一名=1），rawScore 才是绝对分", async () => {
+      const { result } = await runTool(getToolDef("search_assets")!, { query: sample.displayName || sample.name, datasourceId: ds.id, topK: 10 }, ctx);
+      assert.equal(result.ok, true, !result.ok ? result.error.message : "");
+      if (!result.ok) return;
+      const out = result.data as { tables: { score: number; rawScore: number }[] };
+      if (out.tables.length === 0) {
+        skip("score / rawScore 语义", "没有召回任何表");
+        return;
+      }
+      const top = out.tables[0];
+      assert.equal(top.score, 1, `第一名必须是相对分 1（实际 ${top.score}）`);
+      assert.equal(
+        top.rawScore,
+        Math.max(...out.tables.map((t) => t.rawScore)),
+        "rawScore 第一名应是本次最大绝对分",
+      );
+      // 相对分永远 <= 1；绝对分可以大于 1（权重累加），两者不是同一个量
+      for (const t of out.tables) assert.ok(t.score <= 1 && t.score >= 0, `相对分越界：${t.score}`);
+    });
+
     await test("get_table_detail：列完整、带方言提示、默认筛选与业务粒度字段", async () => {
       const { result } = await runTool(getToolDef("get_table_detail")!, { datasourceId: ds.id, tableId: sample.id }, ctx);
       assert.equal(result.ok, true, !result.ok ? result.error.message : "");
@@ -376,18 +450,60 @@ if (!ds || !admin || objectCount === 0) {
     assert.ok(bytes < 40_000, `一页结果 ${bytes} 字节，超出轻量索引的预期`);
   });
 
-  await test("domain 过滤**不包含**历史 objects.domain（口径与目录页一致：由列标签推导）", async () => {
-    // 历史值只读、不参与推导：随便找一个只在 objects.domain 里出现、且没有列标签的域
-    const objs = await db.select().from(objects).where(eq(objects.datasourceId, ds.id));
-    const withTagDomains = new Set((all.domains ?? []).map((d) => d.domain));
-    const historicalOnly = objs.find((o) => o.domain && !withTagDomains.has(o.domain));
-    if (!historicalOnly) {
-      skip("domain 过滤不使用历史 objects.domain", "这个库里没有「只在 objects.domain 里的域」");
+  /**
+   * 业务域只有**一个**来源：启用列的标签。
+   *
+   * 历史上表级还有个 `objects.domain`（扫描期自动归类），search_assets / get_table_detail
+   * 直读它、browse_catalog 用标签推导，于是同一张表会出现「能源能耗」与「公有数据」两个答案，
+   * 模型据此判断该查哪张表时被误导。该列已删除（见 db/migrate.ts 的 dropObjectsDomain），
+   * 下面三条断言把这个「唯一来源」钉住。
+   */
+  await test("业务域唯一来源：objects 表已没有 domain 列（防止有人再加回来）", async () => {
+    const info = await client.execute("PRAGMA table_info(objects)");
+    const has = (info.rows as unknown as { name: string }[]).some((r) => String(r.name) === "domain");
+    assert.equal(has, false, "objects.domain 又被加回来了：表级业务域必须只由列标签推导");
+  });
+
+  await test("三个工具的 domain 口径一致（search_assets / browse_catalog / get_table_detail）", async () => {
+    const sampleObj = (await db.select().from(objects).where(eq(objects.datasourceId, ds.id)).limit(40)).find(Boolean);
+    if (!sampleObj) {
+      skip("domain 口径一致", "库里没有可用的样本表");
       return;
     }
-    const filtered = await call({ datasourceId: ds.id, domain: historicalOnly.domain });
-    assert.equal(filtered.page.total, 0, `历史域「${historicalOnly.domain}」不应召回任何表`);
-    assert.ok(filtered.nextStep, "空结果时应给下一步建议");
+    // 用表的中文名/表名检索，保证这张表一定出现在 topK 里
+    const q = sampleObj.displayName || sampleObj.name;
+    const { result: sr } = await runTool(getToolDef("search_assets")!, { query: q, datasourceId: ds.id, topK: 50 }, ctx);
+    assert.equal(sr.ok, true, !sr.ok ? sr.error.message : "");
+    if (!sr.ok) return;
+    const fromSearch = (sr.data as { tables: { name: string; domain: string }[] }).tables.find((t) => t.name === sampleObj.name);
+    assert.ok(fromSearch, `样本表 ${sampleObj.name} 没被检索召回`);
+
+    const { result: dr } = await runTool(getToolDef("get_table_detail")!, { datasourceId: ds.id, tableId: sampleObj.id }, ctx);
+    assert.equal(dr.ok, true, !dr.ok ? dr.error.message : "");
+    if (!dr.ok) return;
+    const detail = dr.data as { domains: string[]; tags: { key: string; columns: string[] }[] };
+
+    // browse_catalog 的口径：该表在第 0 个业务域上的取值（未分类单独处理）
+    const list = await call({ datasourceId: ds.id, limit: 200, includeDomains: false });
+    const fromBrowse = list.items.find((i) => i.name === sampleObj.name) as { domain?: string } | undefined;
+
+    // search_assets 的 domain 是推导结果的**首个**域；get_table_detail 给全部域
+    assert.equal(
+      fromSearch!.domain,
+      detail.domains[0] ?? "",
+      `search_assets 的 domain「${fromSearch!.domain}」与 get_table_detail 的 domains[0]「${detail.domains[0] ?? ""}」不一致`,
+    );
+    if (fromBrowse && "domain" in fromBrowse) {
+      assert.equal(
+        fromBrowse.domain ?? "",
+        detail.domains[0] ?? "",
+        `browse_catalog 的 domain「${fromBrowse.domain ?? ""}」与 get_table_detail 不一致`,
+      );
+    }
+    // 标签随详情下发：挂了标签就必须能看见
+    for (const t of detail.tags) {
+      assert.ok(t.columns.length > 0, `标签 ${t.key} 没有关联到任何列`);
+    }
   });
 
   await test("certifiedOnly 与 assetType 可组合；术语 / 指标取不到时有明确 nextStep", async () => {

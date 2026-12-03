@@ -20,7 +20,8 @@ import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { resolveLlm, type LlmConfig } from "@/server/llm/client";
 import { buildToolContext } from "@/server/tools/context-builder";
 import type { SessionUser } from "@/server/auth";
-import { abiToolsExtension } from "./pi-tools";
+import { abiToolsExtension, PI_EXCLUDED_TOOLS } from "./pi-tools";
+import { closeAskSession, getPendingQuestion, askUser, registerAskSession, type AskUserSession } from "./ask-user";
 import { buildAgentSystemPrompt } from "./system-prompt";
 
 /**
@@ -73,6 +74,28 @@ export type AgentEvent =
       /** 工具入参原文（轨迹详情需要与返回配对展示） */
       args?: unknown;
       toolCallId?: string;
+    }
+  /**
+   * 模型向用户提问（`ask_user`）。UI 渲染成一张问题卡片，用户答复后经由
+   * `POST /api/conversations/turn/answer` 交回等待中的工具调用，本轮继续。
+   */
+  | {
+      type: "question";
+      id: string;
+      turnId: string | null;
+      question: string;
+      options?: string[];
+      allowCustom: boolean;
+      kind: "clarify" | "confirm";
+      context?: string;
+    }
+  /** 用户已回答 / 问题已失效（超时、停止、本轮结束） */
+  | {
+      type: "question_closed";
+      id: string;
+      turnId: string | null;
+      answer?: string;
+      reason?: "timeout" | "aborted" | "run_ended" | "unavailable";
     }
   | { type: "run_end"; ok: boolean; aborted?: boolean }
   | { type: "error"; message: string };
@@ -207,11 +230,30 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
     );
   }
 
+  /**
+   * 提问通道：模型用 `ask_user` 提问 → 事件推到 UI → 用户答复 → 交回等待中的工具调用。
+   *
+   * 会话状态按 conversationId 登记在进程内（`ask-user.ts`），所以浏览器连接断了
+   * 也还能从 turn 接口重新接着答，答案不会随着 SSE 断开而丢。
+   */
+  const askSession: AskUserSession = registerAskSession(params.conversationId ?? null, {
+    onQuestion: (q) => emit({ type: "question", ...q, id: q.id }),
+    onAnswer: (id, answer) => emit({ type: "question_closed", id, turnId: params.turnId ?? null, answer }),
+    onClose: (id, reason) => emit({ type: "question_closed", id, turnId: params.turnId ?? null, reason }),
+  });
+  askSession.runId = `run_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+
   const toolCtx = await buildToolContext(params.user, {
     origin: "agent",
     conversationId: params.conversationId ?? null,
     turnId: params.turnId ?? null,
   });
+  toolCtx.ask = (input, signal) =>
+    askUser(askSession, input, {
+      sessionId: params.conversationId ?? null,
+      turnId: params.turnId ?? null,
+      signal,
+    });
 
   const toolTrace: AgentToolTrace[] = [];
   /** 同名工具的待配对队列（见 tool_execution_end 里的说明） */
@@ -305,7 +347,7 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
        * 正确做法是排除内置的编码工具（read / bash / edit / write / grep / find / ls），
        * 让自定义工具保持启用。
        */
-      excludeTools: ["read", "bash", "edit", "write", "grep", "find", "ls", "powershell"],
+      excludeTools: PI_EXCLUDED_TOOLS,
     });
     session = created.session;
 
@@ -411,6 +453,14 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
     } finally {
       unsubscribe();
       params.signal?.removeEventListener("abort", onAbort);
+      /**
+       * 模型这一轮结束了，但可能还有一次提前被中断的 `ask_user` 在等答复
+       * （例如 `session.prompt` 提前返回、或 Pi 吞掉了工具异常）。
+       * 这里必须释放它：否则那条 await 永不返回，会话里会一直挂着一个「幽灵问题」，
+       * 下一轮的提问还会被它挡住（同一会话同时只允许一个待答问题）。
+       */
+      const leftover = getPendingQuestion(params.conversationId ?? "");
+      if (leftover) closeAskSession(askSession);
     }
 
     const aborted = Boolean(params.signal?.aborted);
@@ -429,6 +479,12 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
     emit({ type: "error", message });
     throw e;
   } finally {
+    /**
+     * 兜底释放提问：正常路径在 prompt 返回后已处理（见上），这里覆盖抛异常的路径。
+     * closeAskSession 只针对**本段运行登记的会话对象**，不会误伤下一轮。
+     */
+    const leftover = getPendingQuestion(params.conversationId ?? "");
+    if (leftover) closeAskSession(askSession);
     session?.dispose();
   }
 }

@@ -5,14 +5,16 @@
  *
  * 布局（**会话是最外层，不分组、不分项目**）：
  *
- *   ┌ 会话列表 ┐┌──────── 对话流 ────────┐┌ 结果面板 ┐
- *   │ 今天     ││ 提问                   ││ 数据表   │
- *   │  · 会话1 ││ ▸ 3 个步骤 · 8.2s      ││ 图表     │
- *   │  · 会话2 ││ 结论…  [查看结果]       ││ SQL/依据 │
- *   │ 昨天     ││ 提问（追问）            ││          │
- *   └──────────┘└────────────────────────┘└──────────┘
+ *   ┌ 会话列表 ┐┌──────── 对话流 ────────┐┌ 资产 ┐
+ *   │ 今天     ││ 提问                   ││ 第1轮 │
+ *   │  · 会话1 ││ ▸ 3 个步骤 · 8.2s      ││ runId │
+ *   │  · 会话2 ││ 结论…  [导出卡]         ││ 可用  │
+ *   │ 昨天     ││ 提问（追问）            ││ 第2轮 │
+ *   └──────────┘└────────────────────────┘└──────┘
  *
- * 右栏是「伴随面板」：点哪一轮的「查看结果」就展示哪一轮，不打断对话流。
+ * 右栏只放**资产**（整个会话产出过哪些结果集、现在还活着吗）。
+ * 结果本身在对话流里：结论、表格预览、SQL、导出链接都在回答里，
+ * 不再用一个「结果」标签把同一件事拆到第二处。
  * 窄屏（< xl）时右栏收成抽屉，避免把对话挤没。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -35,12 +37,11 @@ import { cn } from "@/components/ui/cn";
 import { Select } from "@/components/ui/select";
 import { api, useToast } from "@/components/ui/toast";
 import { formatRelative } from "@/lib/utils";
-import { ResultPanel } from "./result-panel";
 import { ConversationAssets } from "./conversation-assets";
 import { TracePanel } from "./trace-panel";
 import { ConversationStream, EmptyState } from "./conversation-stream";
 import { useConversationStream } from "./use-conversation-stream";
-import type { Conversation, TaskOutcome, TurnRecord } from "./chat-types";
+import type { Conversation, TurnQuestion, TurnRecord } from "./chat-types";
 
 type Source = { id: string; name: string; type: string; status: string; tables: number; accessible: boolean };
 
@@ -62,7 +63,8 @@ export function ChatWorkspace({
   initialConversationId?: string;
 }) {
   const toast = useToast();
-  const { turns, conversationId, running, ask, loadConversation, reset, stop } = useConversationStream();
+  const { turns, conversationId, running, pendingQuestion, ask, answer, attach, loadConversation, reset, stop } =
+    useConversationStream();
 
   const [dsId, setDsId] = useState(initialDatasourceId);
   const [input, setInput] = useState("");
@@ -70,10 +72,12 @@ export function ChatWorkspace({
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
   const [panelOpen, setPanelOpen] = useState(true);
   /**
-   * 右栏标签：「结果」看当前这一轮，「资产」看整个会话产出过什么。
-   * 两者是同一份数据的两种粒度，放同一个窄栏里切换，不额外抢一块屏幕。
+   * 右栏**只放资产**：整个会话产出过哪些结果集、它们现在还活着吗。
+   *
+   * 「结果」标签已经去掉：它的内容（结论、表格、SQL、依据）在对话流里本来就有，
+   * 拆成两个标签意味着用户要看同一件事得在两处之间来回切。资产是**另一种视角**
+   * （回顾整个会话的产出），才值得单独占一块空间。
    */
-  const [panelTab, setPanelTab] = useState<"result" | "assets">("result");
   /**
    * 主区视图：对话 / 轨迹。
    *
@@ -135,11 +139,16 @@ export function ChatWorkspace({
         const last = detail.turns[detail.turns.length - 1];
         setActiveTurnId(last?.id ?? null);
         setDrawerOpen(false);
+        /**
+         * 接上「还在跑 / 正等用户回答」的那一轮（典型场景：等答案时刷新了页面）。
+         * 不 await：attach 会一直挂着监听流，打开会话不该被它阻塞。
+         */
+        void attach(id);
       } catch (e) {
         toast.push({ kind: "error", title: "加载会话失败", description: (e as Error).message });
       }
     },
-    [loadConversation, running, toast],
+    [attach, loadConversation, running, toast],
   );
 
   // URL 里带会话 id 时直接打开
@@ -154,6 +163,11 @@ export function ChatWorkspace({
     async (question: string) => {
       const text = question.trim();
       if (!text || running) return;
+      if (pendingQuestion) {
+        // 正等着回答模型的问题：这时再发一个「新问题」会和正在跑的那一轮抢会话
+        toast.push({ kind: "info", title: "请先回答上面的问题", description: "模型正在等你的回答，答完会自动继续" });
+        return;
+      }
       if (!dsId) {
         toast.push({ kind: "warning", title: "请先选择数据源" });
         return;
@@ -174,7 +188,24 @@ export function ChatWorkspace({
         toast.push({ kind: "error", title: "本轮失败", description: "可在对话流里查看原因" });
       }
     },
-    [ask, conversationId, dsId, refreshList, running, toast],
+    [ask, conversationId, dsId, pendingQuestion, refreshList, running, toast],
+  );
+
+  /**
+   * 回答模型的提问（`ask_user`）。
+   *
+   * 走的是「继续执行同一轮」：不新建轮次、不刷新会话列表的问题——
+   * turns 表里那条记录本来就是 running，跑完后由服务端落库。
+   */
+  const reply = useCallback(
+    async (q: TurnQuestion, text: string) => {
+      const status = await answer(q, text);
+      if (status === "error") {
+        toast.push({ kind: "error", title: "回答未被接受", description: "可在对话流里查看原因" });
+      }
+      setTimeout(refreshList, 300);
+    },
+    [answer, refreshList, toast],
   );
 
   // 让 submit 能读到「刚结束的那一轮 id」
@@ -231,16 +262,6 @@ export function ChatWorkspace({
   const activeTurn = turns.find((t) => t.turnId === activeTurnId) ?? turns[turns.length - 1] ?? null;
   /** 轨迹视图看的那一轮：显式选过就用它，否则跟随当前选中的轮次 */
   const traceTurn = turns.find((t) => t.turnId === traceTurnId) ?? activeTurn;
-  const activeOutcome: Partial<TaskOutcome> = activeTurn?.outcome ?? {};
-  const activeRunning = activeTurn?.status === "running";
-  /**
-   * 右栏只在**这一轮结束后**才有意义：
-   * 执行中成果是分批到达的（先依据、后数据、最后结论），中途打开会只看到半截依据，
-   * 让用户以为结论丢了。执行中让对话流里的实时摘要承担进度展示。
-   */
-  const hasOutcome = !activeRunning && Boolean(
-    activeOutcome.summary || activeOutcome.dataset || activeOutcome.query || activeOutcome.evidence,
-  );
   const groups = useMemo(() => groupByDay(list), [list]);
   const askDisabled = running || !hasModel || !activeSource?.accessible;
 
@@ -286,10 +307,10 @@ export function ChatWorkspace({
           </button>
           <button
             type="button"
-            className="btn-ghost btn-sm hidden xl:inline-flex"
-            onClick={() => setPanelOpen((v) => !v)}
-            aria-label={panelOpen ? "收起结果面板" : "展开结果面板"}
-            title={panelOpen ? "收起结果面板" : "展开结果面板"}
+            className="btn-ghost btn-sm xl:inline-flex"
+            onClick={() => (narrow ? setDrawerOpen(true) : setPanelOpen((v) => !v))}
+            aria-label={narrow ? "打开资产面板" : panelOpen ? "收起资产面板" : "展开资产面板"}
+            title={narrow ? "打开资产面板" : panelOpen ? "收起资产面板" : "展开资产面板"}
           >
             {panelOpen ? <PanelRightClose className="h-4 w-4" /> : <PanelRightOpen className="h-4 w-4" />}
           </button>
@@ -434,12 +455,8 @@ export function ChatWorkspace({
               <ConversationStream
                 turns={turns}
                 running={running}
-                activeTurnId={activeTurn?.turnId ?? null}
-                onOpenResult={(id) => {
-                  setActiveTurnId(id);
-                  if (narrow) setDrawerOpen(true);
-                  else setPanelOpen(true);
-                }}
+                pendingQuestion={pendingQuestion}
+                onAnswer={(q, text) => void reply(q, text)}
                 onOpenTrace={(id) => {
                   setTraceTurnId(id);
                   setMainView("trace");
@@ -455,6 +472,13 @@ export function ChatWorkspace({
             <form
               onSubmit={(e) => {
                 e.preventDefault();
+                if (pendingQuestion) {
+                  const text = input.trim();
+                  if (!text) return;
+                  setInput("");
+                  void reply(pendingQuestion, text);
+                  return;
+                }
                 void submit(input);
               }}
               className="mx-auto max-w-3xl"
@@ -467,29 +491,42 @@ export function ChatWorkspace({
                   onKeyDown={(e) => {
                     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                       e.preventDefault();
-                      void submit(input);
+                      if (pendingQuestion) {
+                        const text = input.trim();
+                        if (!text) return;
+                        setInput("");
+                        void reply(pendingQuestion, text);
+                      } else {
+                        void submit(input);
+                      }
                     }
                   }}
                   rows={1}
                   placeholder={
-                    activeSource?.accessible
-                      ? turns.length > 0
-                        ? "接着追问，例如：那上个月呢"
-                        : "描述想查什么，例如：统计某张表近 30 天的记录数趋势"
-                      : "当前账号在此数据源上没有可访问的表"
+                    pendingQuestion
+                      ? "回答上面的问题后按 Enter 发送"
+                      : activeSource?.accessible
+                        ? turns.length > 0
+                          ? "接着追问，例如：那上个月呢"
+                          : "描述想查什么，例如：统计某张表近 30 天的记录数趋势"
+                        : "当前账号在此数据源上没有可访问的表"
                   }
                   className="max-h-40 min-h-[36px] flex-1 resize-none bg-transparent px-2 py-1.5 text-[13.5px] leading-relaxed outline-none placeholder:text-slate-400"
                   aria-label="输入问题"
                 />
-                {running ? (
+                {pendingQuestion ? null : running ? (
                   <button type="button" className="btn-secondary h-9 shrink-0 px-3" onClick={stop}>
                     <Square className="h-3.5 w-3.5" />
                     <span className="hidden sm:inline">停止</span>
                   </button>
                 ) : (
-                  <button type="submit" disabled={askDisabled || !input.trim()} className="btn-primary h-9 shrink-0 px-3">
+                  <button
+                    type="submit"
+                    disabled={pendingQuestion ? !input.trim() : askDisabled || !input.trim()}
+                    className="btn-primary h-9 shrink-0 px-3"
+                  >
                     <Send className="h-4 w-4" />
-                    <span className="hidden sm:inline">发送</span>
+                    <span className="hidden sm:inline">{pendingQuestion ? "回答" : "发送"}</span>
                   </button>
                 )}
               </div>
@@ -503,83 +540,53 @@ export function ChatWorkspace({
           </div>
         </div>
 
-                        {/* 右：结果面板（数据 / SQL / 依据） */}
+        {/* 右：资产（整个会话的产出台账） */}
         {/*
-          面板出现条件放宽到「有结果 或 有资产」：只看资产（回顾历史产出）时，
-          当前轮没有结果也不该让整个右栏消失。
+          面板出现条件：**有资产才出现**。
+          结果标签已经去掉，所以「这一轮有没有结果」不再决定右栏在不在 ——
+          没产出过结果集的会话开一块空栏只是占地方。
         */}
-        {panelOpen && !narrow && (hasOutcome || assetCount > 0) && (
+        {panelOpen && !narrow && assetCount > 0 && (
           <aside className="hidden w-[400px] shrink-0 flex-col overflow-y-auto border-l border-slate-200 bg-slate-50/60 xl:flex">
             <div className="sticky top-0 z-10 border-b border-slate-200 bg-white px-3.5">
-              <div className="flex items-center justify-between gap-2 pt-2">
-                <div className="flex items-center gap-0.5" role="tablist" aria-label="结果面板视图">
-                  <TabButton active={panelTab === "result"} onClick={() => setPanelTab("result")}>
-                    结果
-                  </TabButton>
-                  <TabButton active={panelTab === "assets"} onClick={() => setPanelTab("assets")}>
-                    资产
-                    {assetCount > 0 && <span className="num ml-1 text-[10px] font-normal text-slate-400">{assetCount}</span>}
-                  </TabButton>
-                </div>
-                <button type="button" onClick={() => setPanelOpen(false)} className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600" aria-label="关闭结果面板">
+              <div className="flex items-center justify-between gap-2 py-2">
+                <h2 className="flex items-center gap-1.5 text-[12px] font-semibold uppercase tracking-wide text-slate-500">
+                  资产
+                  {assetCount > 0 && <span className="num text-[10.5px] font-normal text-slate-400">{assetCount}</span>}
+                </h2>
+                <button type="button" onClick={() => setPanelOpen(false)} className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600" aria-label="关闭资产面板">
                   <X className="h-3.5 w-3.5" />
                 </button>
               </div>
-              {panelTab === "result" && activeTurn && (
-                <p className="pb-2 pt-1 line-clamp-1 text-[12px] text-slate-600">{activeTurn.question}</p>
-              )}
             </div>
             <div className="p-3">
-              {panelTab === "result" ? (
-                <ResultPanel outcome={activeOutcome} />
-              ) : (
-                <ConversationAssets
-                  conversationId={conversationId}
-                  refreshKey={turnRefreshKey}
-                  currentTurnId={activeTurnId}
-                  onOpenTurn={(turnId) => {
-                    setActiveTurnId(turnId);
-                    setPanelTab("result");
-                  }}
-                />
-              )}
+              <ConversationAssets
+                conversationId={conversationId}
+                refreshKey={turnRefreshKey}
+                currentTurnId={activeTurnId}
+              />
             </div>
           </aside>
         )}
       </div>
 
-            {/* 窄屏抽屉：只放结果（轨迹在主区切换，不需要抽屉） */}
+      {/* 窄屏抽屉：同样只放资产 */}
       {narrow && drawerOpen && (
         <div className="fixed inset-0 z-40 flex justify-end bg-slate-900/30 xl:hidden" onClick={() => setDrawerOpen(false)}>
           <div
             className="flex h-full w-[min(440px,92vw)] flex-col overflow-y-auto bg-white shadow-xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <ResultPanelHeader
-              turn={activeTurn}
-              tab={panelTab}
-              onTabChange={setPanelTab}
-              assetCount={assetCount}
-              onClose={() => setDrawerOpen(false)}
-            />
+            <div className="sticky top-0 z-10 border-b border-slate-200 bg-white px-3.5">
+              <div className="flex items-center justify-between gap-2 py-2">
+                <h2 className="text-[12px] font-semibold uppercase tracking-wide text-slate-500">资产</h2>
+                <button type="button" onClick={() => setDrawerOpen(false)} className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600" aria-label="关闭资产面板">
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
             <div className="p-3">
-              {panelTab === "result" ? (
-                hasOutcome ? (
-                  <ResultPanel outcome={activeOutcome} />
-                ) : (
-                  <p className="py-10 text-center text-[12px] text-slate-400">这一轮还没有结果</p>
-                )
-              ) : (
-                <ConversationAssets
-                  conversationId={conversationId}
-                  refreshKey={turnRefreshKey}
-                  currentTurnId={activeTurnId}
-                  onOpenTurn={(turnId) => {
-                    setActiveTurnId(turnId);
-                    setPanelTab("result");
-                  }}
-                />
-              )}
+              <ConversationAssets conversationId={conversationId} refreshKey={turnRefreshKey} currentTurnId={activeTurnId} />
             </div>
           </div>
         </div>
@@ -594,57 +601,6 @@ export function ChatWorkspace({
 function elapsedOf(turn: { startedAt: number; status: string; durationMs: number }): number {
   if (turn.status !== "running") return turn.durationMs;
   return Math.max(0, Date.now() - turn.startedAt);
-}
-
-function ResultPanelHeader({
-  turn,
-  tab,
-  onTabChange,
-  assetCount,
-  onClose,
-}: {
-  turn: { question: string; status: string } | null;
-  tab: "result" | "assets";
-  onTabChange: (t: "result" | "assets") => void;
-  assetCount: number;
-  onClose: () => void;
-}) {
-  return (
-    <div className="sticky top-0 z-10 border-b border-slate-200 bg-white px-3.5">
-      <div className="flex items-center justify-between gap-2 pt-2">
-        <div className="flex items-center gap-0.5" role="tablist" aria-label="结果面板视图">
-          <TabButton active={tab === "result"} onClick={() => onTabChange("result")}>
-            结果
-          </TabButton>
-          <TabButton active={tab === "assets"} onClick={() => onTabChange("assets")}>
-            资产
-            {assetCount > 0 && <span className="num ml-1 text-[10px] font-normal text-slate-400">{assetCount}</span>}
-          </TabButton>
-        </div>
-        <button type="button" onClick={onClose} className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600" aria-label="关闭结果面板">
-          <X className="h-3.5 w-3.5" />
-        </button>
-      </div>
-      {tab === "result" && turn && <p className="pb-2 pt-1 line-clamp-1 text-[12px] text-slate-600">{turn.question}</p>}
-    </div>
-  );
-}
-
-function TabButton({ active, onClick, children }: { active: boolean; onClick: () => void; children: React.ReactNode }) {
-  return (
-    <button
-      type="button"
-      role="tab"
-      aria-selected={active}
-      onClick={onClick}
-      className={cn(
-        "rounded-t-md border-b-2 px-2 py-1.5 text-[12px] font-semibold transition-colors",
-        active ? "border-brand-600 text-slate-800" : "border-transparent text-slate-400 hover:text-slate-600",
-      )}
-    >
-      {children}
-    </button>
-  );
 }
 
 /** 当前会话标题（列表里找不到时回落到「智能问数」） */

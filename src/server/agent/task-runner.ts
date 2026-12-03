@@ -21,6 +21,8 @@ import {
   type TraceItem,
 } from "./run-stream";
 import type { SessionUser } from "@/server/auth";
+import { closeAskSession, getAskSession } from "./ask-user";
+import { finishRunningTurn, registerRunningTurn, unregisterRunningTurn } from "./turn-registry";
 
 export type RunTaskParams = {
   taskId: string;
@@ -39,6 +41,13 @@ export type RunTaskParams = {
   signal?: AbortSignal;
   /** 事件出口（HTTP 层写 SSE，测试里收集数组） */
   emit: (event: TaskStreamEvent) => void;
+  /**
+   * 这一轮被重新打开继续跑（用户回答完 `ask_user` 之后）。
+   *
+   * 重连时任务已经在跑，前端**不该**再出现一个「新一轮」卡片：不重发 task_start，
+   * 直接接着推后续步骤与最终 done。
+   */
+  resuming?: boolean;
 };
 
 export type RunTaskResult = {
@@ -59,13 +68,27 @@ export type RunTaskResult = {
 export async function runTask(params: RunTaskParams): Promise<RunTaskResult> {
   const startedAt = Date.now();
   const folder = new TaskFolder(params.emit, params.user.id);
-
-  params.emit({
-    type: "task_start",
-    taskId: params.taskId,
+  /**
+   * 登记「这一轮正在跑」+ 本轮的累积快照。
+   *
+   * 两个用途：用户刷新 / 切页回来后能接上还在等答案的那一轮；
+   * 即便在等答案期间浏览器断连、任务跑完，也能把结果落库（否则那条 turn 会永远停在 running）。
+   */
+  const turnState = registerRunningTurn(params.conversationId ?? null, {
+    turnId: params.taskId,
     input: params.input,
-    startedAt,
+    user: params.user,
   });
+  let finished = false;
+
+  if (!params.resuming) {
+    params.emit({
+      type: "task_start",
+      taskId: params.taskId,
+      input: params.input,
+      startedAt,
+    });
+  }
 
   try {
     const run = await runAgent({
@@ -93,6 +116,15 @@ export async function runTask(params: RunTaskParams): Promise<RunTaskResult> {
     folder.settle();
     folder.settleTrace();
     folder.finalize(outcome);
+    turnState.finish = {
+      status,
+      steps: folder.snapshot.steps,
+      phases: folder.snapshot.phases,
+      outcome,
+      trace: folder.trace,
+      durationMs: run.durationMs,
+    };
+    finished = true;
     params.emit({ type: "done", status, taskId: params.taskId, durationMs: run.durationMs });
     return { status, outcome, trace: folder.trace, durationMs: run.durationMs };
   } catch (e) {
@@ -100,6 +132,16 @@ export async function runTask(params: RunTaskParams): Promise<RunTaskResult> {
     const durationMs = Date.now() - startedAt;
     params.emit({ type: "failed", taskId: params.taskId, message, durationMs });
     folder.settleTrace();
+    turnState.finish = {
+      status: "error",
+      steps: folder.snapshot.steps,
+      phases: folder.snapshot.phases,
+      outcome: null,
+      trace: folder.trace,
+      error: message,
+      durationMs,
+    };
+    finished = true;
     return {
       status: "error",
       error: message,
@@ -107,6 +149,28 @@ export async function runTask(params: RunTaskParams): Promise<RunTaskResult> {
       outcome: { summary: "", explanation: "", chart: { type: "table" }, results: [], warnings: [] },
       trace: folder.trace,
     };
+  } finally {
+    /**
+     * 本轮结束：还没被回答的问题就地失效。
+     *
+     * 正常路径下 `runAgent` 在 prompt 返回时就已经释放；这里兜住「runAgent 自己抛异常」
+     * 的情况（模型未配置、构造会话失败）—— 那种时候不会有 prompt 返回可等。
+     * 不释放的话，等待中的 `ask_user` 会永远挂着，下一次提问还会被它挡住。
+     */
+    if (params.conversationId) closeAskSession(getAskSession(params.conversationId));
+    /**
+     * 结果落库放在这里而不是交给 HTTP 层：SSE 连接可能早就断了（用户在等答案时刷新），
+     * 那一轮跑完时已经没有「发起它的请求」可以负责写库 —— 不在这里兜住，
+     * 这条 turn 会永远停在 running。
+     *
+     * 不 await：落库不该拖慢收尾（工作流引擎可能不允许 finally 里 await），
+     * HTTP 层紧接着还会再调一次，`finishRunningTurn` 只让先到的那一方写。
+     */
+    if (finished) {
+      void finishRunningTurn(params.conversationId ?? null, params.taskId).catch(() => undefined);
+    } else {
+      unregisterRunningTurn(params.conversationId ?? null, params.taskId);
+    }
   }
 }
 

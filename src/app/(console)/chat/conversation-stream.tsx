@@ -27,24 +27,27 @@ import {
   BarChart3,
   Database,
   ListTree,
+  HelpCircle,
 } from "lucide-react";
 import { cn } from "@/components/ui/cn";
 import { StepTimeline, formatMs } from "./step-timeline";
 import { LiveActivity } from "./live-activity";
-import type { TurnItem } from "./chat-types";
+import { QuestionCard } from "./question-card";
+import type { TurnItem, TurnQuestion } from "./chat-types";
 
 export function ConversationStream({
   turns,
   running,
-  activeTurnId,
-  onOpenResult,
+  pendingQuestion,
+  onAnswer,
   onOpenTrace,
   containerRef,
 }: {
   turns: TurnItem[];
   running: boolean;
-  activeTurnId: string | null;
-  onOpenResult: (turnId: string) => void;
+  /** 正在等用户回答的问题（对应的那一轮会渲染一张高亮的提问卡） */
+  pendingQuestion?: TurnQuestion | null;
+  onAnswer?: (q: TurnQuestion, text: string) => void;
   onOpenTrace: (turnId: string) => void;
   containerRef: React.RefObject<HTMLDivElement | null>;
 }) {
@@ -63,10 +66,10 @@ export function ConversationStream({
     <div className="mx-auto w-full max-w-3xl space-y-8 px-4 py-6 sm:px-6">
       {turns.map((turn, i) => {
         const isLive = turn.status === "running";
+        const isWaiting = turn.status === "waiting";
         const open = expanded[turn.turnId] ?? false;
         const hasProcess = turn.steps.length > 0;
         const summaryLine = processSummary(turn);
-        const isActive = turn.turnId === activeTurnId;
 
         return (
           <div key={turn.turnId} className="space-y-3">
@@ -83,9 +86,24 @@ export function ConversationStream({
                 <Sparkles className="h-3.5 w-3.5" />
               </div>
               <div className="min-w-0 flex-1 space-y-2">
+                {/* Agent 的提问（ask_user）：本轮还没结束，只是停下来等人 */}
+                {(turn.questions ?? []).map((q) => (
+                  <QuestionCard
+                    key={q.id}
+                    question={q}
+                    active={pendingQuestion?.id === q.id}
+                    onAnswer={(qq, text) => onAnswer?.(qq, text)}
+                  />
+                ))}
+
                 {/* 执行过程：一行摘要，点开是完整时间线 */}
                 {(hasProcess || isLive) && (
-                  <div className={cn("rounded-lg border", isLive ? "border-brand-200 bg-brand-50/40" : "border-slate-200 bg-white")}>
+                  <div
+                    className={cn(
+                      "rounded-lg border",
+                      isLive ? "border-brand-200 bg-brand-50/40" : isWaiting ? "border-amber-200 bg-amber-50/30" : "border-slate-200 bg-white",
+                    )}
+                  >
                     <button
                       type="button"
                       onClick={() => setExpanded((e) => ({ ...e, [turn.turnId]: !open }))}
@@ -166,24 +184,8 @@ export function ConversationStream({
                   </ul>
                 )}
 
-                {/* 入口：结果（这一轮结束后才给）+ 轨迹（执行中也能看） */}
+                {/* 入口：轨迹（执行中也能看）。结果在回答里、资产在右栏，这里不再重复给入口 */}
                 <div className="flex flex-wrap items-center gap-2">
-                  {!isLive && hasResult(turn) && (
-                    <button
-                      type="button"
-                      onClick={() => onOpenResult(turn.turnId)}
-                      className={cn(
-                        "inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[12px] font-medium transition-colors",
-                        isActive
-                          ? "border-brand-300 bg-brand-50 text-brand-800"
-                          : "border-slate-200 bg-white text-slate-700 hover:border-brand-300 hover:bg-brand-50/50",
-                      )}
-                    >
-                      <Table2 className="h-3.5 w-3.5" />
-                      {resultLabel(turn)}
-                      <ChevronRight className="h-3 w-3" />
-                    </button>
-                  )}
                   {turn.trace.length > 0 && (
                     <button
                       type="button"
@@ -211,7 +213,9 @@ export function ConversationStream({
 /** 「5 个步骤 · 8.2s · 3 张候选表」——过程的状态压缩成一行 */
 function processSummary(turn: TurnItem): string {
   const parts: string[] = [];
-  if (turn.status === "running") {
+  if (turn.status === "waiting") {
+    parts.push("等你回答");
+  } else if (turn.status === "running") {
     parts.push("执行中");
   } else {
     parts.push(turn.steps.length > 0 ? `${turn.steps.length} 个步骤` : "未调用工具");
@@ -225,31 +229,11 @@ function processSummary(turn: TurnItem): string {
 }
 
 function ProcessStatus({ status, running }: { status: TurnItem["status"]; running: boolean }) {
+  if (status === "waiting") return <HelpCircle className="h-3.5 w-3.5 shrink-0 text-amber-600" />;
   if (running) return <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-brand-700" />;
   if (status === "error") return <XCircle className="h-3.5 w-3.5 shrink-0 text-red-600" />;
   if (status === "aborted") return <CircleSlash className="h-3.5 w-3.5 shrink-0 text-slate-400" />;
   return <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600" />;
-}
-
-/* ------------------------------------------------------------------ 结果入口 */
-
-function hasResult(turn: TurnItem): boolean {
-  const o = turn.outcome;
-  return Boolean(o.dataset?.rows?.length || o.query || o.evidence?.tables?.length);
-}
-
-function resultLabel(turn: TurnItem): string {
-  const rows = turn.outcome.dataset?.rows?.length;
-  const chart = turn.outcome.chart?.type;
-  if (rows) {
-    return chart && chart !== "table" ? `查看结果 · ${rows} 行 · ${chartText(chart)}` : `查看结果 · ${rows} 行`;
-  }
-  if (turn.outcome.query) return "查看执行的 SQL";
-  return "查看依据";
-}
-
-function chartText(type: string): string {
-  return type === "bar" ? "柱状图" : type === "line" ? "折线图" : type === "pie" ? "饼图" : type === "kpi" ? "指标卡" : "表格";
 }
 
 /**

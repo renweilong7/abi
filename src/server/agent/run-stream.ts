@@ -158,7 +158,7 @@ export type TaskOutcome = {
 };
 
 /** 任务状态 */
-export type TaskStatus = "running" | "success" | "error" | "aborted";
+export type TaskStatus = "running" | "waiting" | "success" | "error" | "aborted";
 
 /* ------------------------------------------------------------------ 事件流 */
 
@@ -186,6 +186,31 @@ export type TaskStreamEvent =
    * 每次重发全量最简单可靠，前端也不必维护合并逻辑。
    */
   | { type: "trace"; items: TraceItem[] }
+  /**
+   * Agent 通过 `ask_user` 向用户提问：本轮**没有结束**，正在等用户答复。
+   *
+   * 与「另起一轮消息」的区别：答复后模型在同一条思路上继续，历史里不会多出一条
+   * 用户问题。前端把这张卡渲染在对话流里，用户的输入框在等待期间变成作答框。
+   */
+  | {
+      type: "question";
+      id: string;
+      turnId: string | null;
+      question: string;
+      options?: string[];
+      allowCustom: boolean;
+      kind: "clarify" | "confirm";
+      context?: string;
+      elapsedMs: number;
+    }
+  /** 问题已有结论：用户答了（带 answer），或已失效（带 reason：超时 / 停止 / 本轮结束） */
+  | {
+      type: "question_closed";
+      id: string;
+      answer?: string;
+      reason?: "timeout" | "aborted" | "run_ended" | "unavailable";
+      elapsedMs: number;
+    }
   /** 任务结束 */
   | { type: "done"; status: TaskStatus; taskId: string; durationMs: number; error?: string }
   /** 过程性错误（如模型未配置）：任务已结束，附带可操作提示 */
@@ -259,6 +284,7 @@ export const STEP_LABEL: Record<string, string> = {
   get_table_detail: "读取表结构",
   get_table_relations: "分析关联子图",
   execute_sql: "执行查询",
+  ask_user: "向用户提问",
 };
 
 /**
@@ -266,6 +292,7 @@ export const STEP_LABEL: Record<string, string> = {
  *
  * search_assets 必须独立：「定位资产」是用户最关心的决策点，折叠掉就看不出 Agent 在找什么。
  * list_datasources 与 get_table_detail 等是查资料的动作，塞进所属步骤的 sideCalls 更清爽。
+
  */
 const STANDALONE = new Set(["search_assets", "execute_sql"]);
 
@@ -360,6 +387,8 @@ export class TaskFolder {
   /** 阶段 → 该阶段最后一个**非独立**步骤（用于累加 sideCalls） */
   private carriedByPhase = new Map<StepPhase, TaskStep>();
   private emittedPhases = new Set<StepPhase>();
+  /** 已发出的阶段（按出现顺序；落库后回放用） */
+  private phases: TaskPhase[] = [];
   private seq = 0;
   private outcome: Partial<TaskOutcome> = { warnings: [] };
   private evidence: TaskEvidence = { tables: [], metrics: [], unmatchedTokens: [] };
@@ -489,6 +518,24 @@ export class TaskFolder {
           output: { text: event.text },
           meta: { model: this.modelName, tokens: event.usage },
         });
+        break;
+      }
+      /**
+       * 提问：直接下发一张问题卡。
+       *
+       * 不建步骤、也不进轨迹 —— 它是**等用户**，不是 Agent 干活的进度；
+       * 强行塞进时间线会让「此刻在等谁」变得看不出来。
+       */
+      case "question": {
+        const { type, ...rest } = event;
+        void type;
+        this.emit({ type: "question", ...rest, elapsedMs: this.elapsed() });
+        break;
+      }
+      case "question_closed": {
+        const { type, ...rest } = event;
+        void type;
+        this.emit({ type: "question_closed", ...rest, elapsedMs: this.elapsed() });
         break;
       }
       case "assistant_message":
@@ -765,6 +812,11 @@ export class TaskFolder {
     return this.traceItems;
   }
 
+  /** 步骤与阶段快照（供落库：连接断掉的轮次跑完后由 runTask 写库） */
+  get snapshot(): { steps: TaskStep[]; phases: TaskPhase[] } {
+    return { steps: this.steps, phases: this.phases };
+  }
+
   /** 把仍处于 running 的轨迹项收尾（中断的模型/工具调用不会有结束事件） */
   settleTrace(): void {
     for (const item of this.traceItems) {
@@ -872,7 +924,9 @@ export class TaskFolder {
   private ensurePhase(phase: StepPhase): void {
     if (this.emittedPhases.has(phase)) return;
     this.emittedPhases.add(phase);
-    this.emit({ type: "phase", phase: { phase, ...PHASE_TEXT[phase] }, elapsedMs: this.elapsed() });
+    const full: TaskPhase = { phase, ...PHASE_TEXT[phase] };
+    this.phases.push(full);
+    this.emit({ type: "phase", phase: full, elapsedMs: this.elapsed() });
   }
 
   private addTable(t: TaskEvidence["tables"][number]): void {

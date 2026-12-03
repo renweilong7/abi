@@ -13,6 +13,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { z } from "zod";
 import { ALL_TOOLS, runTool, type ToolDef } from "@/server/tools/registry";
 import type { ToolContext } from "@/server/tools/context";
+import { askUserTool } from "./ask-user";
 
 /**
  * Zod → TypeBox（JSON Schema）转换。
@@ -108,6 +109,14 @@ function toPiResult(data: unknown) {
   };
 }
 
+/**
+ * Pi 内置的编码工具（文件 + shell）。
+ *
+ * `createAgentSession` 的 `excludeTools` 必须逐个点名排除它们：ABI 只用自己注册的数据治理工具，
+ * 文件系统与任意命令执行都不该出现在问数 Agent 手里。
+ */
+export const PI_EXCLUDED_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "ls", "powershell"];
+
 function toPiError(message: string, code?: string) {
   return {
     content: [{ type: "text" as const, text: toolResultText({ error: { code: code ?? "internal", message } }) }],
@@ -120,6 +129,7 @@ function toPiError(message: string, code?: string) {
  * 把一个 ABI 工具包装成 Pi 的自定义工具描述。
  *
  * 参数形如 `{ toolCallId, params, signal, onUpdate, ctx }`，这里只用到 params。
+ * （signal 只有 ask_user 需要：用户点「停止」时要立刻结束等待，见 `adaptAskUserTool`。）
  */
 export function adaptTool(def: ToolDef<unknown, unknown>, ctx: ToolContext) {
   return {
@@ -142,6 +152,42 @@ export function adaptTool(def: ToolDef<unknown, unknown>, ctx: ToolContext) {
 }
 
 /**
+ * `ask_user` 的 Pi 工具描述。
+ *
+ * 它**不在 `ALL_TOOLS` 里**：MCP 的 tools/list 不能出现它（外部 Agent 自带提问能力，
+ * 重复暴露会冲突），所以这里单独注册，只给内置 Agent 用。
+ */
+export function adaptAskUserTool(ctx: ToolContext) {
+  return {
+    name: askUserTool.name,
+    label: "向用户提问",
+    description: askUserTool.description,
+    parameters: zodToTypeBox(askUserTool.input),
+    execute: async (toolCallId: string, params: unknown, signal?: AbortSignal) => {
+      void toolCallId;
+      // 没有提问通道（非内置 Agent 的上下文 / 评测）时，明确告诉模型「问不了」，
+      // 而不是让它以为用户选了「不回答」
+      if (!ctx.ask) {
+        return toPiError("当前环境不支持向用户提问。请用现有信息继续，并在回答里说明你做的假设。", "unsupported");
+      }
+      const parsed = askUserTool.input.safeParse(params ?? {});
+      if (!parsed.success) {
+        return toPiError(`参数不合法：${parsed.error.issues[0]?.message ?? "缺少 question"}`, "invalid_input");
+      }
+      const out = await ctx.ask(parsed.data, signal);
+      if (out.status === "answered") {
+        return toPiResult({ status: out.status, answer: out.answer, selectedOption: out.index >= 0 ? out.index : undefined });
+      }
+      // 没答上：工具本身不算失败（模型要继续干活），但要让模型看到原因与该怎么办
+      return {
+        content: [{ type: "text" as const, text: out.message }],
+        details: { data: out },
+      };
+    },
+  };
+}
+
+/**
  * 生成一个 Pi 扩展工厂：把全部 ABI 工具注册进去。
  *
  * 用法：
@@ -153,5 +199,9 @@ export function abiToolsExtension(ctx: ToolContext) {
       // Pi 的 ToolDefinition 类型比我们构造的对象宽（含渲染器等可选字段），这里断言成它接受的形状
       pi.registerTool(adaptTool(def, ctx) as never);
     }
+    // 只在内置 Agent 的上下文里注册（ctx.ask 由 runAgent 注入）；MCP 链路根本不会走到这里
+    if (ctx.ask) pi.registerTool(adaptAskUserTool(ctx) as never);
   };
 }
+
+

@@ -9,7 +9,13 @@
  *   - 没有：先建会话（用本次问题当标题），再写入第一轮
  *
  * 事件流与 `server/agent/run-stream.ts` 的 `TaskStreamEvent` 一致，额外多一个
- * `conversation` 事件，把「这次落在哪个会话」提前告诉前端（首轮时前端还不知道 id）。
+ * `turn_start` 事件，把「这次落在哪个会话 / 哪一轮」提前告诉前端（首轮时前端还不知道 id）。
+ *
+ * 「等用户回答」：模型用 `ask_user` 提问时这一轮**不会结束**，只是暂停。
+ *   - 此时若连接还开着，问题卡与之后的所有步骤都走同一条流；
+ *   - 若连接断了（刷新 / 切页），任务仍在进程里等答案。用户作答走
+ *     `POST /api/conversations/turn/answer`，它会把这一轮重新接上并继续。
+ *   - `GET` 用来问「这个会话里有没有正在等我的轮次」。
  */
 import { NextRequest } from "next/server";
 import { requirePermission } from "@/server/auth";
@@ -18,12 +24,13 @@ import { db } from "@/server/db";
 import { datasources } from "@/server/db/schema";
 import { eq } from "drizzle-orm";
 import { z } from "zod";
-import { runTask } from "@/server/agent/task-runner";
-import type { TaskInput, TaskPhase, TaskStep } from "@/server/agent/run-stream";
+import { streamTurn } from "@/server/agent/turn-runner";
+import { getPendingQuestion } from "@/server/agent/ask-user";
+import { getRunningTurn, type TurnStreamInfo } from "@/server/agent/turn-registry";
+import type { TaskInput } from "@/server/agent/run-stream";
 import {
   createConversation,
   createTurn,
-  finishTurn,
   getConversation,
   loadConversationHistory,
   touchConversation,
@@ -77,102 +84,63 @@ export async function POST(req: NextRequest) {
 
   const history = await loadConversationHistory(conversationId, user.id);
 
-  const encoder = new TextEncoder();
-  const steps: TaskStep[] = [];
-  const phases: TaskPhase[] = [];
-
-  const stream = new ReadableStream<Uint8Array>({
-    async start(controller) {
-      let closed = false;
-      const send = (event: unknown) => {
-        if (closed) return;
-        try {
-          controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
-        } catch {
-          closed = true;
-        }
-      };
-      const heartbeat = setInterval(() => {
-        if (closed) return;
-        try {
-          controller.enqueue(encoder.encode(": ping\n\n"));
-        } catch {
-          closed = true;
-        }
-      }, 15_000);
-
-      // 先告诉前端「这一轮落在哪个会话 / 哪一轮」，首轮时前端据此切换左侧选中项
-      send({
-        type: "turn_start",
-        conversationId,
-        turnId: turn.id,
-        seq: turn.seq,
-        question: taskInput.question,
-        input: taskInput,
-        startedAt: Date.now(),
-      });
-
-      try {
-        const result = await runTask({
-          taskId: turn.id,
-          conversationId,
-          user,
-          input: taskInput,
-          history,
-          signal: req.signal,
-          emit: (event) => {
-            if (event.type === "step") {
-              const i = steps.findIndex((s) => s.id === event.step.id);
-              if (i >= 0) steps[i] = event.step;
-              else steps.push(event.step);
-            } else if (event.type === "phase") {
-              phases.push(event.phase);
-            }
-            send(event);
-          },
-        });
-
-        await finishTurn({
-          id: turn.id,
-          status: result.status,
-          steps,
-          phases,
-          outcome: result.status === "error" ? null : result.outcome,
-          trace: result.trace,
-          error: result.error,
-          durationMs: result.durationMs,
-        });
-        await touchConversation(conversationId!);
-      } catch (e) {
-        const message = (e as Error).message ?? "本轮执行失败";
-        send({ type: "failed", taskId: turn.id, message, durationMs: 0 });
-        await finishTurn({
-          id: turn.id,
-          status: "error",
-          steps,
-          phases,
-          outcome: null,
-          error: message,
-          durationMs: 0,
-        }).catch(() => undefined);
-      } finally {
-        clearInterval(heartbeat);
-        closed = true;
-        try {
-          controller.close();
-        } catch {
-          /* 客户端已断开 */
-        }
-      }
+  return streamTurn({
+    turnId: turn.id,
+    conversationId,
+    user,
+    input: taskInput,
+    history,
+    signal: req.signal,
+    // 先告诉前端「这一轮落在哪个会话 / 哪一轮」，首轮时前端据此切换左侧选中项
+    before: {
+      type: "turn_start",
+      conversationId,
+      turnId: turn.id,
+      seq: turn.seq,
+      question: taskInput.question,
+      input: taskInput,
+      startedAt: Date.now(),
     },
   });
+}
 
-  return new Response(stream, {
-    headers: {
-      "Content-Type": "text/event-stream; charset=utf-8",
-      "Cache-Control": "no-cache, no-transform",
-      Connection: "keep-alive",
-      "X-Accel-Buffering": "no",
-    },
-  });
+/**
+ * 查询某会话「有没有正在跑的轮次、是不是在等用户回答」。
+ *
+ *   GET /api/conversations/turn?conversationId=xxx
+ *
+ * 没有进行中的轮次时返回 `running: false`（不是 404）：这表示「一切正常，只是没人在等」。
+ * 前端打开会话时用它决定要不要接上那一轮（例如用户回答前刷新了页面）。
+ */
+export async function GET(req: NextRequest) {
+  const user = await requirePermission("ask:use").catch((e) => e as Error);
+  if (user instanceof Error) return Response.json({ error: user.message }, { status: 401 });
+
+  const conversationId = req.nextUrl.searchParams.get("conversationId");
+  if (!conversationId) return fail(400, "缺少 conversationId");
+
+  // 归属校验：只能看到自己会话里的运行
+  const conv = await getConversation(conversationId, user.id);
+  if (!conv) return fail(404, "会话不存在");
+
+  const running = getRunningTurn(conversationId);
+  const question = getPendingQuestion(conversationId);
+  const info: TurnStreamInfo = {
+    running: Boolean(running),
+    turnId: running?.turnId ?? question?.turnId ?? null,
+    input: running?.input ?? null,
+    awaitingAnswer: Boolean(question),
+    question: question
+      ? {
+          id: question.id,
+          turnId: question.turnId,
+          question: question.question,
+          options: question.options,
+          allowCustom: question.allowCustom,
+          kind: question.kind,
+          context: question.context,
+        }
+      : null,
+  };
+  return Response.json(info);
 }

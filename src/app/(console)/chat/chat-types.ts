@@ -109,7 +109,40 @@ export type TaskOutcome = {
   warnings: string[];
 };
 
-export type TaskStatus = "running" | "success" | "error" | "aborted";
+/**
+ * 一轮的状态。
+ *
+ * `waiting` 不是独立的终态：它是「这一轮还没完，但正卡在等用户回答」——
+ * 前端据此把输入框切成作答态、把「执行中」显示成「等你回答」。
+ */
+export type TaskStatus = "running" | "waiting" | "success" | "error" | "aborted";
+
+/**
+ * `GET /api/conversations/turn?conversationId=` 的返回：
+ * 这个会话里有没有还在跑的轮次、是不是在等用户回答（刷新后重新接上用）。
+ */
+export type TurnStreamInfo = {
+  running: boolean;
+  turnId: string | null;
+  input: { question: string; datasourceId: string; datasourceName: string; datasourceType: string } | null;
+  awaitingAnswer: boolean;
+  question: Omit<TurnQuestion, "answer" | "closedReason"> | null;
+};
+
+/** Agent 通过 ask_user 提出的问题（本轮暂停等用户） */
+export type TurnQuestion = {
+  id: string;
+  turnId: string | null;
+  question: string;
+  options?: string[];
+  allowCustom: boolean;
+  kind: "clarify" | "confirm";
+  context?: string;
+  /** 用户已答的内容；有它就不再接受作答 */
+  answer?: string;
+  /** 问题已失效（超时 / 本轮结束 / 用户停止） */
+  closedReason?: "timeout" | "aborted" | "run_ended" | "unavailable";
+};
 
 export type TaskInput = {
   question: string;
@@ -180,6 +213,8 @@ export type TurnItem = {
   durationMs: number;
   /** 本轮开始时刻（ms），用于计算「已运行多久」 */
   startedAt: number;
+  /** 模型提出的问题（可能多次，按提出顺序） */
+  questions?: TurnQuestion[];
 };
 
 /* ------------------------------------------------------------------ 事件 */
@@ -199,6 +234,29 @@ export type TurnStreamEvent =
   | { type: "trace"; items: TraceItem[] }
   | { type: "text"; delta: string }
   | { type: "outcome"; outcome: Partial<TaskOutcome> }
+  /**
+   * 模型提问：本轮**暂停**等用户回答，不是新的一轮。
+   *
+   * 答复走后端 `/api/conversations/turn/answer`，它返回的是继续执行这个同一轮的另一条 SSE 流。
+   */
+  | {
+      type: "question";
+      id: string;
+      turnId: string | null;
+      question: string;
+      options?: string[];
+      allowCustom: boolean;
+      kind: "clarify" | "confirm";
+      context?: string;
+      elapsedMs: number;
+    }
+  | {
+      type: "question_closed";
+      id: string;
+      answer?: string;
+      reason?: "timeout" | "aborted" | "run_ended" | "unavailable";
+      elapsedMs: number;
+    }
   | { type: "done"; status: TaskStatus; taskId: string; durationMs: number; error?: string }
   | { type: "failed"; taskId: string; message: string; durationMs: number };
 
@@ -216,6 +274,7 @@ export const TOOL_LABEL: Record<string, string> = {
   probe_column_values: "探测字段取值",
   execute_sql: "执行查询",
   list_query_runs: "查看历史结果",
+  ask_user: "向用户提问",
 };
 
 export function stepLabel(step: TaskStep): string {
@@ -231,6 +290,7 @@ export function stepLabel(step: TaskStep): string {
 
 /** 轮次的一句话状态 */
 export function turnStatusLabel(status: TaskStatus, running: boolean): string {
+  if (status === "waiting") return "等你回答";
   if (running) return "执行中";
   switch (status) {
     case "success":
