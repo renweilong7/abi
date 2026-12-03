@@ -4,7 +4,7 @@
  * 实现 MCP 的 tools 能力（设计文档 §5）：
  *   - initialize      握手，声明协议版本与 capabilities.tools
  *   - notifications/initialized  客户端确认（无响应）
- *   - tools/list      列出 9 个工具及其 JSON Schema
+ *   - tools/list      列出全部已注册工具及其 JSON Schema（见 registry.ts 的 ALL_TOOLS）
  *   - tools/call      调用工具，结果包成 `content: [{type:"text"}]`
  *   - ping           保活
  *

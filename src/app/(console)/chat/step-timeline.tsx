@@ -8,7 +8,7 @@
  *
  * 设计取舍：
  *   - 不做折叠动画的「猜进度」：步骤状态完全来自服务端事件
- *   - 查资料的多次调用折叠成 `×N`，避免 9 个工具的流程摊成十几行
+ *   - 查资料的多次调用折叠成 `×N`，避免多工具流程摊成十几行
  *   - 每一步的「结论」是 Agent 真正拿到的东西（10 张候选表 / 5 行），而不是「已完成」
  */
 import { Check, X, Loader2, Search, Table2, Database, Play, GitMerge, ChevronRight } from "lucide-react";

@@ -7,7 +7,7 @@
  * 这里把 Pi 的细粒度事件（text_delta / tool_execution_start …）**折叠成阶段快照**：
  *   - 一次工具调用 = 一个 TaskStep（running → ok/error），带上入参摘要与结论
  *   - 辅助工具（list_datasources / search_assets / get_table_detail）归入相应阶段，
- *     不在主时间线上各占一行 —— 否则 9 个工具的流程会被摊成十几行噪音
+ *     不在主时间线上各占一行 —— 否则多工具流程会被摊成十几行噪音
  *   - 阶段小标题由代码判定（「确认环境」「定位资产」「执行查询」），出现在第一次命中时
  *
  * 好处：前端只认这一套事件，Pi / MCP / 未来别的 SDK 的差异都被关在 `agent/` 里。
