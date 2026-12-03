@@ -25,7 +25,6 @@ import {
   conditionSql,
 } from "../src/server/govern/relation-conditions";
 import type { RelationCondition } from "../src/server/govern/relation-conditions";
-import { fixChineseIdentifiers, fixAsAliases } from "../src/server/sql/fixup";
 
 let passed = 0;
 let failed = 0;

@@ -9,7 +9,7 @@
 import { createClient } from "@libsql/client";
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { createHash, createCipheriv, randomBytes, scryptSync } from "node:crypto";
+import { randomBytes, scryptSync } from "node:crypto";
 
 const ROOT = process.cwd();
 const DATA_DIR = path.join(ROOT, "data");
@@ -17,19 +17,9 @@ mkdirSync(DATA_DIR, { recursive: true });
 const ABI_DB = path.join(DATA_DIR, "abi.db");
 const DEMO_DB = path.join(DATA_DIR, "demo.db");
 
-function secret(): string {
-  return process.env.ABI_SECRET ?? "abi-dev-secret-change-me-in-production";
-}
 function hashPassword(password: string): string {
   const salt = randomBytes(16).toString("hex");
   return `scrypt$${salt}$${scryptSync(password, salt, 64).toString("hex")}`;
-}
-function encrypt(plain: string): string {
-  const key = createHash("sha256").update(secret()).update("enc").digest();
-  const iv = randomBytes(12);
-  const cipher = createCipheriv("aes-256-gcm", key, iv);
-  const enc = Buffer.concat([cipher.update(plain, "utf8"), cipher.final()]);
-  return `v1:${iv.toString("base64")}:${cipher.getAuthTag().toString("base64")}:${enc.toString("base64")}`;
 }
 const id = () => randomBytes(9).toString("hex");
 const now = () => Math.floor(Date.now() / 1000);

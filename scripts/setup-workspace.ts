@@ -29,8 +29,6 @@ import { Client } from "pg";
 const DB = process.env.ABI_WORKSPACE_DB || "mcp_workspace";
 const SCHEMA = "run_cache";
 
-type Admin = { url: string };
-
 /** 管理连接：优先 ABI_WORKSPACE_ADMIN_URL，否则由 ABI_WORKSPACE_URL 推导（替换 db 段） */
 function adminUrl(): string {
   if (process.env.ABI_WORKSPACE_ADMIN_URL) return process.env.ABI_WORKSPACE_ADMIN_URL;

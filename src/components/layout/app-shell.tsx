@@ -7,8 +7,6 @@ import {
   LayoutDashboard,
   Database,
   Layers,
-  Table2,
-  BookMarked,
   Tags,
   Ruler,
   ShieldCheck,

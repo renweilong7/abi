@@ -127,7 +127,6 @@ import { listQueryRunsTool } from "./list-query-runs";
  * 类型上它们各自不同，注册表统一收成 `ToolDef<any, any>`；
  * 单测与 Agent SDK 都通过 `toolNames()` / `getToolDef()` 访问，不直接 import 具体文件。
  */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
 export const ALL_TOOLS: ToolDef<any, any>[] = [
   listDatasourcesTool,
   searchAssetsTool,
@@ -144,7 +143,6 @@ export function toolNames(): string[] {
   return ALL_TOOLS.map((t) => t.name);
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function getToolDef(name: string): ToolDef<any, any> | undefined {
   return BY_NAME.get(name);
 }

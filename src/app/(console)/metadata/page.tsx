@@ -1,7 +1,7 @@
 import { redirect } from "next/navigation";
 import { db } from "@/server/db";
 import { datasources, objects, columns, semanticTables } from "@/server/db/schema";
-import { and, eq, inArray } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import { can, getSessionUser } from "@/server/auth";
 import { buildAccessPlan, loadGrantsFor, loadScopeRows, tableAllowed, type AccessPlan } from "@/server/policy/access";
 import { parseJson } from "@/lib/utils";

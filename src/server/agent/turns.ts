@@ -9,7 +9,7 @@
  * 追问时无法接上下文、左侧列表也退化成流水账。现在最外层是会话，轮次天然有序。
  */
 import { db } from "@/server/db";
-import { conversations, datasources, messages, modelConfigs, turns } from "@/server/db/schema";
+import { conversations, messages, modelConfigs, turns } from "@/server/db/schema";
 import { and, desc, eq, sql } from "drizzle-orm";
 import { nowSeconds } from "@/lib/utils";
 import type { TaskEvidence, TaskInput, TaskOutcome, TaskPhase, TaskStep, TaskStatus, TraceItem } from "./run-stream";

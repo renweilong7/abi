@@ -22,8 +22,7 @@
  */
 import type { RowRule, ColumnRule } from "@/server/db/schema";
 import type { Dialect } from "@/server/connectors";
-import { qualifyColumn } from "@/server/connectors";
-import { conditionTreeSql, isGroup, leavesOf, literalSql, predicateSql, type Predicate, type PredicateGroup } from "@/server/govern/predicate";
+import { conditionTreeSql, isGroup, leavesOf, type Predicate, type PredicateGroup } from "@/server/govern/predicate";
 import { applyRowRulesAst } from "@/server/sql/ast";
 
 export type EffectiveScope = {

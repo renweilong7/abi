@@ -6,9 +6,7 @@ import {
   Ruler,
   ShieldCheck,
   Sparkles,
-  BookMarked,
   Network,
-  ArrowRight,
   CheckCircle2,
   XCircle,
   Clock,
@@ -28,7 +26,7 @@ export default async function OverviewPage() {
   const user = await getSessionUser();
   if (!user) redirect("/login");
 
-  const [dsRows, objCount, metRows, qRules, qRes, recentRuns, userCount, semCount, recentObj] =
+  const [dsRows, objCount, metRows, qRules, qRes, recentRuns, , semCount, recentObj] =
     await Promise.all([
       db.select().from(datasources),
       db.select({ c: sql<number>`count(*)` }).from(objects).where(eq(objects.missing, 0)),

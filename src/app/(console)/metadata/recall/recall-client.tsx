@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { Search, Table2, AlertTriangle, Loader2, Ruler, Sparkles } from "lucide-react";
 import { PageHeader } from "@/components/ui/primitives";
 

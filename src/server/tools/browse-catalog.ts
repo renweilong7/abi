@@ -20,8 +20,6 @@
  * 不做相关度排序——那是 search_assets 的职责。
  */
 import { z } from "zod";
-import { db } from "@/server/db";
-import { fields } from "@/server/db/schema";
 import { loadFieldsByIds, loadFieldsOfTables, type Field } from "@/server/fields/store";
 import { domainsByObject, loadVisibleScope, type VisibleScope } from "./access-scope";
 import type { ToolContext } from "./context";

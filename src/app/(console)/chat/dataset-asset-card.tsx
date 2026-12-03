@@ -38,7 +38,6 @@ export function DatasetAssetCard({ dataset }: { dataset: TaskDataset }) {
   const [hasMore, setHasMore] = useState(dataset.hasMore);
 
   const runId = dataset.runId;
-  const cached = dataset.cached === true && Boolean(runId);
 
   /**
    * 过期判断：**本地时钟**先粗判，真正的权威判断在翻页时由服务端给 410。

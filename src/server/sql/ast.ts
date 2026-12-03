@@ -168,7 +168,7 @@ function walk(node: unknown, visit: (n: Record<string, unknown>) => void) {
   for (const key of Object.keys(obj)) walk(obj[key], visit);
 }
 
-function summarize(ast: Record<string, unknown>, dialect: Dialect): ParsedSql {
+function summarize(ast: Record<string, unknown>, _dialect: Dialect): ParsedSql {
   const tables: AstTableRef[] = [];
   const ctes = new Set<string>();
 

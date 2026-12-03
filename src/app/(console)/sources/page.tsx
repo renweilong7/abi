@@ -2,7 +2,7 @@ import { redirect } from "next/navigation";
 import { can, getSessionUser } from "@/server/auth";
 import { db } from "@/server/db";
 import { datasources, objects, columns, semanticTables, metrics } from "@/server/db/schema";
-import { desc, eq, sql } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { SourcesPage } from "./sources-tree-client";
 import { parseJson } from "@/lib/utils";
 import { buildAccessPlan, loadGrantsFor, loadScopeRows, tableAllowed, type AccessPlan } from "@/server/policy/access";

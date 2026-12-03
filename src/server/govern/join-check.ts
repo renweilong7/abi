@@ -25,7 +25,6 @@ import { db } from "@/server/db";
 import { objects, semanticRelations } from "@/server/db/schema";
 import { and, eq } from "drizzle-orm";
 import { parseCols } from "@/server/govern/relation-cols";
-import { parseConditions } from "@/server/govern/relation-conditions";
 import { scanFromTables, cteNames } from "@/server/policy/scope";
 import { parseSql } from "@/server/sql/ast";
 import type { Dialect } from "@/server/connectors";

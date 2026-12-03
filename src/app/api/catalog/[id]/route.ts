@@ -7,11 +7,10 @@ import { handle, json, fail } from "@/server/http";
 import { parseJson } from "@/lib/utils";
 import { getDriver } from "@/server/connectors/pool";
 import { accessPlanFor, tableAllowed } from "@/server/policy/access";
-import { applyRowRules, buildDefaultFilterIndex } from "@/server/policy/scope";
+import { applyRowRules } from "@/server/policy/scope";
 import { loadDefaultFilters, normalizeDefaultFilter } from "@/server/govern/default-filter";
 import { checkPredicates, conditionTreeSql, groupSize, parseConditionTree, type PredicateGroup } from "@/server/govern/predicate";
 import { logAudit } from "@/server/audit";
-import { guardSql } from "@/server/sql/guard";
 import { classifyColumn, guessColumnRole, guessSemanticType } from "@/server/govern/profile";
 import { GRAIN_NOTE_MAX_LEN, formatGrainKeys, parseGrainKeys, serializeGrainKeys, validateGrainKeys } from "@/server/govern/grain";
 

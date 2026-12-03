@@ -1,7 +1,7 @@
 import { NextRequest } from "next/server";
 import { db } from "@/server/db";
-import { datasources, datasourceGrants, objects, columns, qualityRules, semanticTables, metrics } from "@/server/db/schema";
-import { and, eq, sql } from "drizzle-orm";
+import { datasources, datasourceGrants, objects, columns, semanticTables, metrics } from "@/server/db/schema";
+import { eq } from "drizzle-orm";
 import { requirePermission, requireUser, can } from "@/server/auth";
 import { handle, json, fail } from "@/server/http";
 import { datasourceInput } from "@/server/validation";
@@ -11,7 +11,7 @@ import { invalidateDatasource } from "@/server/connectors/pool";
 import { newId, nowSeconds, parseJson, toJson } from "@/lib/utils";
 import { logAudit } from "@/server/audit";
 
-export async function GET(req: NextRequest) {
+export async function GET() {
   return handle(async () => {
     const user = await requireUser();
     if (!can(user, "source:read") && !can(user, "ask:use")) return fail(403, "没有权限");
@@ -32,7 +32,6 @@ export async function GET(req: NextRequest) {
       colInfo.set(c.objectId, cur);
     }
     const sem = await db.select().from(semanticTables);
-    const semObjects = new Set(sem.map((x) => x.objectId));
     const metricRows = await db.select().from(metrics);
     const metricBySem = new Map<string, number>();
     for (const m of metricRows) if (m.semanticTableId) metricBySem.set(m.semanticTableId, (metricBySem.get(m.semanticTableId) ?? 0) + 1);

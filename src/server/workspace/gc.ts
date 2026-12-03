@@ -22,7 +22,7 @@
  */
 import { countActiveRuns, findExpiredRuns, markCacheInactive, oldestActiveRuns } from "@/server/tools/result-runs";
 import { dropResultTable, listCacheTables } from "@/server/workspace/store";
-import { writerEnabled, workspaceStatus } from "@/server/workspace/pool";
+import { writerEnabled } from "@/server/workspace/pool";
 
 /** 单用户同时存活的结果表上限 */
 export const MAX_ACTIVE_RUNS_PER_USER = 200;

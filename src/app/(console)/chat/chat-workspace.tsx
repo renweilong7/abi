@@ -29,7 +29,6 @@ import {
   PanelRightOpen,
   X,
   ListTree,
-  Table2,
 } from "lucide-react";
 import Link from "next/link";
 import { cn } from "@/components/ui/cn";

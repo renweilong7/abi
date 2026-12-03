@@ -23,9 +23,9 @@
  */
 import { z } from "zod";
 import { db } from "@/server/db";
-import { datasources, objects, columns as cols, queryRuns } from "@/server/db/schema";
+import { datasources, objects, columns as cols } from "@/server/db/schema";
 import { and, eq, inArray } from "drizzle-orm";
-import { newId, nowSeconds } from "@/lib/utils";
+import { newId } from "@/lib/utils";
 import { tableAllowed } from "@/server/policy/access";
 import { applyRowRules, scanFromTables } from "@/server/policy/scope";
 import { guardSql } from "@/server/sql/guard";
