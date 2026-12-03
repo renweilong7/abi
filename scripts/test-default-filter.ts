@@ -208,13 +208,15 @@ test("与数据范围叠加：两者同时生效", () => {
   assert.equal(r.filters.length, 1, "数据范围仍然生效");
   assert.equal(r.enforced.length, 1, "默认筛选也生效");
   // 两层都下推到源表：行级条件由数据范围注入，默认筛选补进它所在的最内层查询块
-  assert.match(r.sql, /FROM \(SELECT \* FROM \(SELECT \* FROM fact_orders WHERE "status" = 'paid'\) fact_orders WHERE \(region <> ''\) AND "region" IN \('east'\)\) fact_orders/);
+  // 替身子查询必须沿用原引用已有的别名 `o`（曾经被换成表名 fact_orders，导致外层 o.xxx 悬空）
+  assert.match(r.sql, /FROM \(SELECT \* FROM \(SELECT \* FROM "?fact_orders"? WHERE "status" = 'paid'\)\s+(?:AS\s+)?"?fact_orders"? WHERE \(region <> ''\) AND "region" IN \('east'\)\)\s+(?:AS\s+)?"?o"?/);
+  assert.match(r.sql, /FROM \(SELECT \* FROM \(SELECT \* FROM "?fact_orders"? WHERE "status" = 'paid'\)/, "双层下推仍然存在");
   // 外层不再残留 WHERE：条件已整体落到子查询里
   assert.doesNotMatch(r.sql, /fact_orders WHERE (?:o\.)?region/);
   // 同一个查询块里两条约束都在：外层保留应用写的条件，行级规则用 AND 并入
   // 行级条件与原有 WHERE 一起下推到最内层，默认筛选在外层再包一层子查询
   assert.match(r.sql, /WHERE \(region <> ''\) AND "region" IN \('east'\)/);
-  assert.match(r.sql, /FROM \(SELECT \* FROM \(SELECT \* FROM fact_orders WHERE "status" = 'paid'\)/);
+  assert.match(r.sql, /FROM \(SELECT \* FROM \(SELECT \* FROM "?fact_orders"? WHERE "status" = 'paid'\)/);
 });
 
 /* ------------------------------------------------------------------ 连接符与括号 */
@@ -302,6 +304,116 @@ test("单纯出现列名（投影/排序）不算条件", () => {
 test("外层投影 + 已注入子查询：外层不应再被重复包装", () => {
   const r = run(`SELECT status FROM (SELECT * FROM fact_orders WHERE fact_orders.status = 'paid') fact_orders`);
   assert.equal(r.enforced.length, 0);
+});
+
+/* ------------------------------------------------------------------ 改写安全性回归 */
+
+/**
+ * 以下三条都是实测复现过的**越权/坏 SQL**，曾经静默通过：
+ *   - UNION 的第二支完全不注入过滤（用户能看到全量数据）
+ *   - 替身子查询丢掉原引用别名，导致外层 `o.xxx` 悬空、查询报错
+ * 记在这里防止回退。
+ */
+const safetyScope = {
+  roles: [],
+  scopes: [
+    {
+      id: "s1",
+      name: "s1",
+      rowRules: [{ datasourceId: "ds", table: "fact_orders", column: "region", operator: "in" as const, values: ["east"] }],
+      columnRules: [],
+    },
+  ],
+};
+
+test("UNION ALL 的每一支都注入行级过滤（曾经整支跳过）", () => {
+  const sql = "SELECT region FROM fact_orders WHERE region = 'a' UNION ALL SELECT region FROM fact_orders WHERE region = 'b'";
+  const r = applyRowRules("postgres", sql, safetyScope, "ds", {});
+  const hits = r.sql.match(/IN \('east'\)/g) ?? [];
+  assert.equal(hits.length, 2, `两支都应有过滤，实际：${r.sql}`);
+  assert.equal(r.filters.length, 2);
+});
+
+test("UNION ALL 无 WHERE 时两支也都注入", () => {
+  const sql = "SELECT region FROM fact_orders UNION ALL SELECT region FROM fact_orders";
+  const r = applyRowRules("postgres", sql, safetyScope, "ds", {});
+  assert.equal((r.sql.match(/IN \('east'\)/g) ?? []).length, 2, r.sql);
+});
+
+test("UNION 各支原有 WHERE 不跨支泄漏", () => {
+  const sql = "SELECT region FROM fact_orders WHERE region = 'a' UNION ALL SELECT region FROM fact_orders WHERE region = 'b'";
+  const r = applyRowRules("postgres", sql, safetyScope, "ds", {});
+  // 第一支里不应出现第二支的条件
+  const [first, second] = r.sql.split(/UNION ALL/i);
+  assert.ok(!/region = 'b'/.test(first), `第一支混入了第二支的条件：${first}`);
+  assert.ok(!/region = 'a'/.test(second ?? ""), `第二支混入了第一支的条件：${second}`);
+});
+
+test("替身子查询沿用原引用别名，不把 `o.xxx` 弄悬空", () => {
+  const sql = "SELECT o.region FROM fact_orders o WHERE o.region = 'z'";
+  const r = applyRowRules("postgres", sql, safetyScope, "ds", {});
+  assert.match(r.sql, /\)\s+(?:AS\s+)?"?o"?/i, `别名应保留为 o：${r.sql}`);
+  assert.doesNotMatch(r.sql, /\)\s+(?:AS\s+)?"?fact_orders"?\s*$/i, r.sql);
+});
+
+test("JOIN 场景下别名同样保留，外层 ON 不断链", () => {
+  const sql = "SELECT o.region FROM fact_orders o JOIN dim_customer c ON o.cid = c.id WHERE o.region = 'z'";
+  const r = applyRowRules("postgres", sql, safetyScope, "ds", {});
+  assert.match(r.sql, /\)\s+(?:AS\s+)?"?o"?/i, r.sql);
+  assert.match(r.sql, /ON\s+"?o"?\.cid\s*=\s*"?c"?\.id/i, r.sql);
+});
+
+/* ------------------------------------------------------------------ 方言路径等价 */
+
+/**
+ * 改写链路对所有方言必须是同一套语义。
+ *
+ * 结构判定（查询块划分）走的是文本函数 `queryBlockRanges`，各方言共用；
+ * 但 ClickHouse 不能走 AST（解析器不支持），将来若把改写切到 AST，
+ * 这条用例会立刻暴露「只改了 AST 路径、方言回退路径没跟上」的分叉。
+ */
+test("三种方言的改写结果一致（去引号后逐字相同）", () => {
+  const scope = {
+    roles: [],
+    scopes: [
+      {
+        id: "s1",
+        name: "s1",
+        rowRules: [{ datasourceId: "ds", table: "fact_orders", column: "region", operator: "in" as const, values: ["east"] }],
+        columnRules: [],
+      },
+    ],
+  };
+  const idx = buildDefaultFilterIndex([
+    { name: "fact_orders", predicates: { items: [{ column: "is_deleted", op: "=", values: ["false"] }], connector: "AND" } } as never,
+  ]);
+  /**
+   * 归一化到「语义骨架」再比较：去掉标识符引号、`AS` 关键字与多余空白。
+   * 外观不在约束范围内（AST 路径会加引号、补 AS），但**结构必须一致**：
+   * 差一个子查询包裹、少一支 UNION、丢一个别名都会被这条用例抓出来。
+   */
+  const norm = (x: string) =>
+    x
+      .replace(/[`"]/g, "")
+      .replace(/\bas\s+/gi, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  const sqls = [
+    "SELECT region FROM fact_orders",
+    "SELECT region FROM fact_orders WHERE amount > 1",
+    "SELECT region FROM fact_orders UNION ALL SELECT region FROM fact_orders",
+    "SELECT * FROM (SELECT region FROM fact_orders) x",
+    "WITH t AS (SELECT region FROM fact_orders) SELECT * FROM t",
+    "SELECT region FROM fact_orders WHERE id IN (SELECT id FROM fact_orders)",
+  ];
+  for (const sql of sqls) {
+    const row = (d: "postgres" | "clickhouse" | "mysql") => norm(applyRowRules(d, sql, scope, "ds", {}).sql);
+    const df = (d: "postgres" | "clickhouse" | "mysql") => norm(enforceDefaultFilters(sql, idx, d).sql);
+    assert.equal(row("postgres"), row("clickhouse"), `行级改写跨方言分叉：${sql}`);
+    assert.equal(row("postgres"), row("mysql"), `行级改写跨方言分叉：${sql}`);
+    assert.equal(df("postgres"), df("clickhouse"), `默认筛选跨方言分叉：${sql}`);
+    assert.equal(df("postgres"), df("mysql"), `默认筛选跨方言分叉：${sql}`);
+  }
 });
 
 /* ------------------------------------------------------------------ 宽表 */

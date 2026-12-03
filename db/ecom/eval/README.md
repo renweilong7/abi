@@ -85,7 +85,7 @@ L2 充分性      29/29 硬断言通过
 
 另有 2 条软失败（数据相关，非缺陷）：
 
-- `A03/A09` 的 `get_metric_definition` 查不到指标——它读的是历史的 `metrics` 表，而指标中心现在以「派生字段」（`fields` 表）为准；`search_assets` / `browse_catalog` 能正常召回这 4 个指标。**属于两套指标存储没打通**，建议统一。
+- `A03/A09` 的指标口径断言改为走 `search_assets`（`get_metric_definition` 已下线）：校验指标能被检索到、归属表正确、聚合方式与 `registry.json` 的声明一致。任一项不满足记为软失败。
 - `T20` 的数值断言依赖当前数据快照，重建后会计为软失败而不是判错。
 
 ### 顺带发现（测试集本身覆盖到、可作后续用例）
@@ -102,7 +102,7 @@ L2 充分性      29/29 硬断言通过
 | `setup.ts` | 把 [registry.json](registry.json) 里的数据源 / 默认筛选 / 字段标签 / 数据范围 / 授权 / 指标 / 术语写进**评测专用**平台库，并调真实 `scanDatasource()` 扫描 |
 | `check-env.ts` | 环境体检，9 条前提逐条打勾；不通过就不要看后面的分数 |
 | `registry.json` | 治理资产定义（数据源连接、默认筛选谓词、打标签的字段、行/列规则、授权、指标、术语） |
-| `tests.json` | **测试集本体**：25 条 tool + 12 条 ability + 12 条 e2e，每条带 why 与 golden |
+| `tests.json` | **测试集本体**：28 条 tool + 12 条 ability + 12 条 e2e，每条带 why 与 golden |
 | `run.ts` | L1 + L2 运行器（无 LLM），支持 `--layer / --id / -v / --json` |
 | `run-e2e.ts` | L3 运行器：function-calling 多轮 loop，按 golden 判分 |
 | `golden.sql` | 基准答案的 SQL，可直接在 `abi_ecom_test` 上执行核对 |

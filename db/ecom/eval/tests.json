@@ -139,11 +139,50 @@
       "id": "T12",
       "name": "get_table_relations · 外键同步成关联",
       "why": "21 条物理外键要自动变成关联关系；订单至少连到客户 / 渠道 / 仓库。",
-      "call": { "tool": "get_table_relations", "args": { "tableId": "fact_orders", "maxHops": 1 } },
+      "call": { "tool": "get_table_relations", "args": { "tables": ["fact_orders"], "maxHops": 1, "includeNeighbors": true } },
       "as": "admin",
       "expect": [
-        { "kind": "topk_contains", "field": "edges[].other.name", "values": ["dim_customer", "dim_channel", "dim_warehouse"], "k": 50 },
-        { "kind": "all_edges_many_to_one" }
+        { "kind": "topk_contains", "field": "edges[].rightTable.name", "values": ["dim_customer", "dim_channel", "dim_warehouse"], "k": 50 },
+        { "kind": "all_edges_many_to_one" },
+        { "kind": "root_is", "value": "fact_orders" }
+      ]
+    },
+    {
+      "id": "T12c",
+      "name": "get_table_relations · 单表默认只看子图",
+      "why": "不带 includeNeighbors 时只返回入参表参与的边（单表即无边），但要告诉 Agent「另有 N 个邻居」，否则它会以为这张表是孤岛。",
+      "call": { "tool": "get_table_relations", "args": { "tables": ["fact_orders"] } },
+      "as": "admin",
+      "expect": [
+        { "kind": "value", "path": "edges.length", "eq": 0 },
+        { "kind": "value", "path": "hiddenNeighbors", "eq": 7 },
+        { "kind": "value", "path": "tables[0].degree", "eq": 0 }
+      ]
+    },
+    {
+      "id": "T12d",
+      "name": "get_table_relations · 接不上的表自成一组",
+      "why": "订单与流量事实表之间没有关联路径：必须明确报 disconnected，且不把任何邻居边混进子图（只用入参表构成分量）。",
+      "call": { "tool": "get_table_relations", "args": { "tables": ["fact_orders", "fact_traffic"], "maxHops": 1 } },
+      "as": "admin",
+      "expect": [
+        { "kind": "components_eq", "value": 1 },
+        { "kind": "pair_status", "between": ["fact_orders", "fact_traffic"], "status": "disconnected" },
+        { "kind": "tables_eq", "value": ["fact_orders", "fact_traffic"] },
+        { "kind": "value", "path": "edges.length", "eq": 0 }
+      ]
+    },
+    {
+      "id": "T12b",
+      "name": "get_table_relations · 多表子图与关联键",
+      "why": "三张表一次问清：订单与客户直连、订单与大区需经客户中转；推荐根表应是事实表订单。",
+      "call": { "tool": "get_table_relations", "args": { "tables": ["fact_orders", "dim_customer", "dim_region"], "maxHops": 2 } },
+      "as": "admin",
+      "expect": [
+        { "kind": "components_eq", "value": 1 },
+        { "kind": "pair_status", "between": ["fact_orders", "dim_customer"], "status": "direct" },
+        { "kind": "pair_status", "between": ["fact_orders", "dim_region"], "status": "path", "hops": 2 },
+        { "kind": "root_is", "value": "fact_orders" }
       ]
     },
     {
@@ -327,7 +366,7 @@
       "question": "华东大区不同会员等级的客单价，哪个等级最高？",
       "needs": ["fact_orders", "dim_customer"],
       "check": [
-        "get_metric_definition(客单价) 给出 sum/count 口径，而不是 AVG",
+        "search_assets(客单价) 的 metrics[] 带出完整口径（客单价 = 销售额/订单数，不是 AVG 的简单平均）",
         "路径 fact_orders → dim_customer 判定为「多→一」，不放大"
       ],
       "golden": {

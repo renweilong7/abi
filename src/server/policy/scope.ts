@@ -24,6 +24,7 @@ import type { RowRule, ColumnRule } from "@/server/db/schema";
 import type { Dialect } from "@/server/connectors";
 import { qualifyColumn } from "@/server/connectors";
 import { conditionTreeSql, isGroup, leavesOf, literalSql, predicateSql, type Predicate, type PredicateGroup } from "@/server/govern/predicate";
+import { applyRowRulesAst } from "@/server/sql/ast";
 
 export type EffectiveScope = {
   roles: string[];
@@ -440,24 +441,13 @@ function innermostScope(
   sql: string,
   index: Map<string, DefaultFilterSpec>,
 ): { from: number; to: number } | null {
-  const code = stripCode(sql);
-  const pairs: { from: number; to: number }[] = [];
-  const stack: number[] = [];
-  for (let i = 0; i < code.length; i++) {
-    if (code[i] === "(") stack.push(i);
-    else if (code[i] === ")") {
-      const from = stack.pop();
-      if (from !== undefined) pairs.push({ from: from + 1, to: i });
-    }
-  }
-  // 括号越窄越内层：小的先处理
-  pairs.sort((a, b) => a.to - a.from - (b.to - b.from));
-  for (const p of pairs) {
+  // 块 = 顶层 / 括号子查询 / UNION 每一支（见 queryBlockRanges）
+  const blocks = queryBlockRanges(sql).sort((a, b) => a.to - a.from - (b.to - b.from));
+  for (const p of blocks) {
     const text = sql.slice(p.from, p.to);
-    if (!/\bselect\b/i.test(stripCode(text))) continue;
     if (missingFilters(text, index).length > 0) return p;
   }
-  return missingFilters(sql, index).length > 0 ? { from: 0, to: sql.length } : null;
+  return null;
 }
 
 /** 这个查询块里「引用了、但还没带上默认筛选」的表引用 */
@@ -516,6 +506,80 @@ function rewriteScope(
       // 带别名渲染：判断「是否已带条件」用的是限定列名，展示也应带上别名才看得懂
       sql: conditionTreeSql(toTree(spec.predicates), alias, true, dialect),
     });
+  }
+  return out;
+}
+
+/**
+ * 找出所有**查询块**的范围（顶层、括号子查询、以及 UNION 的每一支）。
+ *
+ * 旧实现只把「括号对」当查询块，于是 `A UNION ALL B` 里的 B 不是块，被整支跳过
+ * —— 行级过滤与默认筛选在这一支上完全失效（越权）。
+ * 这里把 UNION 的每个分支也切成独立块：[branchStart, branchEnd)。
+ *
+ * 块边界靠顶层关键字定位：新块从 `select` / `(` / UNION 之后开始，
+ * 到下一个顶层 UNION / 右括号 / 语句结尾结束。
+ */
+function queryBlockRanges(sql: string): { from: number; to: number }[] {
+  const code = stripCode(sql);
+  const out: { from: number; to: number }[] = [];
+
+  // 先收集括号对（只认含 SELECT 的）
+  const stack: number[] = [];
+  for (let i = 0; i < code.length; i++) {
+    if (code[i] === "(") stack.push(i);
+    else if (code[i] === ")") {
+      const open = stack.pop();
+      if (open === undefined) continue;
+      const text = sql.slice(open + 1, i);
+      if (/\bselect\b/i.test(stripCode(text))) out.push({ from: open + 1, to: i });
+    }
+  }
+
+  /**
+   * 顶层 UNION 切分：在每个分支范围内按顶层 union 关键字再切。
+   * 先处理顶层整条 SQL，再对每个括号块同样处理（括号内部也可能有 UNION）。
+   */
+  const splitByUnion = (from: number, to: number): { from: number; to: number }[] => {
+    const seg = sql.slice(from, to);
+    const unions: number[] = [];
+    let depth = 0;
+    let quote: string | null = null;
+    for (let i = 0; i < seg.length; i++) {
+      const ch = seg[i];
+      if (quote) {
+        if (ch === quote) {
+          if (seg[i + 1] === quote) i++;
+          else quote = null;
+        }
+        continue;
+      }
+      if (ch === "'" || ch === '"' || ch === "`") {
+        quote = ch;
+        continue;
+      }
+      if (ch === "(") depth++;
+      else if (ch === ")") depth--;
+      else if (depth === 0 && /^\b(?:union(?:\s+all)?|intersect|except)\b/i.test(seg.slice(i))) {
+        unions.push(i);
+      }
+    }
+    if (unions.length === 0) return [{ from, to }];
+    const parts: { from: number; to: number }[] = [];
+    let start = 0;
+    for (const u of unions) {
+      parts.push({ from: from + start, to: from + u });
+      start = u;
+    }
+    parts.push({ from: from + start, to });
+    return parts;
+  };
+
+  const all = [{ from: 0, to: sql.length }, ...out];
+  for (const r of all) {
+    for (const piece of splitByUnion(r.from, r.to)) {
+      if (/\bselect\b/i.test(stripCode(sql.slice(piece.from, piece.to)))) out.push(piece);
+    }
   }
   return out;
 }
@@ -765,23 +829,12 @@ function rebindCondition(cond: string, ref: TableRef, rejectOtherQuals: boolean)
 
 /** 找最内层「引用了该列所在表、且还没带上该条件」的查询块 */
 function innermostRowScope(sql: string, rule: CompiledRowRule): { from: number; to: number } | null {
-  const code = stripCode(sql);
-  const pairs: { from: number; to: number }[] = [];
-  const stack: number[] = [];
-  for (let i = 0; i < code.length; i++) {
-    if (code[i] === "(") stack.push(i);
-    else if (code[i] === ")") {
-      const from = stack.pop();
-      if (from !== undefined) pairs.push({ from: from + 1, to: i });
-    }
-  }
-  pairs.sort((a, b) => a.to - a.from - (b.to - b.from));
-  for (const p of pairs) {
+  const blocks = queryBlockRanges(sql).sort((a, b) => a.to - a.from - (b.to - b.from));
+  for (const p of blocks) {
     const text = sql.slice(p.from, p.to);
-    if (!/\bselect\b/i.test(stripCode(text))) continue;
     if (missingRowRules(text, rule).length > 0) return p;
   }
-  return missingRowRules(sql, rule).length > 0 ? { from: 0, to: sql.length } : null;
+  return null;
 }
 
 /**
@@ -835,7 +888,13 @@ function rewriteRowScope(
     const end = Math.min(scope.from + ref.end, full.length);
     // 子查询里条件用**裸列名**（不带限定）：子查询内只有这一张表，裸列名不会串味
     const cond = condFor(ref);
-    const alias = bareName(ref.raw);
+    /**
+     * 替身只能沿用**原引用已有的别名**，不能拿表名顶替：
+     *   `FROM orders o` 若被换成 `(SELECT … ) orders`，外层的 `o.customer_id` 就悬空了
+     *   —— 查询报错，权限条件也随之失效（生产上表现为「加了权限就查不了」）。
+     * 原引用没别名时，用表名做别名：外层本来也只能用表名引用，行为不变。
+     */
+    const alias = ref.hasAlias ? ref.alias : bareName(ref.raw);
     out = out.slice(0, start) + `(SELECT * FROM ${ref.raw} WHERE ${cond}) ${alias}` + out.slice(end);
     for (const e of rule.entries) {
       filters.push({
@@ -854,7 +913,14 @@ function rewriteRowScope(
    * （语义幂等，但 EXPLAIN 里是重复谓词，且可能改变 NULL 传播）。
    */
   if (where && singleTable) {
-    const topLevel = scope.from === 0 && scope.to >= text.length + scope.from;
+    /**
+     * 只有「整条 SQL 就是一个块」时，才能拿整条 SQL 当范围去摘 WHERE。
+     *
+     * 旧判断写成 `scope.to >= text.length + scope.from`，这对 UNION 的第一支恒成立
+     * （它的 from=0，to=自身长度），于是把整条 SQL 的范围传进去，把**别的分支的 WHERE 也一并摘掉**。
+     * 现在只有块真的覆盖整条 SQL 才走这条捷径。
+     */
+    const topLevel = scope.from === 0 && scope.to >= full.length;
     out = dropBlockWhere(out, topLevel ? { from: 0, to: out.length } : freshScope(out, scope));
   }
 
@@ -965,8 +1031,39 @@ export function applyRowRules(
   // ---- 行级：按表引用下推到源表（§4.2 S1）——
   // 每一列规则独立注入；同列多条规则已在 compileRowRules 里合并成 OR
   let out = sql;
-  for (const rule of compileRowRules(scope, datasourceId)) {
-    out = enforceRowRules(out, rule, filters);
+  const compiled = compileRowRules(scope, datasourceId);
+
+  /**
+   * PG / MySQL / SQLite 走 AST：查询块（含 UNION 每一支）、别名、幂等判定都由表达式树给出。
+   * ClickHouse 没有解析器 → `applyRowRulesAst` 返回 null，回退到下面的文本实现。
+   * 两条路径的**语义**必须一致：`scripts/test-default-filter.ts` 里有跨方言等价用例守着。
+   */
+  const astResult = applyRowRulesAst(
+    out,
+    dialect,
+    compiled.map((r) => ({ column: r.column, values: r.entries.flatMap((e) => e.values), sql: r.sql })),
+  );
+  if (astResult) {
+    out = astResult.sql;
+    // 审计视图仍按「规则 × 被改写的表」逐条记录，与文本路径口径一致
+    for (const h of astResult.hits) {
+      // 命中记录只有表与别名；规则按「该表的哪一列被引用」反查
+      const rule = compiled.find((r) => h.column === r.column);
+      for (const e of rule?.entries ?? []) {
+        filters.push({
+          column: rule!.column,
+          operator: e.operator,
+          values: e.values,
+          scopeName: e.scopeName,
+          table: `${h.table}${h.alias !== h.table ? `（${h.alias}）` : ""}`,
+          sql: rule!.sql,
+        });
+      }
+    }
+  } else {
+    for (const rule of compiled) {
+      out = enforceRowRules(out, rule, filters);
+    }
   }
 
   if (masks.length > 0) {

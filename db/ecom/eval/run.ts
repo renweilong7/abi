@@ -30,6 +30,18 @@ const verbose = args.includes("-v") || args.includes("--verbose");
 const jsonOut = args.includes("--json");
 
 const tests = JSON.parse(readFileSync(path.join(import.meta.dirname, "tests.json"), "utf8"));
+/**
+ * 治理配置（指标口径、默认筛选…）：setup.ts 把它写进平台库，这里只读用来做「工具返回 == 治理配置」的对照。
+ * 读不到时相关断言退化为软失败，不影响其它用例。
+ */
+const registry = (() => {
+  try {
+    return JSON.parse(readFileSync(path.join(import.meta.dirname, "registry.json"), "utf8"));
+  } catch {
+    return null;
+  }
+})();
+const registryMetrics: { key: string; table: string; aggregation: string }[] = registry?.metrics?.items ?? [];
 
 const { db } = await import("../../../src/server/db");
 const { datasources, users, userRoles } = await import("../../../src/server/db/schema");
@@ -142,9 +154,48 @@ function assertOne(exp: Record<string, unknown>, data: any, res: CallResult): { 
       return JSON.stringify(pks) === JSON.stringify(want) ? { v: "pass", msg: `主键=${pks.join(",") || "（无）"}` } : { v: "fail", msg: `主键=${pks.join(",") || "（无）"}，期望 ${want.join(",") || "（无）"}` };
     }
     case "all_edges_many_to_one": {
+      /**
+       * 每条边都是「多端 → 一端」。
+       *
+       * 注意 directions 里有**两个方向**（A→B、B→A），反方向必然是 one→many —— 那不是错误，
+       * 而是「反着走会放大」这条事实。所以只校验「多端那侧 → 一端那侧」这个方向。
+       * cardinality 字段已随「从 → 到」表述下线。
+       */
       const edges = data?.edges ?? [];
-      const bad = edges.filter((e: any) => e.cardinality !== "many_to_one" && e.cardinality !== "one_to_one");
-      return bad.length === 0 ? { v: "pass", msg: `${edges.length} 条边都是多→一` } : { v: "fail", msg: `有 ${bad.length} 条边不是多→一：${bad.map((e: any) => e.cardinality).join(",")}` };
+      const bad = edges.filter((e: any) => {
+        const dirs: any[] = e.directions ?? [];
+        // 正方向 = 从存储的多端(left)走向一端(right)
+        const forward = dirs.find((d) => d.fromTable === e.leftTable?.name && d.toTable === e.rightTable?.name) ?? dirs[0];
+        return !forward || forward.fromSide !== "many" || forward.toSide !== "one" || forward.growsRows !== false;
+      });
+      return bad.length === 0
+        ? { v: "pass", msg: `${edges.length} 条边都是多→一` }
+        : { v: "fail", msg: `有 ${bad.length} 条边不是多→一：${bad.map((e: any) => `${e.leftTable?.name}→${e.rightTable?.name}`).join(",")}` };
+    }
+    case "pair_status": {
+      const pairs: any[] = data?.pairs ?? [];
+      const want = exp.between as [string, string];
+      const hit = pairs.find(
+        (p) => (p.fromTable === want[0] && p.toTable === want[1]) || (p.fromTable === want[1] && p.toTable === want[0]),
+      );
+      if (!hit) return soft("fail", `pairs 里没有 ${want.join(" ~ ")}（实际：${pairs.map((p) => `${p.fromTable}~${p.toTable}`).join(",")}）`);
+      if (exp.status !== undefined && hit.status !== exp.status) return soft("fail", `${want.join("~")} status=${hit.status}，期望 ${exp.status}`);
+      if (exp.hops !== undefined && hit.hops !== exp.hops) return soft("fail", `${want.join("~")} hops=${hit.hops}，期望 ${exp.hops}`);
+      return { v: "pass", msg: `${want.join("~")} ${hit.status}${hit.hops ? ` ${hit.hops} 跳` : ""}` };
+    }
+    case "root_is": {
+      const comps: any[] = data?.components ?? [];
+      const roots = comps.map((c) => c.rootTable);
+      return roots.includes(exp.value) ? { v: "pass", msg: `根表 ${exp.value}` } : soft("fail", `根表=${roots.join(",") || "（无）"}，期望 ${exp.value}`);
+    }
+    case "tables_eq": {
+      const names = ((data?.tables as any[] | undefined) ?? []).map((t) => t.name);
+      const want = exp.value as string[];
+      return JSON.stringify(names) === JSON.stringify(want) ? { v: "pass", msg: `表=${names.join(",")}` } : soft("fail", `表=${names.join(",") || "（无）"}，期望 ${want.join(",")}`);
+    }
+    case "components_eq": {
+      const n = (data?.components as any[] | undefined)?.length ?? 0;
+      return n === exp.value ? { v: "pass", msg: `${n} 个连通分量` } : soft("fail", `${n} 个连通分量，期望 ${exp.value}`);
     }
     case "path_tables": {
       if (!data?.feasible) return soft("fail", `路径不可行：${data?.error?.code} ${data?.error?.detail ?? ""}`);
@@ -261,13 +312,37 @@ async function runAbilityCase(a: any): Promise<Row> {
     }
   }
 
+  /**
+   * 指标口径是否可读：get_metric_definition 已下线，口径改由 search_assets 的 metrics[] 带出
+   * （指标是「派生字段」，命中即带完整口径）。这条断言因此改为检查：
+   *   - 指标能被检索到；
+   *   - 它声明的归属表正确（A03 客单价在 fact_orders，A09 销量在 fact_order_items）；
+   *   - 公式里的聚合方式与口径一致（客单价必须是 avg，而不是 sum）。
+   */
   if (a.id === "A03" || a.id === "A09") {
+    // 聚合方式取自 registry.json 里该指标自己的声明：测的是「工具返回的口径 == 治理配置的口径」
     const key = a.id === "A03" ? "aov" : "item_sales_qty";
-    const res = await callTool(who, "get_metric_definition", { metricId: key });
+    const meta = registryMetrics.find((m) => m.key === key);
+    const want = { key, table: meta?.table ?? "", fn: meta?.aggregation ?? "" };
+    const res = await callTool(who, "search_assets", { query: key === "aov" ? "客单价" : "销量", topK: 10 });
     ms += res.ms;
-    const ok = res.ok && res.data?.boundTable?.name;
+    const metric = res.ok
+      ? ((res.data.metrics ?? []) as any[]).find((m) => m.code === want.key || m.key === want.key)
+      : undefined;
+    const tables: string[] = metric ? [metric.tableName, ...(metric.tableNames ?? [])].filter(Boolean) : [];
+    const aggFn = metric?.formula?.fn ?? metric?.formula?.op;
+    // 治理配置缺失时这两条无从对照，退化为只验「能检索到」
+    const tableOk = Boolean(metric) && (!want.table || tables.includes(want.table));
+    const aggOk = Boolean(metric) && (!want.fn || aggFn === want.fn);
+    const ok = tableOk && aggOk;
     verdicts.push(ok ? "pass" : "soft");
-    details.push(`${ok ? "✓" : "△"} 指标 ${key}：${res.ok ? `${res.data.agg}(${res.data.metricColumn}) @ ${res.data.boundTable?.name}，提示「${res.data.aggregationHint}」` : res.error!.message}`);
+    details.push(
+      ok
+        ? `✓ 指标 ${want.key}：归属 ${want.table}，聚合 ${aggFn}`
+        : !metric
+          ? `△ 指标 ${want.key}：${res.ok ? "未检索到" : res.error!.message}`
+          : `△ 指标 ${want.key}：归属 ${tables.join(",") || "无"}（期望 ${want.table}），聚合 ${aggFn}（期望 ${want.fn}）`,
+    );
   }
 
   if (a.id === "A10") {
