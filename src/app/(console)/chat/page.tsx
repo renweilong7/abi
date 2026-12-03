@@ -4,7 +4,7 @@ import { datasources, objects, metrics } from "@/server/db/schema";
 import { eq } from "drizzle-orm";
 import { can, getSessionUser } from "@/server/auth";
 import { accessPlanFor, tableAllowed } from "@/server/policy/access";
-import { hasUsableModel } from "@/server/agent/conversation";
+import { hasUsableModel } from "@/server/agent/turns";
 import { ChatWorkspace } from "./chat-workspace";
 
 export const dynamic = "force-dynamic";

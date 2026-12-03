@@ -9,7 +9,7 @@
  * 追问时无法接上下文、左侧列表也退化成流水账。现在最外层是会话，轮次天然有序。
  */
 import { db } from "@/server/db";
-import { conversations, datasources, messages, turns } from "@/server/db/schema";
+import { conversations, datasources, messages, modelConfigs, turns } from "@/server/db/schema";
 import { and, desc, eq, sql } from "drizzle-orm";
 import { nowSeconds } from "@/lib/utils";
 import type { TaskEvidence, TaskInput, TaskOutcome, TaskPhase, TaskStep, TaskStatus, TraceItem } from "./run-stream";
@@ -422,4 +422,23 @@ function buildLegacyOutcome(payload: Record<string, unknown>): TaskOutcome | nul
       : undefined,
     warnings: Array.isArray(payload.warnings) ? (payload.warnings as string[]) : [],
   };
+}
+
+/**
+ * 是否已配置可用模型（页面据此提示去「模型管理」）。
+ *
+ * 从已废弃的 `conversation.ts` 迁来：那里曾经是会话持久化的另一份实现，
+ * 与本文件的重合函数（createConversation / getConversation / touchConversation …）
+ * 早已全部改走本文件，只留下这一个被页面使用的函数。两份实现并存会让
+ * 约束改动只生效一半，因此合并到唯一的会话层。
+ */
+export async function hasUsableModel(): Promise<boolean> {
+  try {
+    const rows = await db.select().from(modelConfigs);
+    if (rows.some((m) => m.isDefault === 1 && m.apiKey)) return true;
+    if (rows.some((m) => m.apiKey)) return true;
+  } catch {
+    /* 库不可用时回落环境变量 */
+  }
+  return Boolean(process.env.ABI_LLM_BASE_URL || process.env.OPENAI_BASE_URL);
 }
