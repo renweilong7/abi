@@ -46,12 +46,12 @@ function lastTrace(events: TaskStreamEvent[]) {
 
 console.log("\n[事件折叠]");
 
-test("辅助工具折进阶段，只累加 sideCalls", () => {
+test("辅助工具折进阶段，只累加 sideCalls", async () => {
   const { folder, events } = makeFolder();
   folder.push({ type: "tool_start", tool: "get_table_detail", args: { tableId: "t1" } });
-  folder.onToolDone("get_table_detail", true, 20, tool("get_table_detail", { name: "t1", columns: [] }));
+  await folder.onToolDone("get_table_detail", true, 20, tool("get_table_detail", { name: "t1", columns: [] }));
   folder.push({ type: "tool_start", tool: "get_table_relations", args: { tableNames: ["t1"] } });
-  folder.onToolDone("get_table_relations", true, 10, tool("get_table_relations", { tables: [], edges: [] }));
+  await folder.onToolDone("get_table_relations", true, 10, tool("get_table_relations", { tables: [], edges: [] }));
 
   const steps = events.filter((e) => e.type === "step").map((e) => (e as Extract<TaskStreamEvent, { type: "step" }>).step);
   // 只应有一条「读取结构与口径」步骤，辅助调用折叠成 ×2
@@ -60,47 +60,47 @@ test("辅助工具折进阶段，只累加 sideCalls", () => {
   assert.equal(inspect[inspect.length - 1].sideCalls, 2);
 });
 
-test("主工具独立成行（检索 / 验证路径 / 执行）", () => {
+test("主工具独立成行（检索 / 验证路径 / 执行）", async () => {
   const { folder, events } = makeFolder();
   folder.push({ type: "tool_start", tool: "search_assets", args: { query: "退货" } });
-  folder.onToolDone("search_assets", true, 30, tool("search_assets", { tables: [] }));
+  await folder.onToolDone("search_assets", true, 30, tool("search_assets", { tables: [] }));
   const steps = events.filter((e) => e.type === "step").map((e) => (e as Extract<TaskStreamEvent, { type: "step" }>).step);
   assert.ok(steps.some((s) => s.tool === "search_assets"), "检索应独立成行");
 });
 
-test("并行调用同一工具：两次开始与两次结束一一配对", () => {
+test("并行调用同一工具：两次开始与两次结束一一配对", async () => {
   const { folder, events } = makeFolder();
   folder.push({ type: "tool_start", tool: "get_table_relations", args: { tableNames: ["a"] } });
   folder.push({ type: "tool_start", tool: "get_table_relations", args: { tableNames: ["b"] } });
-  folder.onToolDone("get_table_relations", true, 10, tool("get_table_relations", { tables: [], edges: [] }));
-  folder.onToolDone("get_table_relations", true, 12, tool("get_table_relations", { tables: [], edges: [] }));
+  await folder.onToolDone("get_table_relations", true, 10, tool("get_table_relations", { tables: [], edges: [] }));
+  await folder.onToolDone("get_table_relations", true, 12, tool("get_table_relations", { tables: [], edges: [] }));
   const steps = events.filter((e) => e.type === "step").map((e) => (e as Extract<TaskStreamEvent, { type: "step" }>).step);
   assert.equal(steps[steps.length - 1].sideCalls, 2);
 });
 
-test("重复的结束事件不会重复派发步骤", () => {
+test("重复的结束事件不会重复派发步骤", async () => {
   const { folder, events } = makeFolder();
   folder.push({ type: "tool_start", tool: "search_assets", args: { query: "x" } });
-  folder.onToolDone("search_assets", true, 10, tool("search_assets", { tables: [] }));
+  await folder.onToolDone("search_assets", true, 10, tool("search_assets", { tables: [] }));
   const before = events.filter((e) => e.type === "step").length;
-  folder.onToolDone("search_assets", true, 10, tool("search_assets", { tables: [] }));
+  await folder.onToolDone("search_assets", true, 10, tool("search_assets", { tables: [] }));
   const after = events.filter((e) => e.type === "step").length;
   assert.equal(after, before, "重复 end 不应再派发");
 });
 
-test("失败的工具调用把步骤标成 error", () => {
+test("失败的工具调用把步骤标成 error", async () => {
   const { folder, events } = makeFolder();
   folder.push({ type: "tool_start", tool: "execute_sql", args: { sql: "SELECT 1" } });
-  folder.onToolDone("execute_sql", false, 5, tool("execute_sql", { status: "error", error: { message: "表不存在" } }));
+  await folder.onToolDone("execute_sql", false, 5, tool("execute_sql", { status: "error", error: { message: "表不存在" } }));
   const steps = events.filter((e) => e.type === "step").map((e) => (e as Extract<TaskStreamEvent, { type: "step" }>).step);
   assert.equal(steps[steps.length - 1].status, "error");
   assert.match(steps[steps.length - 1].summary, /表不存在/);
 });
 
-test("步骤摘要说清楚「Agent 拿到了什么」，不是「已完成」", () => {
+test("步骤摘要说清楚「Agent 拿到了什么」，不是「已完成」", async () => {
   const { folder, events } = makeFolder();
   folder.push({ type: "tool_start", tool: "search_assets", args: { query: "退货率" } });
-  folder.onToolDone("search_assets", true, 10, tool("search_assets", { tables: [{ name: "fact_returns" }, { name: "dim_product" }] }));
+  await folder.onToolDone("search_assets", true, 10, tool("search_assets", { tables: [{ name: "fact_returns" }, { name: "dim_product" }] }));
   const steps = events.filter((e) => e.type === "step").map((e) => (e as Extract<TaskStreamEvent, { type: "step" }>).step);
   assert.match(steps[steps.length - 1].summary, /2 张候选表/);
   assert.match(steps[steps.length - 1].summary, /fact_returns/);
@@ -110,7 +110,7 @@ test("步骤摘要说清楚「Agent 拿到了什么」，不是「已完成」",
 
 console.log("\n[阶段推进]");
 
-test("每个阶段只播报一次，且按真实流程顺序出现", () => {
+test("每个阶段只播报一次，且按真实流程顺序出现", async () => {
   const { folder, events } = makeFolder();
   const seq: string[] = [
     "list_datasources",
@@ -122,13 +122,13 @@ test("每个阶段只播报一次，且按真实流程顺序出现", () => {
   ];
   for (const t of seq) {
     folder.push({ type: "tool_start", tool: t, args: {} });
-    folder.onToolDone(t, true, 5, tool(t, {}));
+    await folder.onToolDone(t, true, 5, tool(t, {}));
   }
   const phases = events.filter((e) => e.type === "phase").map((e) => (e as Extract<TaskStreamEvent, { type: "phase" }>).phase.phase);
   assert.deepEqual(phases, ["env", "discover", "inspect", "execute"]);
 });
 
-test("阶段标题带说明（用户据此理解在干什么）", () => {
+test("阶段标题带说明（用户据此理解在干什么）", async () => {
   const { folder, events } = makeFolder();
   folder.push({ type: "tool_start", tool: "search_assets", args: {} });
   const phase = events.find((e) => e.type === "phase") as Extract<TaskStreamEvent, { type: "phase" }>;
@@ -140,9 +140,9 @@ test("阶段标题带说明（用户据此理解在干什么）", () => {
 
 console.log("\n[成果抽取]");
 
-test("results 从工具返回里取，而不是听模型复述", () => {
+test("results 从工具返回里取，而不是听模型复述", async () => {
   const { folder } = makeFolder();
-  folder.absorb(
+  await folder.absorb(
     "execute_sql",
     tool("execute_sql", {
       status: "success",
@@ -175,7 +175,7 @@ test("results 从工具返回里取，而不是听模型复述", () => {
  * 用户打开结果面板，看到的不是自己要的明细。models 的最后一查是核对，
  * 所以这里断言：清单保留全部、主结果（dataset）仍是最后一次。
  */
-test("一轮多次 execute_sql：每次结果都进清单，dataset 不被中间查询吞掉", () => {
+test("一轮多次 execute_sql：每次结果都进清单，dataset 不被中间查询吞掉", async () => {
   const { folder } = makeFolder();
   const exec = (runId: string, totalRows: number, label: string) =>
     folder.absorb(
@@ -194,9 +194,9 @@ test("一轮多次 execute_sql：每次结果都进清单，dataset 不被中间
       { sql: "SELECT 1", label },
     );
 
-  exec("run_explore", 9, "明细前探查");
-  exec("run_detail", 672, "上周 96 点明细");
-  exec("run_check", 1, "核对明细行数");
+  await exec("run_explore", 9, "明细前探查");
+  await exec("run_detail", 672, "上周 96 点明细");
+  await exec("run_check", 1, "核对明细行数");
 
   const results = folder.accumulated.results ?? [];
   assert.equal(results.length, 3, "三次成功查询都要留在清单里");
@@ -216,9 +216,9 @@ test("一轮多次 execute_sql：每次结果都进清单，dataset 不被中间
   assert.equal(folder.accumulated.dataset?.label, "核对明细行数");
 });
 
-test("没给 label 的查询有兜底名字，失败的查询不进清单", () => {
+test("没给 label 的查询有兜底名字，失败的查询不进清单", async () => {
   const { folder } = makeFolder();
-  folder.absorb(
+  await folder.absorb(
     "execute_sql",
     tool("execute_sql", {
       status: "success",
@@ -231,8 +231,8 @@ test("没给 label 的查询有兜底名字，失败的查询不进清单", () =
     }),
     { sql: "SELECT 1" },
   );
-  folder.absorb("execute_sql", tool("execute_sql", { status: "error", runId: "run_b", error: { message: "boom" } }), { sql: "SELECT 2" });
-  folder.absorb(
+  await folder.absorb("execute_sql", tool("execute_sql", { status: "error", runId: "run_b", error: { message: "boom" } }), { sql: "SELECT 2" });
+  await folder.absorb(
     "execute_sql",
     tool("execute_sql", {
       status: "success",
@@ -252,9 +252,9 @@ test("没给 label 的查询有兜底名字，失败的查询不进清单", () =
   assert.deepEqual(results.map((r) => r.index), [1, 2], "序号连续，不因失败跳号");
 });
 
-test("检索结果只登记一条线索，不把全部候选当成「用到的表」", () => {
+test("检索结果只登记一条线索，不把全部候选当成「用到的表」", async () => {
   const { folder } = makeFolder();
-  folder.absorb(
+  await folder.absorb(
     "search_assets",
     tool("search_assets", {
       tables: [
@@ -275,9 +275,9 @@ test("检索结果只登记一条线索，不把全部候选当成「用到的�
   assert.deepEqual(ev.unmatchedTokens, ["门店"]);
 });
 
-test("执行 SQL 后按 SQL 里真实出现的表收口「用到的表」", () => {
+test("执行 SQL 后按 SQL 里真实出现的表收口「用到的表」", async () => {
   const { folder } = makeFolder();
-  folder.absorb(
+  await folder.absorb(
     "search_assets",
     tool("search_assets", {
       tables: [
@@ -287,7 +287,7 @@ test("执行 SQL 后按 SQL 里真实出现的表收口「用到的表」", () =
       ],
     }),
   );
-  folder.absorb(
+  await folder.absorb(
     "execute_sql",
     tool("execute_sql", {
       status: "success",
@@ -302,29 +302,29 @@ test("执行 SQL 后按 SQL 里真实出现的表收口「用到的表」", () =
   assert.deepEqual(names, ["dim_product", "fact_returns"], "未参与查询的候选表应被剔除");
 });
 
-test("同名表在不同 schema 下不会被合并", () => {
+test("同名表在不同 schema 下不会被合并", async () => {
   const { folder } = makeFolder();
-  folder.absorb("get_table_detail", tool("get_table_detail", { name: "holidays", schemaName: "pd_shanxi", columns: [] }));
-  folder.absorb("get_table_detail", tool("get_table_detail", { name: "holidays", schemaName: "default", columns: [] }));
+  await folder.absorb("get_table_detail", tool("get_table_detail", { name: "holidays", schemaName: "pd_shanxi", columns: [] }));
+  await folder.absorb("get_table_detail", tool("get_table_detail", { name: "holidays", schemaName: "default", columns: [] }));
   assert.equal(folder.accumulated.evidence?.tables.length, 2);
 });
 
-test("表结构工具也会登记到依据里", () => {
+test("表结构工具也会登记到依据里", async () => {
   const { folder } = makeFolder();
-  folder.absorb("get_table_detail", tool("get_table_detail", { objectId: "o3", name: "dim_store", certified: true, columns: [] }));
+  await folder.absorb("get_table_detail", tool("get_table_detail", { objectId: "o3", name: "dim_store", certified: true, columns: [] }));
   const ev = folder.accumulated.evidence!;
   assert.equal(ev.tables.length, 1);
   assert.equal(ev.tables[0].name, "dim_store");
   assert.equal(ev.tables[0].certified, true);
 });
 
-test("脏返回不抛异常（只影响展示，不能让任务挂掉）", () => {
+test("脏返回不抛异常（只影响展示，不能让任务挂掉）", async () => {
   const { folder } = makeFolder();
-  assert.doesNotThrow(() => folder.absorb("execute_sql", "{not json"));
-  assert.doesNotThrow(() => folder.absorb("search_assets", tool("search_assets", { tables: "oops" })));
+  await assert.doesNotReject(() => folder.absorb("execute_sql", "{not json"));
+  await assert.doesNotReject(() => folder.absorb("search_assets", tool("search_assets", { tables: "oops" })));
 });
 
-test("settle 把未完成的步骤收尾为 error（中断的调用）", () => {
+test("settle 把未完成的步骤收尾为 error（中断的调用）", async () => {
   const { folder, events } = makeFolder();
   folder.push({ type: "tool_start", tool: "execute_sql", args: {} });
   folder.settle();
@@ -336,22 +336,22 @@ test("settle 把未完成的步骤收尾为 error（中断的调用）", () => {
 
 console.log("\n[答案解析]");
 
-test("标准 JSON", () => {
+test("标准 JSON", async () => {
   const a = parseAnswer(JSON.stringify({ summary: "共 193 行", explanation: "口径…" }));
   assert.equal(a.summary, "共 193 行");
 });
 
-test("代码块包裹的 JSON", () => {
+test("代码块包裹的 JSON", async () => {
   const a = parseAnswer('```json\n{"summary":"s"}\n```');
   assert.equal(a.summary, "s");
 });
 
-test("JSON 前后夹说明", () => {
+test("JSON 前后夹说明", async () => {
   const a = parseAnswer('结论如下：\n{"summary":"共 2 行"}\n如需明细请告知');
   assert.equal(a.summary, "共 2 行");
 });
 
-test("纯文本退化成总结，内容不丢", () => {
+test("纯文本退化成总结，内容不丢", async () => {
   const a = parseAnswer("本月没有符合条件的记录。");
   assert.equal(a.summary, "本月没有符合条件的记录。");
 });
@@ -360,7 +360,7 @@ test("纯文本退化成总结，内容不丢", () => {
 
 console.log("\n[图表决策]");
 
-test("模型给的坐标存在就照用", () => {
+test("模型给的坐标存在就照用", async () => {
   const rows = [{ month: "2026-01", sales: 10 }];
   assert.deepEqual(pickChart({ type: "line", xField: "month", yFields: ["sales"] }, rows), {
     type: "line",
@@ -369,7 +369,7 @@ test("模型给的坐标存在就照用", () => {
   });
 });
 
-test("模型的坐标不存在时按数据推断（列名校验）", () => {
+test("模型的坐标不存在时按数据推断（列名校验）", async () => {
   const rows = [{ 区域: "华东", 金额: 100 }, { 区域: "华北", 金额: 200 }];
   const c = pickChart({ type: "bar", xField: "不存在的列", yFields: ["也不存在"] }, rows);
   assert.equal(c.type, "bar");
@@ -377,14 +377,14 @@ test("模型的坐标不存在时按数据推断（列名校验）", () => {
   assert.deepEqual(c.yFields, ["金额"]);
 });
 
-test("字符串度量也能识别（ClickHouse 返回字符串）", () => {
+test("字符串度量也能识别（ClickHouse 返回字符串）", async () => {
   const rows = [{ 时点: "00:15", 记录数: "2922" }];
   const c = pickChart({ type: "bar" }, rows);
   assert.equal(c.xField, "时点");
   assert.deepEqual(c.yFields, ["记录数"]);
 });
 
-test("KPI 不带分类轴", () => {
+test("KPI 不带分类轴", async () => {
   const rows = [{ min_date: "2021-01-01", date_cnt: 2922 }];
   const c = pickChart({ type: "kpi", xField: "min_date", yFields: ["date_cnt"] }, rows);
   assert.equal(c.type, "kpi");
@@ -392,12 +392,12 @@ test("KPI 不带分类轴", () => {
   assert.deepEqual(c.yFields, ["date_cnt"]);
 });
 
-test("推不出度量就退回表格", () => {
+test("推不出度量就退回表格", async () => {
   const rows = [{ a: "x" }];
   assert.equal(pickChart({ type: "line" }, rows).type, "table");
 });
 
-test("没有行时一律表格", () => {
+test("没有行时一律表格", async () => {
   assert.equal(pickChart({ type: "bar" }, []).type, "table");
 });
 
@@ -405,7 +405,7 @@ test("没有行时一律表格", () => {
 
 console.log("\n[轨迹收集]");
 
-test("模型调用：llm_start → llm_end 配对成一条 model 轨迹，带耗时与 token", () => {
+test("模型调用：llm_start → llm_end 配对成一条 model 轨迹，带耗时与 token", async () => {
   const { folder, events } = makeFolder();
   folder.push({ type: "llm_start", index: 1 });
   folder.push({ type: "llm_end", index: 1, durationMs: 500, text: "调用工具", toolCalls: ["search_assets"], usage: { input: 100, output: 20 } });
@@ -417,10 +417,10 @@ test("模型调用：llm_start → llm_end 配对成一条 model 轨迹，带耗
   assert.match(model.summary ?? "", /search_assets/);
 });
 
-test("工具调用：参数与返回都进轨迹（与步骤互不影响）", () => {
+test("工具调用：参数与返回都进轨迹（与步骤互不影响）", async () => {
   const { folder, events } = makeFolder();
   folder.push({ type: "tool_start", tool: "execute_sql", args: { sql: "SELECT 1" } });
-  folder.onToolDone("execute_sql", true, 42, tool("execute_sql", { status: "success", totalRows: 1 }), { sql: "SELECT 1" });
+  await folder.onToolDone("execute_sql", true, 42, tool("execute_sql", { status: "success", totalRows: 1 }), { sql: "SELECT 1" });
   const items = lastTrace(events);
   const t = items.find((i) => i.kind === "tool")!;
   assert.equal(t.status, "ok");
@@ -429,29 +429,29 @@ test("工具调用：参数与返回都进轨迹（与步骤互不影响）", ()
   assert.ok(t.output);
 });
 
-test("辅助工具也进轨迹（步骤会折叠，轨迹不折叠）", () => {
+test("辅助工具也进轨迹（步骤会折叠，轨迹不折叠）", async () => {
   const { folder, events } = makeFolder();
   // 三次查资料：步骤折叠成 1 条带 sideCalls，轨迹应有 3 条
   for (const name of ["a", "b", "c"]) {
     folder.push({ type: "tool_start", tool: "get_table_relations", args: { tableNames: [name] } });
-    folder.onToolDone("get_table_relations", true, 5, tool("get_table_relations", { tables: [], edges: [] }));
+    await folder.onToolDone("get_table_relations", true, 5, tool("get_table_relations", { tables: [], edges: [] }));
   }
   const items = lastTrace(events);
   assert.equal(items.filter((i) => i.kind === "tool").length, 3);
 });
 
-test("并行调用同一工具：轨迹项一一配对（不串位）", () => {
+test("并行调用同一工具：轨迹项一一配对（不串位）", async () => {
   const { folder, events } = makeFolder();
   folder.push({ type: "tool_start", tool: "get_table_detail", args: { tableId: "A" } });
   folder.push({ type: "tool_start", tool: "get_table_detail", args: { tableId: "B" } });
-  folder.onToolDone("get_table_detail", true, 10, tool("get_table_detail", { name: "A" }), { tableId: "A" });
-  folder.onToolDone("get_table_detail", true, 20, tool("get_table_detail", { name: "B" }), { tableId: "B" });
+  await folder.onToolDone("get_table_detail", true, 10, tool("get_table_detail", { name: "A" }), { tableId: "A" });
+  await folder.onToolDone("get_table_detail", true, 20, tool("get_table_detail", { name: "B" }), { tableId: "B" });
   const tools = lastTrace(events).filter((i) => i.kind === "tool");
   assert.equal(tools.length, 2);
   assert.deepEqual(tools.map((t) => t.durationMs).sort((x, y) => (x ?? 0) - (y ?? 0)), [10, 20]);
 });
 
-test("中断时把未闭合的轨迹项收尾为 error", () => {
+test("中断时把未闭合的轨迹项收尾为 error", async () => {
   const { folder, events } = makeFolder();
   folder.push({ type: "llm_start", index: 1 });
   folder.push({ type: "tool_start", tool: "search_assets", args: { query: "x" } });
@@ -461,7 +461,7 @@ test("中断时把未闭合的轨迹项收尾为 error", () => {
   assert.ok(items.some((i) => i.status === "error"));
 });
 
-test("模型名可回填到已产出的模型 span", () => {
+test("模型名可回填到已产出的模型 span", async () => {
   const { folder, events } = makeFolder();
   folder.push({ type: "llm_start", index: 1 });
   folder.push({ type: "llm_end", index: 1, durationMs: 10, text: "x", toolCalls: [] });
@@ -472,16 +472,16 @@ test("模型名可回填到已产出的模型 span", () => {
 
 console.log("\n[轨迹可读性]");
 
-test("助手消息摘要取 summary 字段，而不是原始 JSON", () => {
+test("助手消息摘要取 summary 字段，而不是原始 JSON", async () => {
   const readable = readableAnswer(JSON.stringify({ summary: "共 193 行", explanation: "解释" }));
   assert.equal(readable, "共 193 行");
 });
 
-test("非 JSON 文本原样作为摘要", () => {
+test("非 JSON 文本原样作为摘要", async () => {
   assert.equal(readableAnswer("你好，我可以帮你查数据"), "你好，我可以帮你查数据");
 });
 
-test("空输出给出明确文案（不是空字符串）", () => {
+test("空输出给出明确文案（不是空字符串）", async () => {
   assert.equal(readableAnswer(""), "（无文本输出）");
 });
 

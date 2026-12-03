@@ -13,7 +13,13 @@
  * 好处：前端只认这一套事件，Pi / MCP / 未来别的 SDK 的差异都被关在 `agent/` 里。
  */
 import type { SourceType } from "@/server/connectors";
-import { RESULT_TTL_SECONDS } from "@/server/tools/result-runs";
+import { RESULT_TTL_SECONDS, resolveRunMeta } from "@/server/tools/result-runs";
+import { readPage } from "@/server/workspace/store";
+
+/** 结果集首屏行数：前端「加载更多」从 rows.length 接着翻 */
+const FIRST_PAGE_ROWS = 100;
+/** 单页硬上限，与 `/api/query-runs` 的 MAX_LIMIT 保持一致 */
+const MAX_PAGE_ROWS = 500;
 import type { AgentEvent } from "./sdk";
 
 /* ------------------------------------------------------------------ 任务输入 */
@@ -65,7 +71,7 @@ export type TaskDataset = {
   /**
    * 结果集的资产身份（多步分析之后才有）：它是 `run_cache` 里那张 PG 表的 id。
    *
-   * 有 runId 意味着这份结果**可以翻页**（read_query_result）、**可以被 abi:// 引用做二次计算**。
+   * 有 runId 意味着这份结果**可以被 abi:// 引用做二次计算**（也可以按 runId 读回明细）。
    * 没有 runId（例如结果落盘失败、或旧数据）时，dataset 只是一份**死快照**。
    */
   runId?: string;
@@ -232,7 +238,6 @@ const TOOL_PHASE: Record<string, StepPhase> = {
   get_table_detail: "inspect",
   get_table_relations: "inspect",
   execute_sql: "execute",
-  read_query_result: "execute",
 };
 
 const PHASE_TEXT: Record<StepPhase, { title: string; note: string }> = {
@@ -254,7 +259,6 @@ export const STEP_LABEL: Record<string, string> = {
   get_table_detail: "读取表结构",
   get_table_relations: "分析关联子图",
   execute_sql: "执行查询",
-  read_query_result: "翻页读取结果",
 };
 
 /**
@@ -333,10 +337,9 @@ export function summarizeToolResult(tool: string, text: string): string {
     case "execute_sql": {
       if (d.status === "error") return `失败：${String((d.error as { message?: string })?.message ?? "").slice(0, 80)}`;
       const n = typeof d.totalRows === "number" ? d.totalRows : 0;
-      return `${n} 行${d.hasMore ? "（可翻页）" : ""}`;
+      const shown = Array.isArray(d.rows) ? d.rows.length : n;
+      return shown < n ? `${n} 行（已展示前 ${shown} 行）` : `${n} 行`;
     }
-    case "read_query_result":
-      return `${((d.rows as unknown[] | undefined) ?? []).length} 行`;
     default:
       return "";
   }
@@ -388,10 +391,17 @@ export class TaskFolder {
   /** 任务开始时刻：所有 elapsedMs / startMs 都相对它 */
   private readonly t0 = Date.now();
 
+  /** 上一次 `tool_end` 收尾的 promise：保证「取首屏 → 落 outcome」不被后续事件插队 */
+  private tail: Promise<void> | null = null;
+
   /** 模型名：运行时才确定（runAgent 返回后回填），轨迹的模型 span 用它 */
   private modelName?: string;
 
-  constructor(private readonly emit: (event: TaskStreamEvent) => void) {}
+  constructor(
+    private readonly emit: (event: TaskStreamEvent) => void,
+    /** 当前用户：`absorb` 按 runId 回持久化层取首屏时用它过归属校验 */
+    private readonly userId = "",
+  ) {}
 
   /** 回填模型名并刷新已产出的模型 span */
   setModelName(name: string): void {
@@ -436,14 +446,22 @@ export class TaskFolder {
    * 不要在 runAgent 结束后再重放 toolTrace：那会把每个步骤重复记录一遍
    * （实测出现「执行查询 execute_sql ok 5 行」重复两行、sideCalls 翻倍）。
    */
-  push(event: AgentEvent): void {
+  async push(event: AgentEvent): Promise<void> {
     switch (event.type) {
       case "tool_start":
         this.onToolStart(event.tool, event.args, event.toolCallId);
         break;
-      case "tool_end":
-        this.onToolDone(event.tool, event.ok, event.durationMs, event.resultText ?? event.preview ?? "", event.args);
+      case "tool_end": {
+        /**
+         * **串行等收尾完成**：`onToolDone` 会回持久化层取首屏，
+         * 它必须在 `tool_start`（建步骤）之后、下一条事件之前落地。
+         * 工具以 `emit → push` 的方式同步喂事件，漏掉 await 会让步骤顺序错乱。
+         */
+        if (this.tail) await this.tail;
+        this.tail = this.onToolDone(event.tool, event.ok, event.durationMs, event.resultText ?? event.preview ?? "", event.args);
+        await this.tail;
         break;
+      }
       case "text":
         this.emit({ type: "text", delta: event.text });
         break;
@@ -490,14 +508,14 @@ export class TaskFolder {
   }
 
   /** 工具调用结束：更新步骤终态，并从完整结果里吸收成果 */
-  onToolDone(
+  async onToolDone(
     tool: string,
     ok: boolean,
     durationMs: number | undefined,
     resultText: string,
     args?: unknown,
-  ): void {
-    this.absorb(tool, resultText, args);
+  ): Promise<void> {
+    await this.absorb(tool, resultText, args);
 
     /**
      * 轨迹收尾：按工具名从**进行中**列表里找最早的一条配对（FIFO）。
@@ -541,7 +559,13 @@ export class TaskFolder {
    * `args` 只用来取工具入参（`execute_sql` 的 label）——结果集清单里要靠它区分
    * 「明细」与「核对」，否则用户只能看到一串没有名字的「第 N 次查询」。
    */
-  absorb(tool: string, text: string, args?: unknown): void {
+  /**
+   * 吸收一次工具调用的成果。
+   *
+   * `execute_sql` 的结果集首屏要回持久化层取（`firstPage`），所以这里**必须是 async**；
+   * 调用方必须 await，否则「取首屏」会晚于后续事件落地，前端会先收到空结果再被覆盖。
+   */
+  async absorb(tool: string, text: string, args?: unknown): Promise<void> {
     let data: unknown;
     try {
       data = JSON.parse(text);
@@ -618,10 +642,21 @@ export class TaskFolder {
     }
 
     if (tool === "execute_sql" && d.status !== "error") {
-      const rows = (d.rows as Record<string, unknown>[] | undefined) ?? [];
       const columns = (d.columns as { name: string; type: string }[] | undefined) ?? [];
       const rw = (d.appliedRewrites as RawRewrites | undefined) ?? {};
       const runId = typeof d.runId === "string" && d.runId ? d.runId : undefined;
+      const inlineRows = (d.rows as Record<string, unknown>[] | undefined) ?? [];
+      /**
+       * **两条水管**：`d.rows` 是给模型看的预览（previewRows，默认 20 行），
+       * 而结果面板、图表、导出要的是**真实数据**。结果落盘后就是 `run_cache.<runId>`，
+       * 这里按 runId 读一页即可 —— 与前端「加载更多」走同一条 `readPage`
+       * （归属校验 + RLS + 显式列清单）。
+       *
+       * 读不到（未落盘 / 已过期 / PG 抖动）就退回内联行：展示层的问题不能影响任务，
+       * 而降级路径（cached=false）本来也只有内联这一份数据。
+       */
+      const page = runId && d.cached === true ? await this.firstPage(runId, columns, inlineRows.length) : [];
+      const rows = page.length > 0 ? page : inlineRows;
       const totalRows = typeof d.totalRows === "number" ? d.totalRows : rows.length;
       const isComplete = d.isComplete !== false;
       const expiresAt =
@@ -641,7 +676,7 @@ export class TaskFolder {
         columns,
         rows,
         totalRows,
-        hasMore: d.hasMore === true,
+        hasMore: totalRows > rows.length,
         durationMs: typeof d.durationMs === "number" ? d.durationMs : undefined,
         cached: d.cached === true,
         isComplete,
@@ -654,7 +689,7 @@ export class TaskFolder {
         columns,
         rows,
         totalRows: typeof d.totalRows === "number" ? d.totalRows : rows.length,
-        hasMore: d.hasMore === true,
+        hasMore: totalRows > rows.length,
         durationMs: typeof d.durationMs === "number" ? d.durationMs : undefined,
         /**
          * 资产的**身份**必须一起带走：前端靠 runId 翻页 / 引用 / 判断是否过期。
@@ -690,6 +725,33 @@ export class TaskFolder {
     if (Object.keys(changed).length > 0) {
       Object.assign(this.outcome, changed);
       this.emit({ type: "outcome", outcome: changed });
+    }
+  }
+
+  /**
+   * 结果集首屏：**从持久化层按 runId 读一页**，而不是用工具内联的预览行。
+   *
+   * 与前端「加载更多」（`/api/query-runs/<runId>`）是同一套：`resolveRunMeta`
+   * （归属 / 状态 / 过期）+ `readPage`（runner 只读 + RLS）。前端后续翻页从
+   * `rows.length` 接着读，所以这里读多少行就决定了首屏多大。
+   *
+   * 返回空数组时调用方退回内联行 —— 展示层的失败不能影响 Agent 运行。
+   */
+  async firstPage(
+    runId: string,
+    columns: { name: string; type: string }[],
+    inlineCount: number,
+  ): Promise<Record<string, unknown>[]> {
+    try {
+      const hit = await resolveRunMeta(runId, this.userId);
+      if (!hit.ok || hit.expired) return [];
+      // 内联已给到模型的不能反而更少；上限与 /api/query-runs 的 MAX_LIMIT 一致
+      const limit = Math.min(Math.max(inlineCount, FIRST_PAGE_ROWS), MAX_PAGE_ROWS);
+      // 台账里的 columns 才是落盘建表时的真实列（含 dataType / role），优先用它
+      const cols = hit.run.columns.length > 0 ? hit.run.columns : columns.map((c) => ({ ...c, dataType: c.type }));
+      return await readPage(runId, cols, this.userId, 0, limit);
+    } catch {
+      return [];
     }
   }
 

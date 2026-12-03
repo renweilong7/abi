@@ -58,7 +58,7 @@ export type RunTaskResult = {
  */
 export async function runTask(params: RunTaskParams): Promise<RunTaskResult> {
   const startedAt = Date.now();
-  const folder = new TaskFolder(params.emit);
+  const folder = new TaskFolder(params.emit, params.user.id);
 
   params.emit({
     type: "task_start",
@@ -80,7 +80,7 @@ export async function runTask(params: RunTaskParams): Promise<RunTaskResult> {
       structuredOutput: true,
       captureFullTrace: true,
       signal: params.signal,
-      onEvent: (e) => folder.push(e),
+      onEvent: (e) => void folder.push(e),
     });
 
     // 模型名在运行时才确定：回填到轨迹的模型 span（轨迹面板要显示是哪个模型在推）
