@@ -21,6 +21,7 @@ import type {
   TurnStreamEvent,
   TurnStreamInfo,
 } from "./chat-types";
+import { createTurnCursor, drainFrames, patchTurn } from "./turn-stream-frames";
 
 const emptyTurn = (turnId: string, seq: number, question: string): TurnItem => ({
   turnId,
@@ -49,12 +50,13 @@ export function useConversationStream() {
   /**
    * 把服务端的一轮事件接到本地状态上（新提问 / 继续执行两条流共用）。
    *
-   * `patch` 只在**当前这一轮**的 id 上生效：继续执行时 turnId 已经确定，
-   * 直接用真 id，不需要占位替换。
+   * `patch` 只在**当前这一轮**上生效。`id` 由 `pipeStream` 的游标逐帧给出（首轮在收到
+   * `turn_start` 之前是本地占位 id，之后换成服务端真 id）；`aliases` 是同一轮用过、
+   * 本地可能还挂着的旧 id —— 首帧因为 React batching 的先后，偶尔会落在切换之前。
    */
-  const applyEvent = useCallback((event: TurnStreamEvent, id: string) => {
+  const applyEvent = useCallback((event: TurnStreamEvent, id: string, aliases: (string | null)[] = []) => {
     const patch = (fn: (t: TurnItem) => TurnItem) => {
-      setTurns((prev) => prev.map((t) => (t.turnId === id ? fn(t) : t)));
+      setTurns((prev) => patchTurn(prev, [id, ...aliases], fn));
     };
     switch (event.type) {
       case "turn_start":
@@ -129,43 +131,41 @@ export function useConversationStream() {
   }, []);
 
   /**
-   * 消费一条轮次 SSE 流（直到结束或被 abort）。
+   * 消费一轮 SSE 流（直到结束或被 abort），**只负责解析**。
    *
-   * `currentId` 返回当前这一轮的 id：首轮在 `turn_start` 之前还是本地占位 id，
-   * 收到 `turn_start` 后换成服务端真 id —— 两条流（新提问 / 继续执行）都能用。
+   * 事件落到哪个 id 由 `createTurnCursor` 决定（见 `turn-stream-frames.ts`）：
+   * 首轮从占位 id 起，`turn_start` 之后换成服务端真 id。这一步必须发生在这里 ——
+   * 用外部闭包里的变量当落点，切换后闭包仍是旧值，事件会全部贴到不存在的轮次上，
+   * 界面就只剩「正在规划…」，直到刷新重放。
    *
-   * 返回是否收到了终态事件：没收到说明连接被掐断（前端要自己收尾，不能让卡片空转）。
+   * 返回是否收到了终态事件（不是核心语义）：没收到说明连接被掐断，前端要自己收尾，
+   * 不能让卡片空转。心跳注释帧（`: ping`）没有 data 行，自然被跳过。
    */
   const pipeStream = useCallback(
-    async (res: Response, currentId: () => string, setCurrentId?: (id: string) => void): Promise<boolean> => {
-      if (!res.body) return false;
+    async (res: Response, initialId: string): Promise<{ terminated: boolean; turnId: string }> => {
+      const cursor = createTurnCursor(initialId);
+      if (!res.body) return { terminated: false, turnId: cursor.current };
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
       let terminated = false;
       const feed = (ev: TurnStreamEvent) => {
         if (ev.type === "done" || ev.type === "failed") terminated = true;
-        // 先换 id 再应用：turn_start 自己的 patch 目标就是新 id
-        if (ev.type === "turn_start") setCurrentId?.(ev.turnId);
-        applyEvent(ev, currentId());
+        // 先换 id 再应用：本帧（以及之后所有帧）都落到服务端的真 id 上
+        const id = cursor.accept(ev);
+        applyEvent(ev, id, [cursor.previousId]);
       };
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
-        const frames = buffer.split("\n\n");
-        buffer = frames.pop() ?? "";
-        for (const frame of frames) {
-          const line = frame.split("\n").find((l) => l.startsWith("data:"));
-          if (!line) continue;
-          try {
-            feed(JSON.parse(line.slice(5).trim()) as TurnStreamEvent);
-          } catch {
-            /* 单帧解析失败不影响后续 */
-          }
-        }
+        const { events, rest } = drainFrames(buffer);
+        buffer = rest;
+        for (const ev of events) feed(ev);
       }
-      return terminated;
+      // 流结束时残留的尾帧（连接恰好断在半帧上）：能解析就照常应用
+      for (const ev of drainFrames(buffer, true).events) feed(ev);
+      return { terminated, turnId: cursor.current };
     },
     [applyEvent],
   );
@@ -223,14 +223,18 @@ export function useConversationStream() {
       setPendingQuestion(null);
 
       const scratchId = `pending_${Date.now()}`;
-      // 本地占位：首轮时服务端会回一个真正的 turnId，届时替换
+      // 本地占位：服务端会回一个真正的 turnId，届时替换
       let localId = scratchId;
       const acc = emptyTurn(scratchId, Number.MAX_SAFE_INTEGER, params.question);
       setTurns((prev) => [...prev, acc]);
       setConversationId(params.conversationId ?? null);
 
+      /**
+       * 本地兜底 patch（fetch 失败 / 异常中断时用）：按当前 id 找占位卡。
+       * 流内事件不经过它 —— 它们由 `pipeStream` 逐帧给出落点，见那边的说明。
+       */
       const patch = (fn: (t: TurnItem) => TurnItem) => {
-        setTurns((prev) => prev.map((t) => (t.turnId === localId ? fn(t) : t)));
+        setTurns((prev) => patchTurn(prev, [localId], fn));
       };
 
       try {
@@ -246,15 +250,14 @@ export function useConversationStream() {
           return { status: "error" as TaskStatus, conversationId: params.conversationId ?? null };
         }
 
-        // turn_start 会把占位 id 换成真 id：这里跟着换，后续事件都按真 id 落
-        await pipeStream(res, () => localId, (id) => {
-          localId = id;
-        });
+        // 流里的 turn_start 会把占位 id 换成真 id，这里拿回最终落在哪一轮
+        const { turnId } = await pipeStream(res, localId);
+        localId = turnId;
 
         // 流结束但没收到终态：连接被掐断，明确标成中断
         setTurns((prev) =>
-          prev.map((t) =>
-            t.turnId === localId && (t.status === "running" || t.status === "waiting")
+          patchTurn(prev, [localId], (t) =>
+            t.status === "running" || t.status === "waiting"
               ? { ...t, status: "aborted", error: t.error ?? "连接中断，本轮可能未完成" }
               : t,
           ),
@@ -336,7 +339,8 @@ export function useConversationStream() {
         });
         if (!res.ok || !res.body) return await failTurn(await readError(res));
 
-        await pipeStream(res, () => turnId);
+        // 继续执行同一轮：id 一开始就是真的，流里不会有 turn_start
+        await pipeStream(res, turnId);
         // 流断了但仍没终态：标中断，别让卡片永远转圈
         setTurns((prev) =>
           prev.map((t) =>
@@ -419,7 +423,8 @@ export function useConversationStream() {
           const stream = await fetch(`/api/conversations/turn?conversationId=${encodeURIComponent(convId)}&stream=1`, {
             signal: controller.signal,
           });
-          if (stream.ok && stream.body) await pipeStream(stream, () => turnId);
+          // id 已确定：流里的所有事件都按这个 turnId 落（不会插队到别的轮次上）
+          if (stream.ok && stream.body) await pipeStream(stream, turnId);
         } finally {
           abortRef.current = null;
           setRunning(false);

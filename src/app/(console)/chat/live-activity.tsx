@@ -16,7 +16,7 @@
 import { useEffect, useState } from "react";
 import { Loader2, Check, Zap, Wrench, Brain } from "lucide-react";
 import type { TaskStep, TraceItem } from "./chat-types";
-import { stepLabel } from "./chat-types";
+import { stepLabel, TOOL_LABEL } from "./chat-types";
 import { formatMs } from "./step-timeline";
 
 export function LiveActivity({ turn, running }: { turn: TurnItemLike; running: boolean }) {
@@ -37,11 +37,17 @@ export function LiveActivity({ turn, running }: { turn: TurnItemLike; running: b
   const runningTool = turn.trace.find((t) => t.kind === "tool" && t.status === "running");
   const runningModel = turn.trace.find((t) => t.kind === "model" && t.status === "running");
 
-  // 当前动作：优先工具（用户更关心「在查什么」），其次模型
+  /**
+   * 当前动作：优先工具（用户更关心「在查什么」），其次模型。
+   *
+   * 三轮兜底都直接用服务端给的原文/计数，**不在这里现算**：
+   * 模型还在思考时界面上唯一能变的就是秒表 —— 动作文字跟着帧数乱跳，
+   * 会让「卡住了」和「正在干活」更难分辨。
+   */
   const action = runningTool
-    ? `正在执行 ${runningTool.title}`
+    ? `正在执行 ${toolLabel(runningTool)}`
     : runningModel
-      ? `模型思考中（第 ${countModels(turn.trace)} 次调用）`
+      ? `模型思考中（${runningModel.title}）`
       : turn.steps.length === 0
         ? "正在规划…"
         : "等待下一步…";
@@ -95,8 +101,14 @@ function TraceIcon({ kind }: { kind: TraceItem["kind"] }) {
   return <Check className="h-2.5 w-2.5 shrink-0 text-slate-400" />;
 }
 
-function countModels(items: TraceItem[]): number {
-  return items.filter((t) => t.kind === "model").length;
+/**
+ * 轨迹项的工具名 → 展示名。
+ *
+ * 轨迹的 `title` 是工具原始名（`execute_sql`），直接印给用户读不懂；
+ * 映射不到（新工具还没加进 TOOL_LABEL）时原样显示，宁可露出工具名也不显示空白。
+ */
+function toolLabel(item: TraceItem): string {
+  return TOOL_LABEL[item.title] ?? item.title;
 }
 
 /** 组件只依赖这几项（避免把整个 TurnItem 类型耦合进展示层） */
