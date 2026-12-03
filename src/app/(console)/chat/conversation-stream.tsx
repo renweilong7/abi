@@ -32,6 +32,7 @@ import {
 import { cn } from "@/components/ui/cn";
 import { StepTimeline, formatMs } from "./step-timeline";
 import { LiveActivity } from "./live-activity";
+import { ExportCard } from "./export-card";
 import { QuestionCard } from "./question-card";
 import type { TurnItem, TurnQuestion } from "./chat-types";
 
@@ -153,6 +154,15 @@ export function ConversationStream({
                   />
                 )}
 
+                {/*
+                  已交付的文件：紧跟结论之后。
+                  用户读完「文件已就绪」的下一件事就是点下载，链接要在同一个视线落点里；
+                  执行中也可以通过 `outcome` 事件实时出现 —— export_data 一成功就该能点。
+                */}
+                {turn.outcome.exports && turn.outcome.exports.length > 0 && (
+                  <ExportCard exports={turn.outcome.exports} />
+                )}
+
                 {/* 已成形但还没结论时的流式正文 */}
                 {isLive && !turn.outcome.summary && turn.streamText && (
                   <p className="whitespace-pre-wrap text-[13.5px] leading-relaxed text-slate-600">
@@ -210,7 +220,7 @@ export function ConversationStream({
 
 /* ------------------------------------------------------------------ 摘要行 */
 
-/** 「5 个步骤 · 8.2s · 3 张候选表」——过程的状态压缩成一行 */
+/** 「5 个步骤 · 8.2s · 3 张候选表 · 导出 1 个文件」——过程的状态压缩成一行 */
 function processSummary(turn: TurnItem): string {
   const parts: string[] = [];
   if (turn.status === "waiting") {
@@ -225,6 +235,9 @@ function processSummary(turn: TurnItem): string {
   if (search?.summary) parts.push(search.summary.split("：")[0]);
   const evidence = turn.outcome.evidence;
   if (evidence?.tables?.length) parts.push(`${evidence.tables.length} 张表`);
+  // 导出是「数据离开平台」的动作：收起状态下也必须能看见发生过几次
+  const exported = turn.outcome.exports?.length ?? 0;
+  if (exported > 0) parts.push(`导出 ${exported} 个文件`);
   return parts.join(" · ");
 }
 

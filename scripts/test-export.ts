@@ -20,12 +20,25 @@ import {
 import { csvChunk, csvEscape, csvHeader, exportFilename, sanitizeFilename } from "../src/server/export/csv";
 import { exportDataInput } from "../src/server/tools/export-data";
 import { executeSqlInput } from "../src/server/tools/execute-sql";
+import { streamClickHouse } from "../src/server/export/stream";
 
 let passed = 0;
 let failed = 0;
 function test(name: string, fn: () => void) {
   try {
     fn();
+    passed++;
+    console.log(`  ✓ ${name}`);
+  } catch (e) {
+    failed++;
+    console.error(`  ✗ ${name}\n    ${(e as Error).message}`);
+  }
+}
+
+/** 异步用例（流式读取是异步的；与同步 `test` 共用计数） */
+async function atest(name: string, fn: () => Promise<void>) {
+  try {
+    await fn();
     passed++;
     console.log(`  ✓ ${name}`);
   } catch (e) {
@@ -286,6 +299,145 @@ test("previewRows=0：任何路径都不内联数据行", () => {
 test("行数少于 previewRows：原样给出全部（不能反向截断）", () => {
   const rows = [{ id: 1 }, { id: 2 }];
   assert.equal(inlineRowsLikeExecuteSql(rows, 100).length, 2);
+});
+
+/* ================================================================ 流式读取 */
+
+console.log("\n[streamClickHouse · 驱动吐的是「行」不是字节]");
+
+/**
+ * 回归：`@clickhouse/client` 的 `ResultSet.stream()` 是 objectMode 的按行 Transform，
+ * 每次 yield 一个「本次到达的行」**数组**，行形如 `{ text, json() }` —— 不是 `Uint8Array`。
+ *
+ * 原实现把它当字节交给 `TextDecoder.decode()`，导出在写完表头之后立刻抛
+ * `The "input" argument must be an instance of SharedArrayBuffer`：
+ * 用户拿到的是一个**只有表头、末尾带 __ABI_EXPORT_INCOMPLETE__ 的空文件**。
+ */
+function chRow(text: string) {
+  return { text, json: () => JSON.parse(text) as unknown };
+}
+
+/** 把「块」列表包成驱动那样的异步可迭代（模拟 `ResultSet.stream()`） */
+async function asStream(chunks: unknown[]): Promise<AsyncIterable<unknown>> {
+  return {
+    async *[Symbol.asyncIterator]() {
+      for (const c of chunks) yield c;
+    },
+  };
+}
+
+/** 收集 emit 出来的批次（行数口径以批次为准，不在这里合并） */
+function collector() {
+  const batches: Record<string, unknown>[][] = [];
+  const emit = async (rows: Record<string, unknown>[]) => {
+    batches.push(rows);
+  };
+  return {
+    emit,
+    batches,
+    get rows() {
+      return batches.flat();
+    },
+  };
+}
+
+const chOpts = { maxRows: 200_000, timeoutMs: 10_000 };
+
+await atest("官方驱动形态 [{text,json()}]：能读出数据（回归：曾整份文件为空）", async () => {
+  const c = collector();
+  const run = () => asStream([chRow('{"id":1,"name":"a"}'), chRow('{"id":2,"name":"b"}')]);
+  const r = await streamClickHouse(run, "SELECT 1", chOpts, c.emit);
+  assert.equal(r.emitted, 2);
+  assert.deepEqual(c.rows, [
+    { id: 1, name: "a" },
+    { id: 2, name: "b" },
+  ]);
+  assert.deepEqual(r.columns, [
+    { name: "id", type: "number" },
+    { name: "name", type: "string" },
+  ]);
+});
+
+await atest("一个块里多行（数组长度 > 1）都算数", async () => {
+  const c = collector();
+  const run = () => asStream([[chRow('{"id":1}'), chRow('{"id":2}'), chRow('{"id":3}')]]);
+  const r = await streamClickHouse(run, "SELECT 1", chOpts, c.emit);
+  assert.equal(r.emitted, 3);
+});
+
+await atest("空行被跳过（驱动偶尔会给出空 text）", async () => {
+  const c = collector();
+  const run = () => asStream([chRow('{"id":1}'), chRow("   "), chRow('{"id":2}')]);
+  const r = await streamClickHouse(run, "SELECT 1", chOpts, c.emit);
+  assert.equal(r.emitted, 2);
+});
+
+await atest("大整数保持字符串精度（text 原样解析，不经过 number）", async () => {
+  const c = collector();
+  const run = () => asStream([chRow('{"big":"18446744073709551615"}')]);
+  await streamClickHouse(run, "SELECT 1", chOpts, c.emit);
+  assert.equal(c.rows[0].big, "18446744073709551615");
+});
+
+await atest("兼容老路径：真正的字节块按换行切分，跨块半行能拼回", async () => {
+  const enc = new TextEncoder();
+  const c = collector();
+  // 第二行被切在块边界上
+  const run = () => asStream([enc.encode('{"id":1}\n{"id"'), enc.encode(':2}\n')]);
+  const r = await streamClickHouse(run, "SELECT 1", chOpts, c.emit);
+  assert.equal(r.emitted, 2);
+  assert.deepEqual(c.rows, [{ id: 1 }, { id: 2 }]);
+});
+
+await atest("兼容 {text} / {json()} 单行对象（非数组形态）", async () => {
+  const c = collector();
+  const run = () => asStream([{ text: '{"a":1}' }, { json: () => ({ a: 2 }) }]);
+  const r = await streamClickHouse(run, "SELECT 1", chOpts, c.emit);
+  assert.deepEqual(c.rows, [{ a: 1 }, { a: 2 }]);
+  assert.equal(r.emitted, 2);
+});
+
+await atest("无法识别的块给出明确错误（而不是含糊的 TextDecoder 类型错误）", async () => {
+  const c = collector();
+  const run = () => asStream([42]);
+  await assert.rejects(
+    () => streamClickHouse(run, "SELECT 1", chOpts, c.emit),
+    /无法识别的块|无法识别/,
+  );
+});
+
+await atest("达到 maxRows 即停止，不多吐也不多读", async () => {
+  const c = collector();
+  let pulled = 0;
+  const run = async (): Promise<AsyncIterable<unknown>> => ({
+    async *[Symbol.asyncIterator]() {
+      for (let i = 0; i < 100; i++) {
+        pulled++;
+        yield chRow(JSON.stringify({ id: i }));
+      }
+    },
+  });
+  const r = await streamClickHouse(run, "SELECT 1", { maxRows: 3, timeoutMs: 10_000 }, c.emit);
+  assert.equal(r.emitted, 3);
+  assert.ok(pulled <= 4, `到上限后应尽快停止（实际读取 ${pulled} 行）`);
+});
+
+await atest("客户端断开 → ExportAbortedError（不把半截数据当成成功）", async () => {
+  const c = collector();
+  const ac = new AbortController();
+  const run = async (): Promise<AsyncIterable<unknown>> => ({
+    async *[Symbol.asyncIterator]() {
+      yield chRow('{"id":1}');
+      // 用户关掉页面：浏览器把 signal 打成 aborted
+      ac.abort();
+      // 驱动随后把流销毁成 AbortError（这里用普通错误模拟「读取不再继续」）
+      throw new Error("Request was aborted.");
+    },
+  });
+  await assert.rejects(
+    () => streamClickHouse(run, "SELECT 1", { maxRows: 200, timeoutMs: 10_000, signal: ac.signal }, c.emit),
+    (e: Error) => e.name === "ExportAbortedError",
+  );
 });
 
 console.log(`\n${failed === 0 ? "全部通过" : "有失败"}：${passed} passed, ${failed} failed`);

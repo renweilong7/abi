@@ -33,7 +33,14 @@ export type TaskInput = {
 
 /* ------------------------------------------------------------------ 执行步骤 */
 
-export type StepPhase = "env" | "discover" | "inspect" | "execute";
+/**
+ * 阶段：确认环境 → 定位资产 → 读结构与口径 → 执行查询 → 交付。
+ *
+ * `execute` 与 `deliver` 是两个阶段，因为它们是两种**语义不同**的动作：
+ * 前者是「读」数据（结果在平台内可翻页），后者是「把数据做成文件交给用户」——
+ * 导出这件事一旦发生，数据就离开了平台，它不该混在「执行查询」里看不出来。
+ */
+export type StepPhase = "env" | "discover" | "inspect" | "execute" | "deliver";
 
 /** 主时间线上的一步（辅助工具已折叠进所属步骤） */
 export type TaskStep = {
@@ -110,6 +117,43 @@ export type TurnResult = {
   index: number;
 };
 
+/**
+ * 一次 `export_data` 调用 = 一份可下载的文件。
+ *
+ * 为什么不把它塞进 `TraceItem.output`：轨迹面板是给排查用的，
+ * 而「文件已就绪，点这里下载」是给用户用的**主流程产物**。
+ * 混在轨迹里意味着用户必须展开一堆 JSON 才能找到那个链接。
+ *
+ * 形状与 `server/tools/export-data.ts` 的 `ExportDataOutput` 对齐（那边是唯一真相），
+ * 这里只挑展示需要的字段：下载地址、文件名、行数口径、注意事项。
+ */
+export type TaskExport = {
+  /** 同一轮里 export_data 的序号，从 1 开始（展示用「导出 1」「导出 2」） */
+  index: number;
+  runId: string;
+  /** 下载地址（相对路径）。浏览器点击时带上当前登录 Cookie */
+  downloadUrl: string;
+  /** 建议文件名，例如「2022-2025 出清电价明细-run_xxx-20260304-0506.csv」 */
+  filename: string;
+  format: "csv";
+  /**
+   * 台账里的已知行数 —— **是下限**（execute_sql 只存了前 1000 行）。
+   * 展示时必须跟着 `truncatedByProbe` 走，不能单独说成「共 N 行」。
+   */
+  knownRows: number;
+  /** true = 源库还有更多行，导出会取全量，真实行数以文件为准 */
+  truncatedByProbe: boolean;
+  /** true = 聚合口径：文件里是汇总结论，不是逐行明细 */
+  aggregated: boolean;
+  /** 单次导出上限（撞上时文件末尾有 __ABI_EXPORT_LIMIT_REACHED__） */
+  maxRows?: number;
+  maskedColumns: string[];
+  /** 必须展示给用户的注意事项（脱敏、聚合口径、上限……） */
+  warnings: string[];
+  /** 模型给这次导出起的名字（export_data 的 label 入参），没给时为空 */
+  label?: string;
+};
+
 /** Agent 执行的 SQL 及其安全改写明细 */
 export type TaskQuery = {
   sql: string;
@@ -152,6 +196,13 @@ export type TaskOutcome = {
   dataset?: TaskDataset;
   /** 本轮**所有**成功查询的结果集（含 dataset 那一个）。dataset 只有一份时不必展示清单 */
   results?: TurnResult[];
+  /**
+   * 本轮通过 `export_data` 交付的文件（按调用顺序；同一 runId 重复导出只留最新一条）。
+   *
+   * 有它就说明「用户要的文件已经就绪」：前端直接在回答下方列出下载链接，
+   * 不必让用户去轨迹里翻 downloadUrl，也不必再猜「导出的到底是哪一条查询」。
+   */
+  exports?: TaskExport[];
   query?: TaskQuery;
   evidence?: TaskEvidence;
   warnings: string[];
@@ -263,6 +314,7 @@ const TOOL_PHASE: Record<string, StepPhase> = {
   get_table_detail: "inspect",
   get_table_relations: "inspect",
   execute_sql: "execute",
+  export_data: "deliver",
 };
 
 const PHASE_TEXT: Record<StepPhase, { title: string; note: string }> = {
@@ -270,6 +322,7 @@ const PHASE_TEXT: Record<StepPhase, { title: string; note: string }> = {
   discover: { title: "定位资产", note: "把业务概念映射到表 / 指标 / 术语" },
   inspect: { title: "读取结构与口径", note: "确认字段、口径与关联路径" },
   execute: { title: "执行查询", note: "权限改写后只读执行" },
+  deliver: { title: "交付文件", note: "把结果导出成可下载的文件" },
 };
 
 export function phaseOf(tool: string): StepPhase {
@@ -284,6 +337,7 @@ export const STEP_LABEL: Record<string, string> = {
   get_table_detail: "读取表结构",
   get_table_relations: "分析关联子图",
   execute_sql: "执行查询",
+  export_data: "导出文件",
   ask_user: "向用户提问",
 };
 
@@ -292,9 +346,11 @@ export const STEP_LABEL: Record<string, string> = {
  *
  * search_assets 必须独立：「定位资产」是用户最关心的决策点，折叠掉就看不出 Agent 在找什么。
  * list_datasources 与 get_table_detail 等是查资料的动作，塞进所属步骤的 sideCalls 更清爽。
-
+ *
+ * export_data 必须独立：它是「数据离开平台」的动作，用户有权在时间线上看到每一次导出，
+ * 而不是发现某个资料步骤旁边多了个 ×3。
  */
-const STANDALONE = new Set(["search_assets", "execute_sql"]);
+const STANDALONE = new Set(["search_assets", "execute_sql", "export_data"]);
 
 export function isStandalone(tool: string): boolean {
   return STANDALONE.has(tool);
@@ -367,6 +423,17 @@ export function summarizeToolResult(tool: string, text: string): string {
       const shown = Array.isArray(d.rows) ? d.rows.length : n;
       return shown < n ? `${n} 行（已展示前 ${shown} 行）` : `${n} 行`;
     }
+    case "export_data": {
+      if (d.status === "error") return `失败：${String((d.error as { message?: string })?.message ?? "").slice(0, 80)}`;
+      const bits: string[] = [];
+      const filename = typeof d.filename === "string" ? d.filename : "";
+      if (filename) bits.push(filename);
+      const n = typeof d.knownRows === "number" ? d.knownRows : 0;
+      // 行数口径必须和工具返回说的一致：探针截断过就是下限，不能写成「共 N 行」
+      bits.push(d.truncatedByProbe === true ? `至少 ${n} 行` : `${n} 行`);
+      if (d.aggregated === true) bits.push("聚合口径");
+      return bits.join(" · ");
+    }
     default:
       return "";
   }
@@ -406,6 +473,8 @@ export class TaskFolder {
   private candidates: TaskEvidence["tables"] = [];
   /** 本轮每次成功的 execute_sql = 一个结果集（按执行顺序），见 `TurnResult` */
   private results: TurnResult[] = [];
+  /** 本轮通过 export_data 交付的文件（按调用顺序），见 `TaskExport` */
+  private exports: TaskExport[] = [];
 
   /* ---- 轨迹：模型与工具调用的完整记录 ---- */
   private traceItems: TraceItem[] = [];
@@ -769,10 +838,35 @@ export class TaskFolder {
       };
     }
 
+    if (tool === "export_data") {
+      const entry = toTaskExport(d, args);
+      if (entry) {
+        const assigned = this.addExport(entry);
+        changed.exports = assigned;
+      }
+    }
+
     if (Object.keys(changed).length > 0) {
       Object.assign(this.outcome, changed);
       this.emit({ type: "outcome", outcome: changed });
     }
+  }
+
+  /**
+   * 登记一份导出文件，返回**本轮最新的完整清单**。
+   *
+   * 去重规则：同一个 runId 只留一条（覆盖成最新的）。模型重试 / 换个 label 再导一次
+   * 很常见，同一份数据在界面上排成两行只会让用户以为有两个文件。
+   * `index` 跟 runId 绑定而不跟位置走 —— 覆盖时序号保持不变，避免「导出 2」突然跳到「导出 1」。
+   */
+  private addExport(entry: Omit<TaskExport, "index">): TaskExport[] {
+    const at = this.exports.findIndex((e) => e.runId === entry.runId);
+    if (at >= 0) {
+      this.exports[at] = { ...entry, index: this.exports[at].index };
+    } else {
+      this.exports.push({ ...entry, index: this.exports.length + 1 });
+    }
+    return [...this.exports];
   }
 
   /**
@@ -802,9 +896,9 @@ export class TaskFolder {
     }
   }
 
-  /** 增量累积的成果（dataset / results / query / evidence），供 runTask 合成最终结果 */
+  /** 增量累积的成果（dataset / results / query / evidence / exports），供 runTask 合成最终结果 */
   get accumulated(): Partial<TaskOutcome> {
-    return { ...this.outcome, results: this.results, evidence: { ...this.evidence } };
+    return { ...this.outcome, results: this.results, exports: this.exports, evidence: { ...this.evidence } };
   }
 
   /** 轨迹快照（供落库） */
@@ -960,6 +1054,39 @@ type RawRewrites = {
   limitAppended?: boolean;
 };
 
+/**
+ * `export_data` 的工具返回 → 前端可展示的 `TaskExport`。
+ *
+ * 三条硬规则（都来自「展示层不能让用户误读数据」这个底线）：
+ *   1. **没有 downloadUrl 就不登记**：地址是这份产物的全部价值，缺了就只是一条噪音；
+ *   2. 地址只接受站内相对路径：工具返回值理论上来自模型，不能让它渲染成指向外站的链接；
+ *   3. runId 缺失时用地址兜底做身份（仍然能去重）。
+ */
+export function toTaskExport(d: Record<string, unknown>, args?: unknown): Omit<TaskExport, "index"> | null {
+  if (d.status !== undefined && d.status !== "success") return null;
+  const rawUrl = typeof d.downloadUrl === "string" ? d.downloadUrl.trim() : "";
+  if (!rawUrl.startsWith("/") || rawUrl.startsWith("//")) return null;
+
+  const runId = typeof d.runId === "string" && d.runId ? d.runId : rawUrl;
+  const label = typeof (args as { label?: unknown } | undefined)?.label === "string"
+    ? String((args as { label: string }).label).trim() || undefined
+    : undefined;
+
+  return {
+    runId,
+    downloadUrl: rawUrl,
+    filename: typeof d.filename === "string" && d.filename ? d.filename : `${runId}.csv`,
+    format: "csv",
+    knownRows: typeof d.knownRows === "number" ? d.knownRows : 0,
+    truncatedByProbe: d.truncatedByProbe === true,
+    aggregated: d.aggregated === true,
+    maxRows: typeof d.maxRows === "number" ? d.maxRows : undefined,
+    maskedColumns: (d.maskedColumns as string[] | undefined) ?? [],
+    warnings: ((d.warnings as string[] | undefined) ?? []).filter((w) => typeof w === "string" && w.length > 0),
+    label,
+  };
+}
+
 /** 开始事件里没有 args 时（sdk 记录过则优先用），给出一句「正在做什么」 */
 function summarizeArgs(tool: string, args: unknown): string {
   const a = (args ?? {}) as Record<string, unknown>;
@@ -977,6 +1104,8 @@ function summarizeArgs(tool: string, args: unknown): string {
   if (typeof a.columnName === "string") return `字段 ${String(a.tableName ?? "")}.${a.columnName}`;
   if (typeof a.baseTable === "string") return `${a.baseTable} → ${((a.targetTables as string[]) ?? []).join("、")}`;
   if (typeof a.sql === "string") return "生成并执行 SQL";
+  // export_data 的入参只有 runId / label：说「准备导出文件」，不把 runId 当正文展示
+  if (tool === "export_data") return typeof a.label === "string" && a.label ? `导出「${a.label}」` : "准备导出文件";
   return STEP_LABEL[tool] ?? tool;
 }
 

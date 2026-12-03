@@ -89,8 +89,15 @@ export type DriverHandle = {
   pgPool?: unknown;
   /** MySQL：源库连接池（`mysql2/promise` Pool） */
   mysqlPool?: unknown;
-  /** ClickHouse：逐块返回原始响应的查询（`JSONEachRow`） */
-  clickhouseQuery?: (sql: string, signal: AbortSignal | undefined) => Promise<AsyncIterable<Uint8Array>>;
+  /**
+   * ClickHouse：逐行返回原始响应的查询（`JSONEachRow`）。
+   *
+   * ⚠️ **不是字节流**：`@clickhouse/client` 的 `ResultSet.stream()` 已经按行切分，
+   * 每次 yield 一个「本次到达的行」数组，行形如 `{ text, json() }`。
+   * 这里刻意写成 `unknown`（而不是 `AsyncIterable<Uint8Array>`）：
+   * 之前那个类型断言让消费方误以为拿到的是字节，直到导出时才在运行时炸开。
+   */
+  clickhouseQuery?: (sql: string, signal: AbortSignal | undefined) => Promise<AsyncIterable<unknown>>;
   /** SQLite：libSQL 客户端 */
   sqliteClient?: unknown;
 };
@@ -252,7 +259,11 @@ async function clickhouseDriver(cfg: ConnectionConfig): Promise<Driver> {
         output_format_json_quote_64bit_integers: 1,
       }),
     });
-    return rs.stream() as AsyncIterable<Uint8Array>;
+    /**
+     * ⚠️ 返回的是**行**（`{ text, json() }`），不是字节：`stream()` 内部用 objectMode 的
+     * Transform 按换行切好了。导出侧（`export/stream.ts`）按行取 `text` 落盘。
+     */
+    return rs.stream() as AsyncIterable<unknown>;
   };
   return {
     type: "clickhouse",

@@ -95,7 +95,7 @@ export async function runStream(target: ExportTarget, emit: Emit, signal?: Abort
   const handle = target.handle as {
     pgPool?: PgPoolHandle;
     mysqlPool?: MysqlPoolHandle;
-    clickhouseQuery?: (sql: string, signal: AbortSignal | undefined) => Promise<AsyncIterable<Uint8Array>>;
+    clickhouseQuery?: (sql: string, signal: AbortSignal | undefined) => Promise<AsyncIterable<unknown>>;
     sqliteClient?: SqliteClientHandle;
   };
 

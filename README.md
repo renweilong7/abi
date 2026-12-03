@@ -123,7 +123,8 @@ npm run db:workspace        # 会生成两个低权限账号的密码并只打�
 `execute_sql` 单次只返回 1000 行（给模型看的窗口）。用户要「导出 / 下载 / 全部明细」时：
 
 - Agent 侧：`execute_sql(purpose="export")` 登记导出口径 → `export_data(runId)` 返回下载地址；
-- 前端：结果集卡片上的「导出 CSV」按钮；
+- 前端：**回答下方直接列出下载链接卡**（文件名 / 行数口径 / 聚合·脱敏·上限提示，点一下即下载）；
+  结果集卡片上的「导出 CSV」按钮是另一条入口（手动重新导出）；
 - 接口：`GET /api/query-runs/<runId>/export`（流式 CSV）、`GET .../export/preview`（下载前提示）。
 
 导出**不从结果缓存读**，而是回到源库**流式重放** `query_runs.export_sql` 那一版已校验 SQL

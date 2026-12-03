@@ -7,7 +7,7 @@
  * 组织方式：**会话是最外层**，一个会话里有多轮（turn），每轮是一问一答。
  */
 
-export type StepPhase = "env" | "discover" | "inspect" | "execute";
+export type StepPhase = "env" | "discover" | "inspect" | "execute" | "deliver";
 
 export type TaskStep = {
   id: string;
@@ -66,6 +66,31 @@ export type TurnResult = {
   index: number;
 };
 
+/**
+ * 一份已就绪的导出文件（服务端 `TaskExport` 的前端镜像）。
+ *
+ * 它来自 `export_data` 的工具返回，但**不是**从轨迹里解析出来的：
+ * `TaskFolder` 在 `absorb` 时把它折叠进 `outcome.exports`，前端直接渲染成下载链接。
+ * 让用户为了找一个 downloadUrl 去展开轨迹 JSON，是把工具的内部结构当成 UI 了。
+ */
+export type TaskExport = {
+  /** 本轮里 export_data 的序号（从 1 开始） */
+  index: number;
+  runId: string;
+  downloadUrl: string;
+  filename: string;
+  format: "csv";
+  /** 台账已知行数（下限，配合 truncatedByProbe 解释） */
+  knownRows: number;
+  truncatedByProbe: boolean;
+  aggregated: boolean;
+  maxRows?: number;
+  maskedColumns: string[];
+  warnings: string[];
+  /** 模型给这次导出起的名字 */
+  label?: string;
+};
+
 export type TaskQuery = {
   sql: string;
   executedSql: string;
@@ -104,6 +129,8 @@ export type TaskOutcome = {
   dataset?: TaskDataset;
   /** 本轮所有成功查询的结果集，按执行顺序（含 dataset 那一个） */
   results?: TurnResult[];
+  /** 本轮通过 export_data 交付的文件（按调用顺序，同一 runId 只留最新一条） */
+  exports?: TaskExport[];
   query?: TaskQuery;
   evidence?: TaskEvidence;
   warnings: string[];
@@ -274,6 +301,7 @@ export const TOOL_LABEL: Record<string, string> = {
   probe_column_values: "探测字段取值",
   execute_sql: "执行查询",
   list_query_runs: "查看历史结果",
+  export_data: "导出文件",
   ask_user: "向用户提问",
 };
 
@@ -284,6 +312,7 @@ export function stepLabel(step: TaskStep): string {
     discover: "定位资产",
     inspect: "查资料",
     execute: "执行查询",
+    deliver: "交付文件",
   };
   return phaseName[step.phase];
 }

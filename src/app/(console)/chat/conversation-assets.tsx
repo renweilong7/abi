@@ -3,9 +3,12 @@
 /**
  * 会话级资产清单
  *
- * 回答「这次对话一共产出了哪些数据」。与单轮资产卡的分工：
- *   - `DatasetAssetCard`：**这一轮**的产出长什么样（在结果面板里）
- *   - 本组件：**整个会话**的产出台账（在右栏「资产」标签页）
+ * 回答「这次对话一共产出了哪些数据」，是右栏**唯一**的内容。
+ *
+ * 结果本身不再有第二个视图：结论、执行步骤、导出链接都在对话流里那一轮上，
+ * 表格预览也在这里按行展开（点一下就看前 20 行）+ 原 SQL。
+ * 过去那套「结果面板 / 资产面板」双标签是同一份数据的两套入口，
+ * 用户要在两个标签之间来回切换才能回答「这一步查出来的是什么、它还活着吗」。
  *
  * 后端 `/api/conversations/assets` 直接查台账 `query_runs`（一次成功执行 = 一个资产），
  * 可用性**实时算** —— 不信快照。会话能放很久，结果表只活 24h。
@@ -15,7 +18,7 @@
  * 用户会以为最后那条就是自己的答案。分组后，「第 N 问」成为天然的阅读单元。
  *
  * 为什么不放到主时间线：资产是「回顾视角」，不是「过程视角」。
- * 塞进对话流会和每一轮的结果卡重复，还会把对话拉长。
+ * 塞进对话流会和每一轮的内容重复，还会把对话拉长。
  */
 import { useCallback, useEffect, useState } from "react";
 import { AlertTriangle, Check, ChevronDown, ChevronRight, Copy, Database, History, Loader2, RefreshCw } from "lucide-react";
@@ -31,13 +34,10 @@ export function ConversationAssets({
   refreshKey,
   /** 当前打开的那一轮：它的结果排最前，其余轮次按时间倒序 */
   currentTurnId,
-  onOpenTurn,
 }: {
   conversationId: string | null;
   refreshKey?: number;
   currentTurnId?: string | null;
-  /** 点某轮资产时的回调：切到那一轮的结果面板（窄屏时还要打开抽屉） */
-  onOpenTurn?: (turnId: string, runId: string) => void;
 }) {
   const [assets, setAssets] = useState<ConversationAsset[] | null>(null);
   /** 结果工作区没启用时，所有结果都会是 snapshot —— 给出确切原因，而不是让用户反复重试 */
@@ -138,11 +138,7 @@ export function ConversationAssets({
             <span className="num ml-auto shrink-0 text-[10.5px] text-slate-400">{group.assets.length} 个</span>
           </div>
           {group.assets.map((a) => (
-            <AssetRow
-              key={a.runId}
-              asset={a}
-              onOpen={a.turnId && onOpenTurn ? () => onOpenTurn(a.turnId, a.runId) : undefined}
-            />
+            <AssetRow key={a.runId} asset={a} />
           ))}
         </section>
       ))}
@@ -156,7 +152,7 @@ export function ConversationAssets({
   );
 }
 
-function AssetRow({ asset, onOpen }: { asset: ConversationAsset; onOpen?: () => void }) {
+function AssetRow({ asset }: { asset: ConversationAsset }) {
   const [copied, setCopied] = useState(false);
   const [open, setOpen] = useState(false);
   /** 数据只在**展开时**拉：列表里几十个资产，不该一进来就全请求一遍 */
@@ -262,18 +258,6 @@ function AssetRow({ asset, onOpen }: { asset: ConversationAsset; onOpen?: () => 
           )}
         </div>
       </div>
-
-      {/* 跳到产出它的那一轮：资产列表看得见、但要能点进结果面板才算「用得上」 */}
-      {onOpen && (
-        <button
-          type="button"
-          onClick={onOpen}
-          className="mt-0.5 inline-flex items-center gap-0.5 text-[10.5px] text-brand-700 hover:underline"
-        >
-          查看第 {asset.turnSeq ?? "?"} 轮的结果
-          <ChevronRight className="h-2.5 w-2.5" />
-        </button>
-      )}
 
       <div className="mt-1 flex flex-wrap items-center gap-1.5">
         <button

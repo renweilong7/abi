@@ -330,13 +330,49 @@ type MutableStream = NodeJS.EventEmitter & {
 /* ================================================================ ClickHouse */
 
 /**
+ * ClickHouse `ResultSet.stream()` 吐出的**一行**。
+ *
+ * 它**不是字节**：`@clickhouse/client` 在 `stream()` 里做了按行切分的 Transform
+ * （`toRows`，objectMode），每次 yield 一个「本次到达的行」数组，每行形如
+ * `{ text: '{"a":1}', json() { … } }`。
+ *
+ * ## 为什么保留 `text` 而不是用它解析后再序列化回 JSON
+ *
+ * `text` 就是服务端发来的**原始 JSON 文本**，墙上的 64 位整数是靠
+ * `output_format_json_quote_64bit_integers=1` 序列化成 `"18446744073709551615"` 的。
+ * 解析成 JS 对象再 `JSON.stringify` 回去，大整数会被打回 number 并丢精度（甚至变成 `1e+19`）。
+ * CSV 只要逐行落文本，所以直接写 `text` 最忠实。
+ *
+ * ## 踩过的坑
+ *
+ * 这里曾把 chunk 当成 `Uint8Array` 交给 `TextDecoder.decode()`，导出在**写表头之后**立刻抛
+ * `The "input" argument must be an instance of SharedArrayBuffer` —— 响应头早已发出，
+ * 用户拿到的是一个**只有表头**的文件，末尾带 `# __ABI_EXPORT_INCOMPLETE__`。
+ * 因为 chunk 是对象而不是字节，错误直到运行时才暴露（类型断言 `as AsyncIterable<Uint8Array>` 把它藏住了）。
+ */
+export type ClickHouseRowChunk = { text?: string; json?(): unknown };
+
+/** 一行原始 JSON 文本：兼容 `string` / `{text}` / `{json()}` 三种形态 */
+function clickHouseRowText(row: unknown): string {
+  if (typeof row === "string") return row;
+  if (row && typeof row === "object") {
+    const r = row as ClickHouseRowChunk;
+    if (typeof r.text === "string") return r.text;
+    if (typeof r.json === "function") return JSON.stringify(r.json());
+  }
+  // 走到这里说明驱动形态变了：宁可报得明白，也不要写出一份看不出问题的空文件
+  throw new Error(`ClickHouse 导出行格式无法识别（${Object.prototype.toString.call(row)}）`);
+}
+
+/**
  * ClickHouse：HTTP 响应本身就是流（`JSONEachRow` 一行一个 JSON 对象）。
  *
- * 逐块解码 → 按行切分 → 每攒够一批就 `emit`。行可能被切在 block 边界上，
- * 所以必须保留 `carry`（最后一段不完整的行）等下一块再拼。
+ * 驱动已经把流按行切好了（见 `ClickHouseRowChunk`），这里逐行取原始文本 →
+ * 每攒够一批就 `emit`。仍然保留了「块是字节」的老路径：旧版客户端（以及测试替身）
+ * 会直接给 `Uint8Array`，两种形态都认，谁也不会把对方当成坏数据。
  */
 export async function streamClickHouse(
-  run: (sql: string, signal: AbortSignal | undefined) => Promise<AsyncIterable<Uint8Array>>,
+  run: (sql: string, signal: AbortSignal | undefined) => Promise<AsyncIterable<unknown>>,
   sql: string,
   opts: StreamOptions,
   emit: Emit,
@@ -348,6 +384,7 @@ export async function streamClickHouse(
   const timer = setTimeout(() => controller.abort(), opts.timeoutMs);
 
   const decoder = new TextDecoder("utf-8");
+  /** 「字节块」路径的续行缓冲；行对象路径用不到 */
   let carry = "";
   let columns: { name: string; type: string }[] = [];
   let emitted = 0;
@@ -361,8 +398,9 @@ export async function streamClickHouse(
     await emit(rows);
   };
 
-  const pushLine = async (line: string) => {
-    const text = line.trim();
+  /** 写入一行：`raw` 是服务端原始 JSON 文本 */
+  const pushRaw = async (raw: string) => {
+    const text = raw.trim();
     if (!text) return;
     const row = JSON.parse(text) as Record<string, unknown>;
     if (columns.length === 0) columns = Object.keys(row).map((name) => ({ name, type: typeof row[name] }));
@@ -370,19 +408,42 @@ export async function streamClickHouse(
     if (batch.length >= EXPORT_BATCH_ROWS) await flush();
   };
 
+  /** 字节块：按换行切分，跨块的半行留在 carry 里 */
+  const pushBytes = async (chunk: Uint8Array) => {
+    carry += decoder.decode(chunk, { stream: true });
+    const lines = carry.split("\n");
+    carry = lines.pop() ?? "";
+    for (const line of lines) {
+      if (emitted + batch.length >= opts.maxRows) return;
+      await pushRaw(line);
+    }
+  };
+
   try {
     const iterable = await run(sql, controller.signal);
     for await (const chunk of iterable) {
       if (emitted + batch.length >= opts.maxRows) break;
-      carry += decoder.decode(chunk, { stream: true });
-      const lines = carry.split("\n");
-      carry = lines.pop() ?? "";
-      for (const line of lines) {
-        if (emitted + batch.length >= opts.maxRows) break;
-        await pushLine(line);
+      // 驱动形态：`[{text,json()}]`（官方的行/数组两种都兜住）
+      if (Array.isArray(chunk)) {
+        for (const row of chunk) {
+          if (emitted + batch.length >= opts.maxRows) break;
+          await pushRaw(clickHouseRowText(row));
+        }
+        continue;
       }
+      // 单行对象（`{text}` / `{json()}`）
+      if (chunk && typeof chunk === "object" && !(chunk instanceof Uint8Array)) {
+        await pushRaw(clickHouseRowText(chunk));
+        continue;
+      }
+      // 老路径：原始字节块
+      if (chunk instanceof Uint8Array) {
+        await pushBytes(chunk);
+        continue;
+      }
+      throw new Error(`ClickHouse 导出流返回了无法识别的块（${Object.prototype.toString.call(chunk)}）`);
     }
-    if (carry.trim() && emitted + batch.length < opts.maxRows) await pushLine(carry);
+    if (carry.trim() && emitted + batch.length < opts.maxRows) await pushRaw(carry);
     await flush();
     return { columns, emitted, durationMs: Date.now() - startedAt };
   } catch (e) {

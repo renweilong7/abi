@@ -146,7 +146,7 @@ export async function runTask(params: RunTaskParams): Promise<RunTaskResult> {
       status: "error",
       error: message,
       durationMs,
-      outcome: { summary: "", explanation: "", chart: { type: "table" }, results: [], warnings: [] },
+      outcome: { summary: "", explanation: "", chart: { type: "table" }, results: [], exports: [], warnings: [] },
       trace: folder.trace,
     };
   } finally {
@@ -220,6 +220,11 @@ function buildOutcome(
      * 交付给前端后由用户自己选要看哪一张 —— 不再替用户猜「哪一个是主结果」。
      */
     results: acc.results ?? [],
+    /**
+     * 本轮通过 export_data 交付的文件。与 results 并列而不是嵌在 dataset 里：
+     * 导出可能针对**任意一次**查询（甚至同一轮的第一次），不一定是主结果集。
+     */
+    exports: acc.exports ?? [],
     query: acc.query
       ? {
           ...acc.query,

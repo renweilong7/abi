@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import { assetStatus, canPageMore, evidenceTableKey, formatExpiry, shownRatio } from "../src/app/(console)/chat/asset-logic";
 import { groupAssets } from "../src/app/(console)/chat/asset-grouping";
 import type { ConversationAsset } from "../src/app/(console)/chat/asset-grouping";
+import { displayFilename, exportNotes, isAggregated, rowsLabel, safeDownloadHref } from "../src/app/(console)/chat/export-logic";
 
 let passed = 0;
 let failed = 0;
@@ -202,6 +203,61 @@ test("没有轮次归属的历史结果单独成组，且不丢", () => {
   assert.ok(orphan, "未归属的一组必须存在");
   assert.deepEqual(orphan!.assets.map((a) => a.runId), ["old"]);
   assert.equal(groups.length, 2);
+});
+
+/* ================================================================ 导出交付卡 */
+
+console.log("\n[导出交付卡 · 行数口径与链接白名单]");
+
+test("被探针截断过 → 「至少 N 行」（不能写成共 N 行）", () => {
+  assert.equal(rowsLabel({ knownRows: 1000, truncatedByProbe: true }), "至少 1,000 行");
+});
+
+test("未截断 → 「N 行」", () => {
+  assert.equal(rowsLabel({ knownRows: 12, truncatedByProbe: false }), "12 行");
+});
+
+test("缺字段 / 负数不炸，落到 0 行", () => {
+  assert.equal(rowsLabel({ knownRows: -5, truncatedByProbe: false }), "0 行");
+  assert.equal(rowsLabel({ knownRows: Number.NaN, truncatedByProbe: false }), "0 行");
+});
+
+test("站内相对地址放行", () => {
+  assert.equal(safeDownloadHref("/api/query-runs/run_x/export"), "/api/query-runs/run_x/export");
+});
+
+test("外站 / 协议相对 / 绝对 URL / 空值一律拒绝", () => {
+  // `//evil.com` 会被浏览器当成外站：模型给的链接不能指到站外
+  assert.equal(safeDownloadHref("//evil.example.com/x.csv"), null);
+  assert.equal(safeDownloadHref("https://evil.example.com/x.csv"), null);
+  assert.equal(safeDownloadHref("javascript:alert(1)"), null);
+  assert.equal(safeDownloadHref(""), null);
+  assert.equal(safeDownloadHref(undefined as unknown as string), null);
+});
+
+test("文件名兜底到 runId，控制字符被清掉", () => {
+  assert.equal(displayFilename({ filename: "", runId: "run_x" }), "run_x.csv");
+  assert.equal(displayFilename({ filename: "a\u0000b.csv", runId: "run_x" }), "ab.csv");
+});
+
+test("提示合并：脱敏说明只出现一次（结构化字段与 warnings 去重）", () => {
+  const notes = exportNotes({
+    warnings: ["单次导出上限 200,000 行", "列 phone 已按数据范围脱敏，文件里同样是 ******"],
+    maskedColumns: ["phone"],
+  });
+  assert.equal(notes.filter((n) => n.includes("脱敏")).length, 1);
+  assert.equal(notes.length, 2);
+});
+
+test("只有 maskedColumns 没有对应 warning 时，补一条脱敏说明", () => {
+  const notes = exportNotes({ warnings: [], maskedColumns: ["id_card", "phone"] });
+  assert.equal(notes.length, 1);
+  assert.match(notes[0], /id_card、phone/);
+});
+
+test("聚合口径被显式识别（文件是汇总，不是逐行明细）", () => {
+  assert.equal(isAggregated({ aggregated: true }), true);
+  assert.equal(isAggregated({ aggregated: false }), false);
 });
 
 console.log(`\n${failed === 0 ? "全部通过" : "有失败"}：${passed} passed, ${failed} failed`);

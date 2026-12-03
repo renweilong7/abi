@@ -11,7 +11,7 @@
  *   - 答案解析：标准 JSON / 代码块 / 夹说明 / 纯文本
  */
 import assert from "node:assert/strict";
-import { TaskFolder, readableAnswer } from "../src/server/agent/run-stream";
+import { TaskFolder, readableAnswer, summarizeToolResult, toTaskExport } from "../src/server/agent/run-stream";
 import { parseAnswer, pickChart } from "../src/server/agent/task-runner";
 import type { TaskStreamEvent } from "../src/server/agent/run-stream";
 
@@ -330,6 +330,106 @@ test("settle 把未完成的步骤收尾为 error（中断的调用）", async (
   folder.settle();
   const steps = events.filter((e) => e.type === "step").map((e) => (e as Extract<TaskStreamEvent, { type: "step" }>).step);
   assert.equal(steps[steps.length - 1].status, "error");
+});
+
+/* ================================================================== 导出交付 */
+
+console.log("\n[导出交付 · export_data]");
+
+/** export_data 成功时的真实返回形状（与 server/tools/export-data.ts 对齐） */
+const exportPayload = (over: Record<string, unknown> = {}) => ({
+  status: "success",
+  runId: "run_abc123",
+  downloadUrl: "/api/query-runs/run_abc123/export",
+  format: "csv",
+  filename: "出清电价明细.csv",
+  knownRows: 1000,
+  truncatedByProbe: true,
+  aggregated: false,
+  maxRows: 200000,
+  maskedColumns: [],
+  warnings: ["单次导出上限 200,000 行"],
+  message: "导出文件已就绪",
+  ...over,
+});
+
+await test("export_data 成功后，outcome.exports 里带着可下载的地址", async () => {
+  const { folder } = makeFolder();
+  folder.push({ type: "tool_start", tool: "export_data", args: { runId: "run_abc123" } });
+  await folder.onToolDone("export_data", true, 12, tool("export_data", exportPayload()), { runId: "run_abc123" });
+
+  const exp = folder.accumulated.exports;
+  assert.equal(exp?.length, 1);
+  assert.equal(exp![0].downloadUrl, "/api/query-runs/run_abc123/export");
+  assert.equal(exp![0].filename, "出清电价明细.csv");
+  assert.equal(exp![0].index, 1);
+  // 行数口径必须原样保留「是下限」这个事实，前端不能被误导成「共 1000 行」
+  assert.equal(exp![0].truncatedByProbe, true);
+});
+
+await test("outcome 事件实时下发 exports（执行中就能点下载）", async () => {
+  const { folder, events } = makeFolder();
+  await folder.onToolDone("export_data", true, 5, tool("export_data", exportPayload()));
+  const outcomes = events.filter((e) => e.type === "outcome") as Extract<TaskStreamEvent, { type: "outcome" }>[];
+  assert.ok(outcomes.some((o) => (o.outcome.exports?.length ?? 0) > 0), "应当派发带 exports 的 outcome");
+});
+
+await test("export_data 独立成行，归入「交付文件」阶段", async () => {
+  const { folder, events } = makeFolder();
+  folder.push({ type: "tool_start", tool: "export_data", args: { runId: "run_abc123" } });
+  await folder.onToolDone("export_data", true, 8, tool("export_data", exportPayload()), { runId: "run_abc123" });
+
+  const steps = events.filter((e) => e.type === "step").map((e) => (e as Extract<TaskStreamEvent, { type: "step" }>).step);
+  const row = steps.find((s) => s.tool === "export_data");
+  assert.ok(row, "导出应当是主时间线上的一行，而不是折叠进别的步骤");
+  assert.equal(row!.phase, "deliver");
+  assert.equal(row!.status, "ok");
+});
+
+await test("同一 runId 重复导出只留一条（覆盖成最新，序号不变）", async () => {
+  const { folder } = makeFolder();
+  await folder.onToolDone("export_data", true, 5, tool("export_data", exportPayload()));
+  await folder.onToolDone("export_data", true, 5, tool("export_data", exportPayload({ label: "重试" })), { label: "重试" });
+  const exp = folder.accumulated.exports!;
+  assert.equal(exp.length, 1, "同一份数据不应在界面上排成两行");
+  assert.equal(exp[0].index, 1);
+  assert.equal(exp[0].label, "重试");
+});
+
+await test("不同 runId 的导出各占一条，序号按调用顺序", async () => {
+  const { folder } = makeFolder();
+  await folder.onToolDone("export_data", true, 5, tool("export_data", exportPayload({ runId: "run_a", downloadUrl: "/api/query-runs/run_a/export" })));
+  await folder.onToolDone("export_data", true, 5, tool("export_data", exportPayload({ runId: "run_b", downloadUrl: "/api/query-runs/run_b/export" })));
+  const exp = folder.accumulated.exports!;
+  assert.deepEqual(exp.map((e) => [e.runId, e.index]), [["run_a", 1], ["run_b", 2]]);
+});
+
+await test("没有 downloadUrl / 外站地址 / 失败返回都不登记（防误渲染）", async () => {
+  const { folder } = makeFolder();
+  // 缺地址
+  await folder.onToolDone("export_data", true, 5, tool("export_data", exportPayload({ downloadUrl: "" })));
+  // 外站地址（协议相对）—— 模型不能把链接指到站外
+  await folder.onToolDone("export_data", true, 5, tool("export_data", exportPayload({ downloadUrl: "//evil.example.com/x.csv" })));
+  // 失败返回
+  await folder.onToolDone("export_data", false, 5, tool("export_data", { status: "error", error: { message: "没有导出权限" } }));
+  assert.deepEqual(folder.accumulated.exports, []);
+});
+
+await test("export_data 的摘要说清文件名与「至少 N 行」", async () => {
+  assert.equal(
+    summarizeToolResult("export_data", tool("export_data", exportPayload())),
+    "出清电价明细.csv · 至少 1000 行",
+  );
+  assert.equal(
+    summarizeToolResult("export_data", tool("export_data", exportPayload({ truncatedByProbe: false, aggregated: true, knownRows: 12 }))),
+    "出清电价明细.csv · 12 行 · 聚合口径",
+  );
+});
+
+test("toTaskExport · 缺 runId 时用地址兜底做身份", () => {
+  const e = toTaskExport({ downloadUrl: "/api/query-runs/x/export" });
+  assert.equal(e?.runId, "/api/query-runs/x/export");
+  assert.equal(e?.filename, "/api/query-runs/x/export.csv");
 });
 
 /* ================================================================== 答案解析 */

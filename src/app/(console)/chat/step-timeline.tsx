@@ -11,7 +11,7 @@
  *   - 查资料的多次调用折叠成 `×N`，避免多工具流程摊成十几行
  *   - 每一步的「结论」是 Agent 真正拿到的东西（10 张候选表 / 5 行），而不是「已完成」
  */
-import { Check, X, Loader2, Search, Table2, Database, Play, ChevronRight } from "lucide-react";
+import { Check, X, Loader2, Search, Table2, Database, Play, ChevronRight, FileDown } from "lucide-react";
 import { useState } from "react";
 import { cn } from "@/components/ui/cn";
 import type { StepPhase, TaskPhase, TaskStep } from "./chat-types";
@@ -22,6 +22,7 @@ const PHASE_ICON: Record<StepPhase, React.ComponentType<{ className?: string }>>
   discover: Search,
   inspect: Table2,
   execute: Play,
+  deliver: FileDown,
 };
 
 const PHASE_TONE: Record<StepPhase, string> = {
@@ -29,6 +30,7 @@ const PHASE_TONE: Record<StepPhase, string> = {
   discover: "text-sky-700 bg-sky-50",
   inspect: "text-violet-700 bg-violet-50",
   execute: "text-emerald-700 bg-emerald-50",
+  deliver: "text-brand-700 bg-brand-50",
 };
 
 export function StepTimeline({
