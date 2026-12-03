@@ -152,12 +152,13 @@ test("行级规则下推到源表（不再拼在最外层 WHERE）", () => {
   // S1：`SELECT COUNT(*) … WHERE 业务条件` 先算错再过滤；且子查询里的表根本过滤不到
   const sql = "SELECT c.customer_name, SUM(o.amount) AS s FROM fact_orders o JOIN dim_customer c ON o.customer_id = c.customer_id GROUP BY c.customer_name";
   const r = applyRowRules("sqlite", sql, scopeWith, "d1");
-  assert.match(r.sql, /FROM \(SELECT \* FROM fact_orders WHERE "customer_id" IN \('1', '2'\)\) fact_orders/);
+  // 替身子查询沿用原别名 o / c（曾经被换成表名，导致外层 o.customer_id 悬空）
+  assert.match(r.sql, /FROM \(SELECT \* FROM "?fact_orders"? WHERE "?customer_id"? IN \('1', '2'\)\)\s+(?:AS\s+)?"?o"?/i);
   // 条件在子查询里（聚合之前生效），外层不再有任何 WHERE
   assert.doesNotMatch(r.sql, /GROUP BY[\s\S]*WHERE/);
   // 两张表都引用了 customer_id，所以两处都被注入（这正是旧实现漏掉的）
   assert.equal(r.filters.length, 2);
-  assert.match(r.sql, /JOIN \(SELECT \* FROM dim_customer WHERE "customer_id" IN \('1', '2'\)\) dim_customer/);
+  assert.match(r.sql, /JOIN \(SELECT \* FROM "?dim_customer"? WHERE "?customer_id"? IN \('1', '2'\)\)\s+(?:AS\s+)?"?c"?/i);
   assert.deepEqual(
     r.filters.map((f) => f.table).sort(),
     ["dim_customer（c）", "fact_orders（o）"],
@@ -168,7 +169,7 @@ test("行级规则覆盖只在子查询里出现的表", () => {
   // 旧实现只在最外层 WHERE 注入：子查询里的 fact_orders 完全没有被过滤
   const sql = "SELECT * FROM dim_customer WHERE customer_id IN (SELECT customer_id FROM fact_orders WHERE amount > 100)";
   const r = applyRowRules("sqlite", sql, scopeWith, "d1");
-  assert.match(r.sql, /SELECT \* FROM fact_orders WHERE \(amount > 100\) AND "customer_id" IN \('1', '2'\)/);
+  assert.match(r.sql, /SELECT \* FROM "?fact_orders"? WHERE \("?amount"? > 100\) AND "?customer_id"? IN \('1', '2'\)/i);
 });
 test("行级规则幂等：已带条件时不重复包裹", () => {
   const sql = 'SELECT * FROM fact_orders WHERE "customer_id" IN (\'1\', \'2\')';

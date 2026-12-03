@@ -16,6 +16,9 @@
  *   - 已带库名的引用原样保留
  */
 
+import type { Dialect } from "@/server/connectors";
+import { parseSql } from "./ast";
+
 /** 一条「表 → 所属库」的索引 */
 export type SchemaIndex = {
   /** 裸表名(小写) → 所属库；重名表（同一表名在多个库）不收录 */
@@ -111,6 +114,27 @@ export type QualifyResult = {
  *
  * @param dialect 方言（MySQL / SQLite 不加库名）
  */
+/**
+ * 用 AST 求「哪些裸表名需要补 schema」。
+ *
+ * AST 知道哪些是真正的表引用（能区分 CTE、子查询别名），比正则可靠；
+ * 但它不提供源文本位置，所以仍由下面的正则在文本上做替换，只是**用 AST 的结果做白名单**过滤。
+ * 解析失败（ClickHouse / 罕见语法）时返回 null，调用方保持原行为。
+ */
+function astBareTables(sql: string, dialect: string): Set<string> | null {
+  const parsed = parseSql(sql, dialect as Dialect);
+  if (!parsed) return null;
+  const out = new Set<string>();
+  for (const t of parsed.tables) {
+    // 已经带库名的不需要补；CTE 名不是物理表
+    if (t.db) continue;
+    const key = t.table.toLowerCase();
+    if (parsed.ctes.has(key)) continue;
+    out.add(key);
+  }
+  return out;
+}
+
 export function qualifyTableRefs(sql: string, dialect: string, index: SchemaIndex): QualifyResult {
   const added: { table: string; schema: string }[] = [];
   const unknown: string[] = [];
@@ -118,6 +142,8 @@ export function qualifyTableRefs(sql: string, dialect: string, index: SchemaInde
   if (dialect === "mysql" || dialect === "sqlite") return { sql, added, unknown };
 
   const ranges = codeRanges(sql);
+  /** AST 给出的「真正的表引用」；为 null 表示解析失败，退回纯正则行为 */
+  const astTables = astBareTables(sql, dialect);
   let out = "";
   let cursor = 0;
 
@@ -137,6 +163,8 @@ export function qualifyTableRefs(sql: string, dialect: string, index: SchemaInde
       const bare = raw.replace(/^["`[]|["`\]]$/g, "");
       // 小写化后查索引
       const schema = index.byTable.get(bare.toLowerCase());
+      // AST 可用时，只补它认定为物理表的引用（排除 CTE / 子查询别名）
+      if (astTables && !astTables.has(bare.toLowerCase())) continue;
       if (!schema) {
         // 不是已知表（可能是 CTE 名、子查询别名）：记录但不改
         if (!/^(w|t|a|b|c|f|e|s)$/i.test(bare)) unknown.push(bare);

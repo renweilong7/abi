@@ -61,3 +61,34 @@ export function validateGrainKeys(input: unknown, available: Set<string>): { key
   if (unknown.length) return { keys, err: `粒度键包含不存在或已停用的字段：${unknown.join("、")}` };
   return { keys };
 }
+
+/* ---------------------------------------------------------------- 工具层共用推导 */
+
+/**
+ * 一次算出「给模型看的粒度」：机器用的 `grainKeys` + 读得懂的一句话 `grain`。
+ *
+ * 两个工具共用同一份推导，保证 `get_table_detail` 与 `get_table_relations` 对同一张表给出同一个口径：
+ *   - `get_table_detail`：没配置时返回 `grainKeys: []` / `grain: ""`（字段是必填的，用空值表示「未声明」）；
+ *   - `get_table_relations`：没配置时返回 **null**，不猜（判断「join 后会不会放大」不能靠猜）。
+ *
+ * @param visibleColumns 该表当前对用户可见（启用且未被 deny）的列名
+ */
+export function describeGrain(
+  raw: { grain: string; grainNote?: string },
+  visibleColumns: Iterable<string>,
+  pkColumns: string[] = [],
+): { grainKeys: string[]; grain: string } {
+  const available = new Set(visibleColumns);
+  // 只对仍存在且启用的列保留键：停用列不会出现在 columns 里，给了也写不出 SQL
+  const grainKeys = parseGrainKeys(raw.grain).filter((k) => available.has(k));
+  if (grainKeys.length === 0) return { grainKeys: [], grain: "" };
+
+  /** 补充说明若已带「一行 =」这类前缀就原样呈现，避免读起来像「一行 = 一个 order_id（一行 = 一个订单商品）」 */
+  const note = (raw.grainNote ?? "").trim();
+  const noteIsSentence = /^一行/.test(note);
+  const grain =
+    `一行 = ${grainKeys.map((k) => `一个 ${k}`).join(" + ")}` +
+    (note ? (noteIsSentence ? `；${note}` : `（${note}）`) : "") +
+    (pkColumns.length ? `；物理主键：${pkColumns.join(", ")}` : "");
+  return { grainKeys, grain };
+}
