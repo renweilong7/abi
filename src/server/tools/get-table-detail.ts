@@ -16,7 +16,7 @@ import { and, eq } from "drizzle-orm";
 import { parseJson } from "@/lib/utils";
 import { tableAllowed } from "@/server/policy/access";
 import { normalizeDefaultFilter } from "@/server/govern/default-filter";
-import { parseGrainKeys } from "@/server/govern/grain";
+import { describeGrain } from "@/server/govern/grain";
 import { conditionTreeSql, leavesOf, type PredicateGroup } from "@/server/govern/predicate";
 import type { Dialect } from "@/server/connectors";
 import { columnRuleAction, flatRules } from "./policy";
@@ -163,17 +163,9 @@ export async function getTableDetail(input: GetTableDetailInput, ctx: ToolContex
    *   - grain 是读给人听的：模型也拿它解释口径，两者都由同一次配置生成，不会漂移。
    * 只对**仍存在且启用**的列保留键：停用列不会出现在 columns 里，给了也写不出 SQL。
    */
-  const grainKeys = parseGrainKeys(obj.grain).filter((k) => shownColumns.some((c) => c.name === k));
   const pkColumns = allCols.filter((c) => c.isPk === 1).map((c) => c.name);
-  /** 补充说明若已带「一行 =」这类前缀就原样呈现，避免读起来像「一行 = 一个 order_id（一行 = 一个订单商品）」 */
-  const note = obj.grainNote.trim();
-  const noteIsSentence = /^一行/.test(note);
-  const grain =
-    grainKeys.length > 0
-      ? `一行 = ${grainKeys.map((k) => `一个 ${k}`).join(" + ")}${note ? (noteIsSentence ? `；${note}` : `（${note}）`) : ""}${
-          pkColumns.length ? `；物理主键：${pkColumns.join(", ")}` : ""
-        }`
-      : "";
+  // 推导与 get_table_relations 共用一份实现（govern/grain.ts），两张表对同一张表的粒度说法不会漂移
+  const { grainKeys, grain } = describeGrain(obj, shownColumns.map((c) => c.name), pkColumns);
 
   const dpredicates = normalizeDefaultFilter(obj.defaultFilter);
   const defaultFilter: ToolDefaultFilter[] = leavesOf(dpredicates as PredicateGroup).map((p) => ({
@@ -301,8 +293,8 @@ export function dialectHints(dialect: Dialect): string {
 export const getTableDetailTool = {
   name: "get_table_detail",
   description:
-    "获取某张表的完整使用契约：全部字段（类型 / 语义角色 / 别名 / 统计信息）、表级默认筛选（**查询必须带上**）、时间维度、以及该数据源方言的 SQL 编写要点。" +
-    "写任何涉及该表的 SQL 之前都应先调用本工具，不要靠表名猜字段。受保护字段不会出现在结果里。",
+    "获取某张表的完整使用契约：全部字段（类型 / 语义角色 / 别名 / 统计信息）、表级默认筛选（**查询必须带上**）、业务粒度、时间维度、以及该数据源方言的 SQL 编写要点。" +
+    "用它确认字段名与默认筛选，不要靠表名猜字段；受保护字段不会出现在结果里。",
   input: getTableDetailInput,
   handler: getTableDetail,
 };

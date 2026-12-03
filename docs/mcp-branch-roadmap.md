@@ -178,10 +178,10 @@ test-retry.ts · test-settings.ts + 新增 test-mcp-server.ts / test-check-join-
 | 优先级 | 问题 | 修法 |
 | --- | --- | --- |
 | P1 | 指标「涉及哪些表」用输入字段**直接**解析（`browse-catalog.ts` 的 `metricAssets`），父子指标（派生字段输入指向派生字段）时少算表 → 跨表指标可能漏掉业务域 | 与 T2 一起改：给 `resolveNativeInputs` 补派生→派生的递归，之后两边都改用它 |
-| P1 | T2 与 T2b 的可见范围已收敛到 `access-scope.ts`，但 **T5/T6/T7 仍各自算一次** | 全部改调 `loadVisibleScope`，保证「能看哪些表」全库一个答案 |
+| P1 | T2 与 T2b 的可见范围已收敛到 `access-scope.ts`，但 **T6/T7 仍各自算一次**（T5 已改调） | 全部改调 `loadVisibleScope`，保证「能看哪些表」全库一个答案 |
 | P1 | `search_assets` 改为走 `loadVisibleScope` 后**不再返回 `missing=1` 的表**（此前会返回，Agent 据此写 SQL 会在源库报「表不存在」）。这是更正，但属于行为变化：若下游依赖「搜得到但查不到」，需要在 `search_assets` 里显式提示「N 张表已在源端删除」 | 与 X4 一起做：查不到时明确提示「源端已删除」，而不是静默消失 |
 | P2 | 浏览结果里 `domain` 只给并集的第一个（`domains[0]`），Agent 看不到该表的其它业务域 | `items[]` 增加 `domains: string[]`（体积可控，最多几个词） |
-| P2 | `assetType="metric"` 只列派生字段，不含旧 `metrics` 表（零行，`get_metric_definition` 也只读旧表） | 旧指标模型整体下线时一并处理，不在本工具里做兼容 |
+| P2 | `assetType="metric"` 只列派生字段，不含旧 `metrics` 表（零行） | 旧指标模型整体下线（`get_metric_definition` 已移除）时一并删除旧表读取 |
 | P2 | `(未分类)` 是魔法字符串 | 若外部 Agent 需要，改成 `domain: null` 表示未分类 |
 
 ### 4.3 T3 `get_table_detail`
@@ -194,22 +194,31 @@ test-retry.ts · test-settings.ts + 新增 test-mcp-server.ts / test-check-join-
 | P2 | masked 列仍返回 `comment` / `displayName` / `aliases`，PII 列的注释可能含敏感信息 | mask 列同时置空 `comment`，并加 `maskReason` |
 | P2 | `kind` 字段没有枚举校验；`dialectHints` 对 mysql / sqlite 提示不完整 | 补 Zod enum 与方言要点 |
 
-### 4.4 T4 `get_metric_definition`
+### 4.4 T4 `get_metric_definition`（已移除）
+
+工具已下线，本节问题随之关闭：口径改由 `search_assets` 的 `metrics[]` 下发（见 `docs/mcp-tools-design.md` §T4）。
+遗留需跟进的是**下游引用**：
 
 | 优先级 | 问题 | 修法 |
 | --- | --- | --- |
-| P1 | `metrics` 全表取出后在内存 `find`（`get-metric-def.ts:59-64`），不排除 `deprecated`；而 `search_assets` 已排除 | SQL 层过滤 + 排除 deprecated |
-| P1 | 「指标未绑定表」与「表不在访问范围」都报 `forbidden`（`:96-100`） | 拆成 `not_bound` / `forbidden` 两个语义 |
-| P2 | `aggregationHint` 在无可度量列时给出 `<度量列>` 占位（`:139`），可能被 Agent 原样抄进 SQL | 空值 + `needsMetricColumn: true` |
-| P2 | `relationGlossary` 只按表名比对，跨 schema 同名表误配（`:109`） | 比对时带 schema |
+| P1 | ~~`db/ecom/eval/run.ts` 的 L2 用例仍在调 `get_metric_definition`，注册表里没有 → 整个 L2 层直接抛 `未知工具` 崩溃~~ | ✅ 已改用 `search_assets` 校验口径（归属表 + 聚合方式 vs `registry.json`） |
+| P2 | `docs/semantic-assets-concept.md`、`docs/field-entity-design.md` 里仍按「保留该工具」描述 | 下一次文档整理时统一（历史设计记录，保留决策上下文） |
 
 ### 4.5 T5 `get_table_relations`
 
-| 优先级 | 问题 | 修法 |
+> **已重构（关联子图版）**：入参从「单表 + 中心表 BFS」改为 `tables: []`，输出改为
+> `tables / components / edges / pairs / bridgeTables / hiddenNeighbors`。下面三条已随重构修掉，保留记录。
+
+| 优先级 | 问题 | 状态 |
 | --- | --- | --- |
-| P1 | `onSql` 恒以左表为 `l`（`:152`），但返回的 `other` 可能是任一端——Agent 直接拼会**把表挂反** | 增加 `centerSide` 字段，或直接输出 `onSqlFromCenter` |
-| P2 | 解析结果在循环内重复 parse，无缓存 | 用 `Map` 缓存 |
-| P2 | `cardinality` 无枚举校验 | 补 Zod enum |
+| P1 | `onSql` 恒以左表为 `l`，但返回的 `other` 可能是任一端——Agent 直接拼会**把表挂反** | ✅ 已修：占位符改为 `m`（多端）/ `o`（一端），并删掉会混淆的 `other` / `hops` |
+| P2 | 解析结果在循环内重复 parse，无缓存 | ✅ 已修：构图阶段一次性解析 |
+| P2 | `cardinality` 无枚举校验 | ✅ 已修：脏值归为 `many_to_one` |
+| — | 可见范围各自算一次（第 4.2 节 P1） | ✅ T5 已改调 `loadVisibleScope`；T6/T7 仍待办 |
+
+| 优先级 | 新问题 | 修法 |
+| --- | --- | --- |
+| P2 | 关联表按数据源全量取回后在内存构图（与旧版一致） | 图规模上千时按 `left_table_id IN (...)` 收窄，但那样会丢掉「经中转表」的路径，需配合多轮查询 |
 
 ### 4.6 T6 `check_join_path`
 

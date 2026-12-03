@@ -22,6 +22,8 @@ import type { ToolAuditEntry, ToolContext } from "./context";
 export type BuildContextOptions = {
   origin: ToolContext["origin"];
   conversationId?: string | null;
+  /** 轮次 ID（= turns.id）：台账用它把同一句提问跑过的多次查询归到一起 */
+  turnId?: string | null;
   clientInfo?: { name?: string; version?: string } | null;
   /** 凭证信息（PAT 名称 / 末 4 位），写进审计便于定位是哪个令牌在调用 */
   credential?: { kind: "pat" | "session"; patName?: string; patLast4?: string } | null;
@@ -104,6 +106,7 @@ export async function buildToolContext(user: SessionUser, opts: BuildContextOpti
     user,
     origin: opts.origin,
     conversationId: opts.conversationId ?? null,
+    turnId: opts.turnId ?? null,
     clientInfo: opts.clientInfo ?? null,
     scopeKey,
     accessPlan,

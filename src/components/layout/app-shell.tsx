@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useCallback, useState } from "react";
+import { useEffect, useCallback, useState, useMemo } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import Link from "next/link";
 import {
@@ -45,6 +45,7 @@ const NAV: NavGroup[] = [
       // 拆分职责：数据源管接入/连接/扫描；元数据配置管表与字段的治理
       { href: "/sources", label: "数据源", icon: Database, perm: "source:read" },
       { href: "/metadata", label: "元数据配置", icon: Layers, perm: "catalog:read" },
+      { href: "/metadata/recall", label: "检索召回调试", icon: Sparkles, perm: "catalog:read" },
     ],
   },
   {
@@ -83,6 +84,20 @@ export function AppShell({ user, children }: { user: NavUser; children: React.Re
 
   useEffect(() => setMobileOpen(false), [pathname]);
 
+  /**
+   * 当前高亮的菜单项：取**最长前缀匹配**的那一个。
+   *
+   * 直接用 `pathname.startsWith(href)` 会让父子路径同时高亮
+   * （访问 `/metadata/recall` 时，`/metadata` 与 `/metadata/recall` 都命中）；
+   * 换成「只认最长匹配」后，子页面只高亮自己，父级页面（如 `/metadata/ds_xxx`）仍高亮父项。
+   */
+  const activeHref = useMemo(() => {
+    if (pathname === "/") return "/";
+    const hrefs = NAV.flatMap((g) => g.items.map((i) => i.href)).filter((h) => h !== "/" && pathname.startsWith(h));
+    if (hrefs.length === 0) return "";
+    return hrefs.reduce((a, b) => (b.length > a.length ? b : a));
+  }, [pathname]);
+
   const nav = (
     <nav className="flex h-full flex-col" aria-label="主导航">
       <div className="flex h-14 items-center gap-2.5 px-4">
@@ -109,7 +124,7 @@ export function AppShell({ user, children }: { user: NavUser; children: React.Re
               </p>
               <ul className="space-y-0.5">
                 {items.map((item) => {
-                  const active = item.href === "/" ? pathname === "/" : pathname.startsWith(item.href);
+                  const active = item.href === activeHref;
                   const Icon = item.icon;
                   return (
                     <li key={item.href}>

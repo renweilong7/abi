@@ -37,6 +37,7 @@ import { LookupCard } from "@/components/govern/lookup-card";
 import { DefaultFilterCard } from "@/components/govern/default-filter-card";
 import { GrainCard } from "@/components/govern/grain-card";
 import type { PredicateGroup } from "@/server/govern/predicate";
+import { searchMetadataTree, type MetadataMatchReason } from "@/server/search/lexicon";
 import { api, useToast } from "@/components/ui/toast";
 import { cn } from "@/components/ui/cn";
 import { formatBytes, formatNumber } from "@/lib/utils";
@@ -92,9 +93,23 @@ type TableNode = {
   /** 表级默认筛选：下游使用该表时强制带上的条件（AND / OR / NOT + 括号） */
   defaultFilter: PredicateGroup;
   columns: Column[];
+  /** 搜索命中理由（仅搜索时有值，供左树高亮） */
+  matchTableReasons?: MetadataMatchReason[];
+  matchColumnReasons?: Map<string, MetadataMatchReason[]>;
   metrics: { id: string; code: string; name: string; agg: string; metricColumn: string; status: string; unit: string }[];
   synonyms: { id: string; term: string; targetType: string; targetRef: string }[];
   quality: QualityRule[];
+};
+
+/** 召回命中维度 → 展示名（与 src/server/search/lexicon.ts 的 LexiconKind 对应） */
+const KIND_LABEL: Record<string, string> = {
+  name: "字段名",
+  tableName: "表名",
+  displayName: "中文名",
+  alias: "别名",
+  keyword: "关键词",
+  tag: "标签",
+  comment: "注释",
 };
 
 const SEMANTIC_LABEL: Record<string, string> = {
@@ -227,22 +242,48 @@ export function FieldsConfig({
    *   · 「已配置/未配置」筛选对两种命中都生效（不展示的字段已不存在，不用再列）
    */
   const filtered = useMemo(() => {
-    const kw = q.trim().toLowerCase();
-    const hit = (s?: string | null) => Boolean(s) && s!.toLowerCase().includes(kw);
+    const kw = q.trim();
     return local
-      .map((t) => {
-        const hitTable = !kw || [t.name, t.displayName, t.comment, t.description].some(hit);
+      .map((t): TableNode | null => {
+        /**
+         * 用**与问数召回同一套词表匹配**（lexicon），而不是字面 `includes`：
+         * 治理人员填的别名 / 关键词 / 标签正是召回真正生效的依据，
+         * 用 `includes` 搜不到它们，就没法验证「我配的别名到底有没有用」。
+         */
+        const result = kw
+          ? searchMetadataTree(kw, {
+              table: { name: t.name, displayName: t.displayName, comment: t.comment, description: t.description },
+              columns: t.columns.map((c) => ({
+                id: c.id,
+                name: c.name,
+                displayName: c.displayName,
+                comment: c.comment,
+                aliases: c.aliases,
+                keywords: c.keywords,
+                tags: c.tags,
+              })),
+            }, { tagDomains: new Map(tagOptions.map((x) => [x.key, x.domain ?? ""])) })
+          : null;
+
+        // 空关键词 = 不过滤；表级命中 = 展示该表全部字段（便于接着配字段）
+        const hitTable = !result || result.tableReasons.length > 0;
         const cols = t.columns.filter((c) => {
-          const hitCol = !kw || hitTable || [c.name, c.displayName, c.comment, ...c.aliases, ...c.keywords].some(hit);
+          const hitCol = hitTable || (result?.columnReasons.get(c.id)?.length ?? 0) > 0;
           if (onlyConfigured === "configured" && !hasAssets(c)) return false;
           if (onlyConfigured === "empty" && hasAssets(c)) return false;
           return hitCol;
         });
-        if (kw && !hitTable && cols.length === 0) return null;
-        return { ...t, columns: cols };
+        if (result && !hitTable && cols.length === 0) return null;
+        return {
+          ...t,
+          columns: cols,
+          /** 命中理由：供左树高亮「为什么这张表/字段被搜到」（空关键词时不展示） */
+          matchTableReasons: result?.tableReasons ?? [],
+          matchColumnReasons: result?.columnReasons ?? new Map(),
+        };
       })
       .filter((x): x is TableNode => x !== null);
-  }, [local, q, onlyConfigured]);
+  }, [local, q, onlyConfigured, tagOptions]);
 
   /** 过滤后的树按库分组：库 → 表[] ，保持库名与表名的排序稳定 */
   const grouped = useMemo(() => {
@@ -667,6 +708,15 @@ export function FieldsConfig({
                                 </span>
                                 {t.certified && <BadgeCheck className="h-3 w-3 shrink-0 text-amber-600" />}
                                 {t.inSemanticLayer && <span className="shrink-0 rounded bg-slate-100 px-1 text-[9.5px] text-slate-500">问数</span>}
+                                {/* 搜索命中理由：告诉用户「为什么这张表被搜到」——别名/关键词命中也算 */}
+                                {q.trim() && (t.matchTableReasons?.length ?? 0) > 0 && (
+                                  <span
+                                    className="shrink-0 rounded bg-amber-100 px-1 text-[9.5px] text-amber-800"
+                                    title={t.matchTableReasons!.map((r) => `${KIND_LABEL[r.kind] ?? r.kind}：${r.term}`).join("\n")}
+                                  >
+                                    {KIND_LABEL[t.matchTableReasons![0].kind] ?? t.matchTableReasons![0].kind}
+                                  </span>
+                                )}
                               </button>
                             </div>
                             {!tableCollapsed && (
@@ -694,6 +744,18 @@ export function FieldsConfig({
                                       <span className={cn("truncate font-mono text-[11.5px]", !c.enabled && "text-slate-400 line-through")}>
                                         {c.name}
                                       </span>
+                                      {(() => {
+                                        const rs = t.matchColumnReasons?.get(c.id) ?? [];
+                                        if (!q.trim() || rs.length === 0) return null;
+                                        return (
+                                          <span
+                                            className="shrink-0 rounded bg-amber-100 px-1 text-[9px] text-amber-800"
+                                            title={rs.map((r) => `${KIND_LABEL[r.kind] ?? r.kind}：${r.term}`).join("\n")}
+                                          >
+                                            {KIND_LABEL[rs[0].kind] ?? rs[0].kind}
+                                          </span>
+                                        );
+                                      })()}
                                       <span className="ml-auto shrink-0 text-[10px] text-slate-400">{c.dataType.split("(")[0]}</span>
                                     </button>
                                   );

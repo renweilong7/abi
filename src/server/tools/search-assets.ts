@@ -517,7 +517,7 @@ export const searchAssetsTool = {
   name: "search_assets",
   description:
     "统一的语义搜索：把业务概念（如「退货率」「客户名」「本月 GMV」）映射到治理资产，一次返回 表 / 指标 / 业务术语 三类候选，每条都带 matchReasons 说明命中原因。" +
-    "拿到候选表后应再用 get_table_detail 获取字段与默认筛选；metrics[] 里已带指标口径，直接据此写 SQL。" +
+    "返回的 tables[] 只是候选索引（不含字段与默认筛选）；metrics[] 里已带指标口径，可直接据此写 SQL。" +
     "不要用它猜数据：分数为 0 的资产不会返回，unmatchedTokens 表示库里没有对应资产。",
   input: searchAssetsInput,
   handler: searchAssets,

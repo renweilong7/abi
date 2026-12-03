@@ -106,7 +106,9 @@ function dialectOf(type: string): Dialect {
 export const listDatasourcesTool = {
   name: "list_datasources",
   description:
-    "列出当前用户被授权访问的数据源（含类型、方言、可访问表数量）。任何问数任务的**第一步**都建议先调用它，确认能查哪些库、用哪个 datasourceId。不会返回连接配置或任何凭证。",
+    "列出当前用户被授权访问的数据源（含类型、方言、可访问表数量），用于确认能查哪些库、用哪个 datasourceId。" +
+    "当你不确定该用哪个 datasourceId，或需要先看整体有哪些库时调用它；已经明确知道目标数据源时不必先调用。" +
+    "不会返回连接配置或任何凭证。",
   input: listDatasourcesInput,
   handler: listDatasources,
 };

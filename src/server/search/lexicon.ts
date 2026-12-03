@@ -288,3 +288,126 @@ export function groupHits(hits: LexiconHit[]): Map<string, LexiconHit[]> {
   }
   return map;
 }
+
+/* ---------------------------------------------------------------- 配置页搜索 */
+
+/** 配置页用的一个命中理由（可高亮） */
+export type MetadataMatchReason = {
+  /** 命中的字段维度：表名 / 中文名 / 注释 / 别名 / 关键词 / 标签 */
+  kind: LexiconKind;
+  /** 词表里命中的那个词 */
+  term: string;
+  /** 问题中被命中的片段 */
+  token: string;
+  strength: number;
+};
+
+export type MetadataSearchInput = {
+  table: { name: string; displayName?: string | null; comment?: string | null; description?: string | null };
+  columns: {
+    id: string;
+    name: string;
+    displayName?: string | null;
+    comment?: string | null;
+    aliases?: string[];
+    keywords?: string[];
+    tags?: string[];
+  }[];
+};
+
+export type MetadataSearchResult = {
+  /** 命中表的理由（非空 = 表本身命中，应展示该表下全部字段） */
+  tableReasons: MetadataMatchReason[];
+  /** 每个字段的命中理由（只含命中的字段） */
+  columnReasons: Map<string, MetadataMatchReason[]>;
+  score: number;
+};
+
+/**
+ * 让配置页的搜索与**问数时的召回**用同一套词表匹配。
+ *
+ * 为什么不用 `String.includes`：
+ *   配置页原来只认「字面上包含」。可治理人员填的**别名 / 关键词 / 标签**，
+ *   正是问数时真正生效的召回依据 —— 在配置页搜不到它们，就没法验证「我配的别名到底有没有用」。
+ *
+ * 与 `search_assets` 的差别：这里不做跨表归一化打分与 TopK 截断，
+ * 因为配置页要的是「树形定位 + 命中理由高亮」，而不是排序后的候选列表。
+ */
+/** 把配置页的「表 + 字段」转成词表条目（供树形搜索与未匹配片段共用，保证口径一致） */
+export function buildMetadataLexicon(
+  input: MetadataSearchInput,
+  opts: { tagDomains?: Map<string, string> } = {},
+): { lexicon: LexiconEntry[]; tableId: string } {
+  const entries: LexiconEntry[] = [];
+  const push = (term: string | null | undefined, kind: LexiconKind, targetId: string, targetType: "table" | "column", weight: number) => {
+    const t = (term ?? "").trim().toLowerCase();
+    if (t.length < 2) return;
+    entries.push({ term: t, kind, targetId, targetType, weight });
+  };
+
+  const tableId = `t:${input.table.name}`;
+  push(input.table.name, "tableName", tableId, "table", 1);
+  push(input.table.displayName, "displayName", tableId, "table", 1);
+  push(input.table.comment, "comment", tableId, "table", 0.5);
+  push(input.table.description, "comment", tableId, "table", 0.5);
+
+  for (const c of input.columns) {
+    const cid = `c:${c.id}`;
+    push(c.name, "name", cid, "column", 1);
+    push(c.displayName, "displayName", cid, "column", 1);
+    push(c.comment, "comment", cid, "column", 0.5);
+    for (const a of c.aliases ?? []) push(a, "alias", cid, "column", 1.2);
+    for (const k of c.keywords ?? []) push(k, "keyword", cid, "column", 1.1);
+    for (const tg of c.tags ?? []) {
+      entries.push({
+        term: tg.trim().toLowerCase(),
+        kind: "tag",
+        targetId: cid,
+        targetType: "column",
+        weight: 0.8,
+        domain: opts.tagDomains?.get(tg),
+      });
+    }
+  }
+  return { lexicon: buildLexicon(entries), tableId };
+}
+
+export function searchMetadataTree(
+  question: string,
+  input: MetadataSearchInput,
+  opts: { tagDomains?: Map<string, string> } = {},
+): MetadataSearchResult {
+  const { lexicon, tableId } = buildMetadataLexicon(input, opts);
+  const hits = matchLexicon(question, lexicon);
+
+  const tableReasons: MetadataMatchReason[] = [];
+  const columnReasons = new Map<string, MetadataMatchReason[]>();
+  let score = 0;
+
+  for (const h of hits) {
+    const w = h.entry.weight * h.strength;
+    score += w;
+    const reason: MetadataMatchReason = { kind: h.entry.kind, term: h.entry.term, token: h.token, strength: h.strength };
+    if (h.entry.targetId === tableId) {
+      tableReasons.push(reason);
+    } else if (h.entry.targetId.startsWith("c:")) {
+      const id = h.entry.targetId.slice(2);
+      const arr = columnReasons.get(id) ?? [];
+      arr.push(reason);
+      columnReasons.set(id, arr);
+    }
+  }
+
+  // 理由去重（同一个 term 被同一片段多次命中也只留一条，避免 UI 上重复高亮）
+  const dedupe = (list: MetadataMatchReason[]) => {
+    const seen = new Set<string>();
+    return list.filter((r) => {
+      const k = `${r.kind}|${r.term}|${r.token}`;
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+  };
+
+  return { tableReasons: dedupe(tableReasons), columnReasons: new Map([...columnReasons].map(([k, v]) => [k, dedupe(v)])), score };
+}

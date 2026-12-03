@@ -345,7 +345,7 @@ export const browseCatalogTool = {
     "返回极轻量索引（objectId、名称、业务域、认证、一句话描述）和各业务域的资产计数。" +
     "适用于「系统里有哪些数据可以查」「销售域有哪些核心表」「有哪些已认证指标」这类问题；" +
     "**有明确业务概念时用 search_assets**（它按相关度召回，本工具不做语义匹配）。" +
-    "本工具不给字段与口径：看中哪张表再调 get_table_detail，看中哪个指标再用 search_assets 查它的口径。",
+    "本工具只返回轻量索引，不含字段与口径。",
   input: browseCatalogInput,
   handler: browseCatalog,
 };
