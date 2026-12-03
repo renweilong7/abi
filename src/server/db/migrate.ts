@@ -62,6 +62,9 @@ const COLUMNS: { table: string; column: string; ddl: string }[] = [
   { table: "query_runs", column: "expires_at", ddl: "ALTER TABLE query_runs ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0" },
   // 调用凭证（pat:<last4> / conv:<id>），仅观测用，不参与访问判定
   { table: "query_runs", column: "scope_key", ddl: "ALTER TABLE query_runs ADD COLUMN scope_key TEXT NOT NULL DEFAULT ''" },
+  // 产出这条结果的轮次：把「同一句提问里跑过的多次查询」聚成一堆（资产面板按轮分组）。
+  // 老数据补成空串 = 归属未知，前端退化到按时间展示，不影响任何读取。
+  { table: "query_runs", column: "turn_id", ddl: "ALTER TABLE query_runs ADD COLUMN turn_id TEXT NOT NULL DEFAULT ''" },
 ];
 
 /**
@@ -108,6 +111,8 @@ export async function migrate(): Promise<string[]> {
     // 多步分析：按数据源列历史（list_query_runs）、按过期时间做 GC
     "CREATE INDEX IF NOT EXISTS run_user_list_idx ON query_runs(user_id, datasource_id, created_at DESC)",
     "CREATE INDEX IF NOT EXISTS run_gc_idx ON query_runs(expires_at) WHERE cache_active = 1",
+    // 资产面板按轮次取「这一句提问跑过哪些查询」
+    "CREATE INDEX IF NOT EXISTS run_turn_idx ON query_runs(turn_id) WHERE turn_id != ''",
   ]) {
     try {
       await client.execute(stmt);

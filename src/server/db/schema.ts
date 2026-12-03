@@ -600,6 +600,14 @@ export const queryRuns = sqliteTable(
   {
     id: id(),
     conversationId: text("conversation_id"),
+    /**
+     * 产出这条结果的**轮次**（`turns.id`，与 `runTask({ taskId })` 是同一个值）。
+     *
+     * 和 conversationId 是两个不同的归属：一次追问会执行很多次查询（探查、明细、核对），
+     * 只有轮次能把它们聚成「用户在问这一句时，Agent 到底跑过哪些结果」。
+     * 历史数据没有这一列（空串），前端只能退化到按时间归属。
+     */
+    turnId: text("turn_id").notNull().default(""),
     userId: text("user_id").notNull(),
     datasourceId: text("datasource_id"),
     question: text("question").notNull(),

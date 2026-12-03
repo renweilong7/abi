@@ -71,6 +71,8 @@ export async function runTask(params: RunTaskParams): Promise<RunTaskResult> {
     const run = await runAgent({
       user: params.user,
       conversationId: params.conversationId ?? null,
+      // 轮次 ID 一起下发：execute_sql 的台账据此按轮分组（资产面板）
+      turnId: params.taskId,
       message: params.input.question,
       datasourceId: params.input.datasourceId,
       datasourceName: params.input.datasourceName,
@@ -102,7 +104,7 @@ export async function runTask(params: RunTaskParams): Promise<RunTaskResult> {
       status: "error",
       error: message,
       durationMs,
-      outcome: { summary: "", explanation: "", chart: { type: "table" }, warnings: [] },
+      outcome: { summary: "", explanation: "", chart: { type: "table" }, results: [], warnings: [] },
       trace: folder.trace,
     };
   }
@@ -149,6 +151,11 @@ function buildOutcome(
     explanation: answer.explanation ?? "",
     chart: pickChart(answer.chart, dataset?.rows ?? [], acc.query?.executedSql),
     dataset,
+    /**
+     * 本轮完整的结果集清单（每次成功 execute_sql 一份）。
+     * 交付给前端后由用户自己选要看哪一张 —— 不再替用户猜「哪一个是主结果」。
+     */
+    results: acc.results ?? [],
     query: acc.query
       ? {
           ...acc.query,

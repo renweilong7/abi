@@ -25,12 +25,20 @@
  *
  * 结果表 24h 后会被 GC，会话却可以放很久。所以 status 由「台账当下的
  * cache_active + expires_at」算，而不是 turns 里当时的快照。
+ *
+ * ## 归属轮次（turnId / turnSeq）与「本轮主结果」
+ *
+ * 一轮追问里 Agent 会跑很多次查询：探查（`9 行`）、明细（`672 行`，用户要的）、
+ * 核对（`1 行`）。把它们平铺成一列，用户分不清哪一个是「我这句话的答案」。
+ * 所以每条资产带上 `turnSeq`（第几轮，解决「属于第几轮」这个未知），
+ * 并且用 `turns.outcome.dataset.runId` 标出 `isPrimary` —— 那是模型最终答复所依据的那次结果。
+ * 历史数据没有 turn_id（空串）时 turnSeq 为 null，前端退回按时间展示。
  */
 import { NextRequest } from "next/server";
 import { requirePermission } from "@/server/auth";
 import { fail, handle } from "@/server/http";
 import { db } from "@/server/db";
-import { queryRuns } from "@/server/db/schema";
+import { queryRuns, turns } from "@/server/db/schema";
 import { and, desc, eq, gt, sql } from "drizzle-orm";
 import { getConversation } from "@/server/agent/turns";
 import { workspaceStatus } from "@/server/workspace/pool";
@@ -39,7 +47,6 @@ export const dynamic = "force-dynamic";
 
 export type ConversationAsset = {
   runId: string;
-  /** 产出它的那一轮（query_runs 里没有 turn 字段：同会话内按时间归属） */
   datasourceId: string;
   /** 模型给的意图备注（可选），比返回「第几次查询」更能认出是哪次 */
   label: string;
@@ -61,6 +68,19 @@ export type ConversationAsset = {
   inputSql: string;
   executedSql: string;
   createdAt: string;
+  /** 产出它的轮次 id（`turns.id`）；老数据为空串 */
+  turnId: string;
+  /** 那个轮次在本会话里的序号（第几问）；找不到（老数据 / 轮次已删）时为 null */
+  turnSeq: number | null;
+  /** 该轮的问题原文，分组标题用 */
+  question: string;
+  /**
+   * 是否这一轮的**主结果**：`turns.outcome.dataset.runId`，即模型最终答复所依据的那次查询。
+   *
+   * 注意它仍然是「最后一次 execute_sql」这个旧口径（absorb 每跑一次就覆盖），
+   * 所以会有「主结果是个 1 行的核对表」的情况 —— 这里只是如实标注归属，不再用它当真相。
+   */
+  isPrimary: boolean;
 };
 
 export async function GET(req: NextRequest) {
@@ -95,7 +115,23 @@ export async function GET(req: NextRequest) {
 
     const now = Math.floor(Date.now() / 1000);
 
+    /**
+     * 轮次归属：一次查询就能拿到「第几问 + 问题原文 + 主结果 runId」。
+     * 老数据 turn_id 为空串，join 不上，turnSeq 退化为 null。
+     */
+    const turnRows = await db
+      .select({ id: turns.id, seq: turns.seq, question: turns.question, outcome: turns.outcome })
+      .from(turns)
+      .where(and(eq(turns.conversationId, conversationId), eq(turns.userId, user.id)));
+    const turnMeta = new Map(
+      turnRows.map((t) => {
+        const runId = primaryRunIdOf(t.outcome);
+        return [t.id, { seq: t.seq, question: t.question, primaryRunId: runId }] as const;
+      }),
+    );
+
     const assets: ConversationAsset[] = rows.map((row) => {
+      const turn = row.turnId ? turnMeta.get(row.turnId) : undefined;
       /**
        * 三态判定（顺序有意义）：
        *   1. cache_active=1 且 expires_at 未到 → available
@@ -120,6 +156,10 @@ export async function GET(req: NextRequest) {
         inputSql: row.sqlText.slice(0, 4000),
         executedSql: row.guardedSql.slice(0, 4000),
         createdAt: new Date(row.createdAt * 1000).toISOString(),
+        turnId: row.turnId,
+        turnSeq: turn?.seq ?? null,
+        question: turn?.question ?? "",
+        isPrimary: turn?.primaryRunId === row.id,
       };
     });
 
@@ -128,6 +168,16 @@ export async function GET(req: NextRequest) {
       workspace: { enabled: ws.enabled, reason: ws.reason ?? "" },
     });
   });
+}
+
+/** 从 turn.outcome 里取「这一轮最终用于回答的那个结果集」（旧口径，仅用于标注） */
+function primaryRunIdOf(outcome: string): string | null {
+  try {
+    const o = JSON.parse(outcome || "{}") as { dataset?: { runId?: unknown } };
+    return typeof o?.dataset?.runId === "string" && o.dataset.runId ? o.dataset.runId : null;
+  } catch {
+    return null;
+  }
 }
 
 function parseJson<T>(raw: string, fallback: T): T {

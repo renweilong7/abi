@@ -167,6 +167,91 @@ test("results 从工具返回里取，而不是听模型复述", () => {
   assert.equal(acc.query?.limitAppended, true);
 });
 
+/**
+ * 回归：一轮里跑多次查询时，**每一次**都要留下结果集。
+ *
+ * 事故现场（conv_mx5z8u5ub4m3znhw / 「我要看明细」）：明细 672 行之后，
+ * 模型又跑了一次「口径核对」（1 行），`dataset` 被覆盖成那张 1 行表 ——
+ * 用户打开结果面板，看到的不是自己要的明细。models 的最后一查是核对，
+ * 所以这里断言：清单保留全部、主结果（dataset）仍是最后一次。
+ */
+test("一轮多次 execute_sql：每次结果都进清单，dataset 不被中间查询吞掉", () => {
+  const { folder } = makeFolder();
+  const exec = (runId: string, totalRows: number, label: string) =>
+    folder.absorb(
+      "execute_sql",
+      tool("execute_sql", {
+        status: "success",
+        runId,
+        columns: [{ name: "a", type: "Int64" }],
+        rows: [{ a: 1 }],
+        totalRows,
+        hasMore: false,
+        cached: true,
+        executedSql: "SELECT 1",
+        appliedRewrites: {},
+      }),
+      { sql: "SELECT 1", label },
+    );
+
+  exec("run_explore", 9, "明细前探查");
+  exec("run_detail", 672, "上周 96 点明细");
+  exec("run_check", 1, "核对明细行数");
+
+  const results = folder.accumulated.results ?? [];
+  assert.equal(results.length, 3, "三次成功查询都要留在清单里");
+  assert.deepEqual(
+    results.map((r) => r.runId),
+    ["run_explore", "run_detail", "run_check"],
+  );
+  assert.deepEqual(
+    results.map((r) => r.label),
+    ["明细前探查", "上周 96 点明细", "核对明细行数"],
+  );
+  assert.equal(results[1].totalRows, 672);
+  // 清单里的序号是「第几次成功查询」，用户按它认哪张是自己要的
+  assert.deepEqual(results.map((r) => r.index), [1, 2, 3]);
+  // 主结果仍按旧口径（最后一次），但清单让用户能自己切回 672 行那张
+  assert.equal(folder.accumulated.dataset?.runId, "run_check");
+  assert.equal(folder.accumulated.dataset?.label, "核对明细行数");
+});
+
+test("没给 label 的查询有兜底名字，失败的查询不进清单", () => {
+  const { folder } = makeFolder();
+  folder.absorb(
+    "execute_sql",
+    tool("execute_sql", {
+      status: "success",
+      runId: "run_a",
+      columns: [{ name: "a", type: "Int64" }],
+      rows: [{ a: 1 }],
+      totalRows: 1,
+      executedSql: "SELECT 1",
+      appliedRewrites: {},
+    }),
+    { sql: "SELECT 1" },
+  );
+  folder.absorb("execute_sql", tool("execute_sql", { status: "error", runId: "run_b", error: { message: "boom" } }), { sql: "SELECT 2" });
+  folder.absorb(
+    "execute_sql",
+    tool("execute_sql", {
+      status: "success",
+      runId: "run_c",
+      columns: [{ name: "a", type: "Int64" }],
+      rows: [{ a: 2 }],
+      totalRows: 1,
+      executedSql: "SELECT 3",
+      appliedRewrites: {},
+    }),
+    { sql: "SELECT 3" },
+  );
+
+  const results = folder.accumulated.results ?? [];
+  assert.deepEqual(results.map((r) => r.runId), ["run_a", "run_c"], "失败的那次不能占位");
+  assert.deepEqual(results.map((r) => r.label), ["第 1 次查询", "第 2 次查询"]);
+  assert.deepEqual(results.map((r) => r.index), [1, 2], "序号连续，不因失败跳号");
+});
+
 test("检索结果只登记一条线索，不把全部候选当成「用到的表」", () => {
   const { folder } = makeFolder();
   folder.absorb(

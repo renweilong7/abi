@@ -75,6 +75,33 @@ export type TaskDataset = {
   isComplete?: boolean;
   /** 结果表到期时间（ISO 字符串）；过期后前端应标注「历史快照，结果表已过期」 */
   expiresAt?: string;
+  /** 模型给这次查询写的备注（探查 / 明细 / 核对…），列表里用来辨认是哪一次 */
+  label?: string;
+};
+
+/**
+ * 一轮里 **一次 execute_sql 的产出** = 一个结果集。
+ *
+ * 为什么要把它们全留下：一轮追问里 Agent 会跑很多次查询（探查、明细、核对），
+ * `outcome.dataset` 只留最后一次 —— 最后一查是「核对一致性」的话，
+ * 用户就永远看不到自己要的那张明细表。
+ *
+ * 这里**不做「哪个是主结果」的规则判断**：模型给了 label 就照用；没给就按顺序叫
+ * 「第 N 次查询」。给用户一个可点的清单（轮次 / 行数 / 列数），由用户自己认定。
+ */
+export type TurnResult = {
+  runId?: string;
+  label: string;
+  columns: { name: string; type: string }[];
+  rows: Record<string, unknown>[];
+  totalRows: number;
+  hasMore: boolean;
+  durationMs?: number;
+  cached?: boolean;
+  isComplete?: boolean;
+  expiresAt?: string;
+  /** 在**本轮成功查询**里的序号，从 1 开始（跳过了失败的） */
+  index: number;
 };
 
 /** Agent 执行的 SQL 及其安全改写明细 */
@@ -115,7 +142,10 @@ export type TaskOutcome = {
   /** 展开后的解释：口径、时间范围、单位、注意事项 */
   explanation: string;
   chart: { type: "line" | "bar" | "pie" | "table" | "kpi"; xField?: string; yFields?: string[] };
+  /** 主结果集（模型最终答复所依据的那一次；旧口径 = 最后一次 execute_sql） */
   dataset?: TaskDataset;
+  /** 本轮**所有**成功查询的结果集（含 dataset 那一个）。dataset 只有一份时不必展示清单 */
+  results?: TurnResult[];
   query?: TaskQuery;
   evidence?: TaskEvidence;
   warnings: string[];
@@ -342,6 +372,8 @@ export class TaskFolder {
   private seenTables = new Set<string>();
   /** 检索得到的候选表（最终「用到的表」由执行过的 SQL 收口） */
   private candidates: TaskEvidence["tables"] = [];
+  /** 本轮每次成功的 execute_sql = 一个结果集（按执行顺序），见 `TurnResult` */
+  private results: TurnResult[] = [];
 
   /* ---- 轨迹：模型与工具调用的完整记录 ---- */
   private traceItems: TraceItem[] = [];
@@ -465,7 +497,7 @@ export class TaskFolder {
     resultText: string,
     args?: unknown,
   ): void {
-    this.absorb(tool, resultText);
+    this.absorb(tool, resultText, args);
 
     /**
      * 轨迹收尾：按工具名从**进行中**列表里找最早的一条配对（FIFO）。
@@ -503,8 +535,13 @@ export class TaskFolder {
     this.emitStep(step);
   }
 
-  /** 成果抽取：把工具返回里有渲染价值的部分并入 outcome / evidence */
-  absorb(tool: string, text: string): void {
+  /**
+   * 成果抽取：把工具返回里有渲染价值的部分并入 outcome / evidence。
+   *
+   * `args` 只用来取工具入参（`execute_sql` 的 label）——结果集清单里要靠它区分
+   * 「明细」与「核对」，否则用户只能看到一串没有名字的「第 N 次查询」。
+   */
+  absorb(tool: string, text: string, args?: unknown): void {
     let data: unknown;
     try {
       data = JSON.parse(text);
@@ -584,6 +621,35 @@ export class TaskFolder {
       const rows = (d.rows as Record<string, unknown>[] | undefined) ?? [];
       const columns = (d.columns as { name: string; type: string }[] | undefined) ?? [];
       const rw = (d.appliedRewrites as RawRewrites | undefined) ?? {};
+      const runId = typeof d.runId === "string" && d.runId ? d.runId : undefined;
+      const totalRows = typeof d.totalRows === "number" ? d.totalRows : rows.length;
+      const isComplete = d.isComplete !== false;
+      const expiresAt =
+        d.cached === true ? new Date(Date.now() + RESULT_TTL_SECONDS * 1000).toISOString() : undefined;
+      const label = typeof (args as { label?: unknown } | undefined)?.label === "string"
+        ? String((args as { label: string }).label).trim()
+        : "";
+
+      /**
+       * 本轮清单：**不覆盖**主结果集，只追加。
+       * dataset 仍然是最后一次（旧的展示口径，例如「查看结果 · N 行」的按钮文案），
+       * 清单才是「这一轮到底产出过哪些结果」的完整事实。
+       */
+      this.results.push({
+        runId,
+        label: label || `第 ${this.results.length + 1} 次查询`,
+        columns,
+        rows,
+        totalRows,
+        hasMore: d.hasMore === true,
+        durationMs: typeof d.durationMs === "number" ? d.durationMs : undefined,
+        cached: d.cached === true,
+        isComplete,
+        expiresAt,
+        index: this.results.length + 1,
+      });
+      changed.results = this.results;
+
       changed.dataset = {
         columns,
         rows,
@@ -594,11 +660,11 @@ export class TaskFolder {
          * 资产的**身份**必须一起带走：前端靠 runId 翻页 / 引用 / 判断是否过期。
          * 没有它，前端只能显示「（已截断）」然后无下文（改造前就是这样）。
          */
-        runId: typeof d.runId === "string" && d.runId ? d.runId : undefined,
+        runId,
         cached: d.cached === true,
-        isComplete: d.isComplete !== false,
-        expiresAt:
-          d.cached === true ? new Date(Date.now() + RESULT_TTL_SECONDS * 1000).toISOString() : undefined,
+        isComplete,
+        expiresAt,
+        label: label || undefined,
       };
       changed.query = {
         sql: typeof d.executedSql === "string" ? d.executedSql : "",
@@ -627,9 +693,9 @@ export class TaskFolder {
     }
   }
 
-  /** 增量累积的成果（dataset / query / evidence），供 runTask 合成最终结果 */
+  /** 增量累积的成果（dataset / results / query / evidence），供 runTask 合成最终结果 */
   get accumulated(): Partial<TaskOutcome> {
-    return { ...this.outcome, evidence: { ...this.evidence } };
+    return { ...this.outcome, results: this.results, evidence: { ...this.evidence } };
   }
 
   /** 轨迹快照（供落库） */

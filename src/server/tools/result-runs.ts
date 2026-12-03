@@ -21,6 +21,8 @@ export type RunRow = {
   userId: string;
   scopeKey: string;
   conversationId: string | null;
+  /** 产出这条结果的轮次（`turns.id`）；MCP / 评测等没有轮次概念时为空串 */
+  turnId: string;
   datasourceId: string;
   label: string;
   inputSql: string;
@@ -48,6 +50,7 @@ export async function registerRunRow(row: RunRow): Promise<void> {
   await db.insert(queryRuns).values({
     id: row.runId,
     conversationId: row.conversationId,
+    turnId: row.turnId ?? "",
     userId: row.userId,
     datasourceId: row.datasourceId,
     // question 是历史页的展示字段：保留 `[agent] <sql 前 200 字>` 的既有口径

@@ -15,6 +15,7 @@ import {
   AlertTriangle,
   BarChart3,
   Check,
+  ChevronDown,
   ChevronRight,
   Code2,
   Copy,
@@ -25,6 +26,7 @@ import {
   Table2,
   Link2,
   Lightbulb,
+  Loader2,
 } from "lucide-react";
 import {
   ResponsiveContainer,
@@ -68,7 +70,14 @@ export function ResultPanel({ outcome }: { outcome: Partial<TaskOutcome> }) {
   return (
     <div className="space-y-4">
 
-      {/* 结果集资产：身份 / 可用性 / 翻页（多步分析后结果是一张 PG 表） */}
+      {/*
+        一轮里可能跑了很多次查询：这里先把「本轮全部结果集」列出来，再给出当前选中的那一张。
+        顺序刻意是「清单 → 主结果」：用户先知道这一轮总共产出了什么，才不会把最后一张
+        （常常是 1 行的核对表）当成「我要的明细」。
+      */}
+      <TurnResultsSection outcome={outcome} />
+
+      {/* 主结果集：身份 / 可用性 / 翻页（多步分析后结果是一张 PG 表） */}
       {outcome.dataset && <DatasetAssetCard dataset={outcome.dataset} />}
 
       {/* 数据与图表 */}
@@ -132,6 +141,137 @@ export function ResultPanel({ outcome }: { outcome: Partial<TaskOutcome> }) {
         </section>
       )}
     </div>
+  );
+}
+
+/* ------------------------------------------------------------------ 本轮结果集清单 */
+
+/**
+ * 本轮全部结果集（按执行顺序）+ 切换查看。
+ *
+ * 为什么需要它：`dataset` 是「最后一次 execute_sql」。一轮追问里，模型答话前
+ * 常常还要补一次核对（1 行的口径表），于是右栏最显眼的「结果」永远不是用户要的那张明细。
+ * 不猜、不按规则挑：把每次查询的行数 / 列数 / 备注摆出来，用户点哪张看哪张。
+ *
+ * 只有一次查询时整段隐藏 —— 那时清单和下面的主结果卡是同一个东西，重复展示只会占地方。
+ */
+function TurnResultsSection({ outcome }: { outcome: Partial<TaskOutcome> }) {
+  const results = outcome.results ?? [];
+  const leadRunId = results[results.length - 1]?.runId;
+  /** 选中的是「本轮最新的那一张」，还是用户在看历史结果 */
+  const [picked, setPicked] = useState<string | null>(leadRunId ?? null);
+  /** 被选中那张的翻页追加行（只在用户主动切换时才需要） */
+  const [extra, setExtra] = useState<{ runId: string; rows: Record<string, unknown>[]; hasMore: boolean } | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+
+  if (results.length <= 1) return null;
+
+  const active = results.find((r) => r.runId === picked) ?? results[results.length - 1];
+  const isLead = active.runId === leadRunId;
+  const rows = active.runId && extra?.runId === active.runId ? [...active.rows, ...extra.rows] : active.rows;
+  const hasMore = active.runId && extra?.runId === active.runId ? extra.hasMore : active.hasMore;
+
+  const pick = (runId: string | undefined) => {
+    setError("");
+    setPicked(runId ?? null);
+  };
+
+  const loadMore = async () => {
+    if (!active.runId) return;
+    setLoading(true);
+    setError("");
+    try {
+      const res = await fetch(`/api/query-runs/${encodeURIComponent(active.runId)}?offset=${rows.length}&limit=100`);
+      const body = (await res.json()) as Record<string, unknown>;
+      if (res.status === 410) {
+        setError("结果表已过期，数据取不到了（保留 24 小时）");
+        return;
+      }
+      if (!res.ok) {
+        setError(String(body.error ?? "加载失败"));
+        return;
+      }
+      const next = (body.rows as Record<string, unknown>[]) ?? [];
+      setExtra({ runId: active.runId, rows: [...rows, ...next], hasMore: body.hasMore === true });
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <section className="overflow-hidden rounded-xl border border-slate-200 bg-white">
+      <div className="flex items-center justify-between border-b border-slate-200 px-3.5 py-2.5">
+        <div className="flex items-center gap-1.5">
+          <Table2 className="h-3.5 w-3.5 text-slate-400" />
+          <h3 className="text-[12px] font-semibold uppercase tracking-wide text-slate-500">本轮结果集</h3>
+        </div>
+        <span className="num text-[11px] text-slate-400">共 {results.length} 次查询</span>
+      </div>
+
+      <ul className="divide-y divide-slate-100">
+        {results.map((r) => {
+          const isActive = r.runId === active.runId;
+          return (
+            <li key={`${r.index}-${r.runId ?? "snapshot"}`}>
+              <button
+                type="button"
+                onClick={() => pick(r.runId)}
+                aria-pressed={isActive}
+                className={cn(
+                  "flex w-full items-baseline gap-2 px-3.5 py-2 text-left transition-colors",
+                  isActive ? "bg-brand-50/60" : "hover:bg-slate-50",
+                )}
+              >
+                <span className={cn("num w-4 shrink-0 text-[10.5px]", isActive ? "text-brand-700" : "text-slate-400")}>
+                  {r.index}
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className={cn("block truncate text-[12px]", isActive ? "font-medium text-slate-900" : "text-slate-700")}>
+                    {r.label}
+                  </span>
+                  <span className="num text-[10.5px] text-slate-400">
+                    {formatNumber(r.totalRows)} 行 · {r.columns.length} 列
+                    {r.isComplete === false ? " · 已截断" : ""}
+                    {r.runId ? "" : " · 未落盘"}
+                  </span>
+                </span>
+                {isLead && <span className="badge-slate shrink-0 text-[10px]">最后一查</span>}
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+
+      {/* 选中的不是最后一张时，才需要把它的数据补出来（最后一张就是下面的主结果卡） */}
+      {!isLead && (
+        <div className="border-t border-slate-200">
+          <div className="flex items-center justify-between px-3.5 py-1.5">
+            <span className="text-[11px] text-slate-500">正在查看第 {active.index} 次查询</span>
+            <button type="button" onClick={() => pick(leadRunId)} className="text-[11px] text-brand-700 hover:underline">
+              回到最后一次查询
+            </button>
+          </div>
+          <div className="px-3 pb-3">
+            <ResultTable rows={rows.slice(0, 200)} />
+            {hasMore && (
+              <button
+                type="button"
+                onClick={loadMore}
+                disabled={loading}
+                className="mt-2 inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-slate-200 py-1.5 text-[11.5px] text-slate-600 hover:bg-slate-50 disabled:opacity-60"
+              >
+                {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                加载更多（已显示 {rows.length} / {formatNumber(active.totalRows)} 行）
+              </button>
+            )}
+            {error && <p className="mt-1 text-[11px] text-rose-600">{error}</p>}
+          </div>
+        </div>
+      )}
+    </section>
   );
 }
 

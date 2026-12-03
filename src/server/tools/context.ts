@@ -24,6 +24,14 @@ export type ToolContext = {
   origin: "mcp" | "agent" | "eval";
   /** 可选的会话 ID（ABI 内置问数时会带上，用于把工具调用串成一次问数记录） */
   conversationId?: string | null;
+  /**
+   * 可选的**轮次** ID（= `turns.id` / `runTask` 的 taskId）。
+   *
+   * 会话里一次追问会执行很多次 execute_sql（探查、明细、核对…），
+   * 只靠 conversationId 分不出「哪一次是这一句问出来的」。台账 `query_runs.turn_id` 记它，
+   * 资产面板才能按轮分组、标出「本轮主结果」。
+   */
+  turnId?: string | null;
   /** 客户端信息（MCP initialize 的 clientInfo），只用于审计 */
   clientInfo?: { name?: string; version?: string } | null;
   /**

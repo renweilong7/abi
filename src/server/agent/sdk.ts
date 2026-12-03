@@ -96,6 +96,13 @@ export type RunAgentParams = {
   datasourceName?: string | null;
   conversationId?: string | null;
   /**
+   * 轮次 ID（= `turns.id`，与 runTask 的 taskId 相同）。
+   *
+   * 写进工具上下文 → `query_runs.turn_id`，资产面板据此把「这一句提问跑过的查询」
+   * 聚成一组，并标出哪一个是本轮主结果。
+   */
+  turnId?: string | null;
+  /**
    * 历史轮次（由调用方从 `messages` 表读出）。
    *
    * Pi 侧每次运行都是新会话，多轮能力靠把历史重新喂回来实现；
@@ -204,6 +211,7 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
   const toolCtx = await buildToolContext(params.user, {
     origin: "agent",
     conversationId: params.conversationId ?? null,
+    turnId: params.turnId ?? null,
   });
 
   const toolTrace: AgentToolTrace[] = [];

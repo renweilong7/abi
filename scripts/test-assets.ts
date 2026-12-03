@@ -8,6 +8,8 @@
  */
 import assert from "node:assert/strict";
 import { assetStatus, canPageMore, evidenceTableKey, formatExpiry, shownRatio } from "../src/app/(console)/chat/asset-logic";
+import { groupAssets } from "../src/app/(console)/chat/asset-grouping";
+import type { ConversationAsset } from "../src/app/(console)/chat/asset-grouping";
 
 let passed = 0;
 let failed = 0;
@@ -136,6 +138,70 @@ test("总数未知 → null（不编数字）", () => {
 
 test("显示数超过总数时钳制到 1", () => {
   assert.equal(shownRatio(120, 100), 1);
+});
+
+/* ================================================================== 资产 / 按轮分组 */
+
+console.log("\n[groupAssets · 按轮分组]");
+
+/**
+ * 事故现场（conv_mx5z8u5ub4m3znhw）：一轮里跑了探查 / 明细 / 核对，
+ * 平铺时用户分不清哪张是自己的答案。分组后「第 N 轮」是阅读单元，
+ * 且当前打开的那一轮必须排最前 —— 否则用户点开「第 2 轮」却在列表底部找它。
+ */
+const asset = (over: Partial<ConversationAsset>): ConversationAsset => ({
+  runId: "run_x",
+  label: "",
+  columns: [],
+  totalRows: 1,
+  isComplete: true,
+  status: "available",
+  available: true,
+  expiresAt: null,
+  maskedColumns: [],
+  inputSql: "",
+  executedSql: "",
+  createdAt: "2026-12-02T10:00:00.000Z",
+  turnId: "",
+  turnSeq: null,
+  question: "",
+  isPrimary: false,
+  ...over,
+});
+
+test("按轮次分组，组内恢复执行顺序", () => {
+  const groups = groupAssets([
+    asset({ runId: "r3", turnId: "t2", turnSeq: 2, question: "我要看明细", createdAt: "2026-12-02T10:03:00.000Z" }),
+    asset({ runId: "r1", turnId: "t1", turnSeq: 1, question: "上周量价", createdAt: "2026-12-02T09:00:00.000Z" }),
+    asset({ runId: "r2", turnId: "t2", turnSeq: 2, question: "我要看明细", createdAt: "2026-12-02T10:02:00.000Z" }),
+  ]);
+  assert.equal(groups.length, 2);
+  // 最近的轮次在上
+  assert.equal(groups[0].title, "第 2 轮");
+  assert.deepEqual(groups[0].assets.map((a) => a.runId), ["r2", "r3"], "组内按执行顺序");
+  assert.deepEqual(groups[1].assets.map((a) => a.runId), ["r1"]);
+});
+
+test("当前打开的那一轮排最前", () => {
+  const groups = groupAssets(
+    [
+      asset({ runId: "r1", turnId: "t1", turnSeq: 1, createdAt: "2026-12-02T09:00:00.000Z" }),
+      asset({ runId: "r2", turnId: "t2", turnSeq: 2, createdAt: "2026-12-02T10:00:00.000Z" }),
+    ],
+    "t1",
+  );
+  assert.equal(groups[0].title, "第 1 轮");
+});
+
+test("没有轮次归属的历史结果单独成组，且不丢", () => {
+  const groups = groupAssets([
+    asset({ runId: "old", turnId: "", createdAt: "2026-11-01T10:00:00.000Z" }),
+    asset({ runId: "new", turnId: "t1", turnSeq: 1, createdAt: "2026-12-02T10:00:00.000Z" }),
+  ]);
+  const orphan = groups.find((g) => g.key === "__orphan__");
+  assert.ok(orphan, "未归属的一组必须存在");
+  assert.deepEqual(orphan!.assets.map((a) => a.runId), ["old"]);
+  assert.equal(groups.length, 2);
 });
 
 console.log(`\n${failed === 0 ? "全部通过" : "有失败"}：${passed} passed, ${failed} failed`);

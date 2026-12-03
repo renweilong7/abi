@@ -7,8 +7,12 @@
  *   - `DatasetAssetCard`：**这一轮**的产出长什么样（在结果面板里）
  *   - 本组件：**整个会话**的产出台账（在右栏「资产」标签页）
  *
- * 后端 `/api/conversations/assets` 用 `turns.outcome.dataset.runId` 收集 runId，
- * 但**可用性实时查 `query_runs`** —— 不信快照。会话能放很久，结果表只活 24h。
+ * 后端 `/api/conversations/assets` 直接查台账 `query_runs`（一次成功执行 = 一个资产），
+ * 可用性**实时算** —— 不信快照。会话能放很久，结果表只活 24h。
+ *
+ * 为什么必须按轮分组：一轮追问里 Agent 会跑很多次查询（探查 → 明细 → 核对），
+ * 平铺成一列时，「672 行的那张明细」和「1 行的核对表」看起来一样重要，
+ * 用户会以为最后那条就是自己的答案。分组后，「第 N 问」成为天然的阅读单元。
  *
  * 为什么不放到主时间线：资产是「回顾视角」，不是「过程视角」。
  * 塞进对话流会和每一轮的结果卡重复，还会把对话拉长。
@@ -17,38 +21,23 @@ import { useCallback, useEffect, useState } from "react";
 import { AlertTriangle, Check, ChevronDown, ChevronRight, Copy, Database, History, Loader2, RefreshCw } from "lucide-react";
 import { cn } from "@/components/ui/cn";
 import { formatNumber } from "@/lib/utils";
+import { groupAssets, type ConversationAsset } from "./asset-grouping";
 
-/**
- * 一个资产 = 一次成功的 execute_sql = run_cache 里的一张表。
- *
- * 注意这里**没有「属于第几轮」**：台账（query_runs）不记 turn，
- * 只有 conversation_id。所以资产按产生时间倒序列出，用 label / 列结构帮助辨认。
- */
-export type ConversationAsset = {
-  runId: string;
-  datasourceId: string;
-  /** 模型给的意图备注，最能说明「这次查的是什么」 */
-  label: string;
-  columns: { name: string; type: string }[];
-  totalRows: number;
-  isComplete: boolean;
-  /** 三态：可用 / 已过期 / 从未落盘（不是过期，别再让用户等） */
-  status: "available" | "expired" | "snapshot";
-  available: boolean;
-  expiresAt: string | null;
-  maskedColumns: string[];
-  inputSql: string;
-  executedSql: string;
-  createdAt: string;
-};
+export type { ConversationAsset };
 
 export function ConversationAssets({
   conversationId,
   /** 会话轮次变化时刷新（新一轮产出了新资产） */
   refreshKey,
+  /** 当前打开的那一轮：它的结果排最前，其余轮次按时间倒序 */
+  currentTurnId,
+  onOpenTurn,
 }: {
   conversationId: string | null;
   refreshKey?: number;
+  currentTurnId?: string | null;
+  /** 点某轮资产时的回调：切到那一轮的结果面板（窄屏时还要打开抽屉） */
+  onOpenTurn?: (turnId: string, runId: string) => void;
 }) {
   const [assets, setAssets] = useState<ConversationAsset[] | null>(null);
   /** 结果工作区没启用时，所有结果都会是 snapshot —— 给出确切原因，而不是让用户反复重试 */
@@ -139,8 +128,23 @@ export function ConversationAssets({
         </div>
       )}
 
-      {assets.map((a) => (
-        <AssetRow key={a.runId} asset={a} />
+      {groupAssets(assets, currentTurnId).map((group) => (
+        <section key={group.key} className="space-y-1.5">
+          <div className="flex items-baseline gap-1.5 px-0.5">
+            <span className="badge-slate shrink-0 text-[10px]">{group.title}</span>
+            <span className="min-w-0 truncate text-[11.5px] text-slate-500" title={group.question}>
+              {group.question || "（没有记录问题）"}
+            </span>
+            <span className="num ml-auto shrink-0 text-[10.5px] text-slate-400">{group.assets.length} 个</span>
+          </div>
+          {group.assets.map((a) => (
+            <AssetRow
+              key={a.runId}
+              asset={a}
+              onOpen={a.turnId && onOpenTurn ? () => onOpenTurn(a.turnId, a.runId) : undefined}
+            />
+          ))}
+        </section>
       ))}
 
       <p className="px-0.5 pt-1 text-[11px] leading-relaxed text-slate-400">
@@ -152,7 +156,7 @@ export function ConversationAssets({
   );
 }
 
-function AssetRow({ asset }: { asset: ConversationAsset }) {
+function AssetRow({ asset, onOpen }: { asset: ConversationAsset; onOpen?: () => void }) {
   const [copied, setCopied] = useState(false);
   const [open, setOpen] = useState(false);
   /** 数据只在**展开时**拉：列表里几十个资产，不该一进来就全请求一遍 */
@@ -197,8 +201,11 @@ function AssetRow({ asset }: { asset: ConversationAsset }) {
     }
   };
 
-  /** 标题：优先用模型写的 label；没有就退回「N 行 · M 列」的描述性标题 */
-  const title = asset.label?.trim() || `未命名查询 · ${asset.totalRows} 行`;
+  /**
+   * 标题：优先用模型写的 label。模型没写（早期数据）时**不能再退回一个通用名** ——
+   * 一堆「未命名查询」在资产列表里等于没有名字，只留行数至少能说出「这张表有多大」。
+   */
+  const title = asset.label?.trim() || `${formatNumber(asset.totalRows)} 行结果`;
 
   return (
     <div
@@ -225,26 +232,48 @@ function AssetRow({ asset }: { asset: ConversationAsset }) {
           )}
           <span className="min-w-0 truncate text-[12px] text-slate-700">{title}</span>
         </button>
-        {asset.status === "available" && (
-          <span className="shrink-0 rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 ring-1 ring-emerald-200">
-            可用
-          </span>
-        )}
-        {asset.status === "expired" && (
-          <span className="flex shrink-0 items-center gap-0.5 rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 ring-1 ring-amber-200">
-            <History className="h-2.5 w-2.5" />
-            已过期
-          </span>
-        )}
-        {asset.status === "snapshot" && (
-          <span
-            className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-500 ring-1 ring-slate-200"
-            title="当时没有写入结果表"
-          >
-            未持久化
-          </span>
-        )}
+        <div className="flex shrink-0 items-center gap-1">
+          {asset.isPrimary && (
+            <span
+              className="rounded bg-brand-50 px-1.5 py-0.5 text-[10px] font-medium text-brand-800 ring-1 ring-brand-200"
+              title="这一轮模型最终答复所依据的结果集（按现有口径 = 最后一次执行的那条查询）"
+            >
+              最终答复
+            </span>
+          )}
+          {asset.status === "available" && (
+            <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 ring-1 ring-emerald-200">
+              可用
+            </span>
+          )}
+          {asset.status === "expired" && (
+            <span className="flex items-center gap-0.5 rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 ring-1 ring-amber-200">
+              <History className="h-2.5 w-2.5" />
+              已过期
+            </span>
+          )}
+          {asset.status === "snapshot" && (
+            <span
+              className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-500 ring-1 ring-slate-200"
+              title="当时没有写入结果表"
+            >
+              未持久化
+            </span>
+          )}
+        </div>
       </div>
+
+      {/* 跳到产出它的那一轮：资产列表看得见、但要能点进结果面板才算「用得上」 */}
+      {onOpen && (
+        <button
+          type="button"
+          onClick={onOpen}
+          className="mt-0.5 inline-flex items-center gap-0.5 text-[10.5px] text-brand-700 hover:underline"
+        >
+          查看第 {asset.turnSeq ?? "?"} 轮的结果
+          <ChevronRight className="h-2.5 w-2.5" />
+        </button>
+      )}
 
       <div className="mt-1 flex flex-wrap items-center gap-1.5">
         <button

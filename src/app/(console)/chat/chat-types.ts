@@ -40,6 +40,30 @@ export type TaskDataset = {
   isComplete?: boolean;
   /** 结果表到期时间（ISO）；过期后应标注「历史快照，结果表已过期」 */
   expiresAt?: string;
+  /** 模型给这次查询写的备注（探查 / 明细 / 核对…） */
+  label?: string;
+};
+
+/**
+ * 一轮里一次 `execute_sql` 的产出。
+ *
+ * 一轮追问会跑很多次查询，`dataset` 只留最后一份；清单把**全部**都留下，
+ * 由用户在右栏切换查看（哪一份是「我要的」由用户自己认，不靠规则猜）。
+ */
+export type TurnResult = {
+  runId?: string;
+  /** 模型给的备注；没给时是「第 N 次查询」 */
+  label: string;
+  columns: { name: string; type: string }[];
+  rows: Record<string, unknown>[];
+  totalRows: number;
+  hasMore: boolean;
+  durationMs?: number;
+  cached?: boolean;
+  isComplete?: boolean;
+  expiresAt?: string;
+  /** 在本轮成功查询里的序号（从 1 开始） */
+  index: number;
 };
 
 export type TaskQuery = {
@@ -76,7 +100,10 @@ export type TaskOutcome = {
   summary: string;
   explanation: string;
   chart: TaskChart;
+  /** 主结果集（最终答复所依据的那一次） */
   dataset?: TaskDataset;
+  /** 本轮所有成功查询的结果集，按执行顺序（含 dataset 那一个） */
+  results?: TurnResult[];
   query?: TaskQuery;
   evidence?: TaskEvidence;
   warnings: string[];

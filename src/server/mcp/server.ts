@@ -121,7 +121,8 @@ function toRequest(payload: unknown): JsonRpcRequest | null {
   };
 }
 
-function initializeResult(params: Record<string, unknown> | undefined) {
+/** initialize 的返回体。导出给测试断言 instructions 的口径（不规定调用顺序）。 */
+export function initializeResult(params: Record<string, unknown> | undefined) {
   const requested = typeof params?.protocolVersion === "string" ? params.protocolVersion : "";
   const protocolVersion = PROTOCOL_VERSIONS.includes(requested) ? requested : PROTOCOL_VERSIONS[0];
   return {
@@ -131,11 +132,19 @@ function initializeResult(params: Record<string, unknown> | undefined) {
       tools: { listChanged: false },
     },
     serverInfo: { name: "abi-mcp", title: "ABI 数据治理问数", version: "1.0.0" },
+    /**
+     * instructions 只写「事实」与「绝对边界」，**不规定调用顺序**。
+     *
+     * 工具间的先后关系由其 description 各自声明前置契约（拿不准取值要探测、多表 JOIN 要先验证路径、
+     * 写 SQL 前要看字段与默认筛选），但「这次该怎么编排」交给模型自行规划：
+     * 用户问题已经足够具体时，模型可以直接跳到 execute_sql，不必为守顺序多跑几轮。
+     * 走错时由运行时的 verdict / suggestions 纠正，比开头写死的固定流程更准确。
+     */
     instructions:
-      "ABI 是带数据治理的智能问数平台。推荐顺序：list_datasources 确认环境 → search_assets 定位资产 → " +
-      "get_table_detail 拿字段、业务粒度与表级默认筛选 → （多表）check_join_path 验证 JOIN 路径 → execute_sql 执行。" +
-      "问题里没有具体业务概念、只想了解「有哪些数据」时，用 browse_catalog 按业务域 / 认证状态浏览资产目录。" +
-      "所有查询都会自动套用当前账号的数据权限（行级过滤 / 列级脱敏 / 表级默认筛选），不要试图绕过。",
+      "ABI 是带数据治理的智能问数平台。所有查询都会自动套用当前账号的数据权限（行级过滤 / 列级脱敏 / 表级默认筛选），" +
+      "不要试图绕过；SQL 只有 execute_sql 能执行。" +
+      "各工具的 description 写明了自身的适用场景与前置条件，请据此自行规划调用顺序；" +
+      "工具报错中的 verdict 与 suggestions 是修正依据。",
   };
 }
 
