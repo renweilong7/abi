@@ -215,7 +215,6 @@ export const TOOL_LABEL: Record<string, string> = {
   check_join_path: "验证关联路径",
   probe_column_values: "探测字段取值",
   execute_sql: "执行查询",
-  read_query_result: "翻页读取结果",
   list_query_runs: "查看历史结果",
 };
 

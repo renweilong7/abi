@@ -74,7 +74,6 @@ const EXPECTED_TOOLS = [
   "get_table_detail",
   "get_table_relations",
   "execute_sql",
-  "read_query_result",
   "list_query_runs",
 ];
 

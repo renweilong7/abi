@@ -122,7 +122,7 @@ import { getTableRelationsTool } from "./get-table-relations";
 // import { checkJoinPathTool } from "./check-join-path";
 // import { probeColumnValuesTool } from "./probe-column-values";
 import { executeSqlTool } from "./execute-sql";
-import { readQueryResultTool } from "./read-query-result";
+// import { readQueryResultTool } from "./read-query-result";
 import { listQueryRunsTool } from "./list-query-runs";
 
 /**
@@ -144,7 +144,7 @@ export const ALL_TOOLS: ToolDef<any, any>[] = [
   // checkJoinPathTool,      // 软删除：JOIN 治理已在 execute_sql 内每次校验
   // probeColumnValuesTool,  // 软删除：值探测用 execute_sql 的 SELECT DISTINCT 即可
   executeSqlTool,
-  readQueryResultTool,
+  // readQueryResultTool,    // 取消注册：结果查询走 datasourceId='workspace' + abi://<runId>
   listQueryRunsTool,
 ];
 

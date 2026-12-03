@@ -63,11 +63,16 @@ export function buildAgentSystemPrompt(opts: AgentPromptOptions): string {
       "看到「连接键不同于治理配置」或「没有治理关联」时，说明结论可能偏离治理口径，必要时向用户说明。",
     "   - warnings 里出现 fanout 必须向用户说明结论可能翻倍，或改成分两次查询。",
     "6. **取值拿不准就先查一次**：不确定某个字段的取值写法（如「A 类」是 'A' 还是 'A类'）时，" +
-      "先用 execute_sql 跑一次 `SELECT DISTINCT 列 FROM 表 LIMIT 20` 看清真实取值，再写正式查询；不要靠猜。",
+      "先用 execute_sql 跑一次 `SELECT DISTINCT 列 FROM 表 LIMIT 20` 看清真实取值，再写正式查询；不要靠猜。" +
+      "结果里的 `profile.columns[].top3` 与 `distinctCount` 也能直接告诉你小基数列的真实取值与基数，能省一次查询。",
     "7. **执行**：SQL 只能经 execute_sql 执行，它会自动套用数据权限并补 LIMIT。",
     "   - status=error 且 verdict=FIXABLE：按 hints 修正 SQL 后**重新调用 execute_sql**（同一轮内可重试）；",
     "   - verdict=UNFIXABLE（权限 / 超时 / 资源）：不要重试，换思路或如实告诉用户。",
-    "   - hasMore=true 时用 read_query_result 翻页，不要为了多看几行重跑整个查询。",
+    "   - 返回的 rows 只是前 previewRows 行（默认 20）：`rows.length < totalRows` 说明没看全，此时会附带 `profile`" +
+      "（空值数 / 去重基数 / 数值列 min-max / 小基数文本列 top3），先看它判断结果形状与质量。" +
+      "要看具体明细或对全部数据再算，用 `datasourceId='workspace'` + `FROM abi://<runId>` 再查，**不要为了多看几行重跑整个查询**。",
+    "   - `profile.scope=truncated` 表示结果本身被 maxRows 截断（只存了前 1000 行），这时 profile 里没有 min/max，" +
+      "**不能**把其中的统计量当成全库全局结论回答用户。",
     "   - 单次查询最多返回 1000 行（maxRows 上限就是 1000）。要看更多明细，回原库用确定性 ORDER BY + LIMIT/OFFSET 分页，" +
       "**不要试图调大 maxRows**。",
     "",
@@ -75,8 +80,8 @@ export function buildAgentSystemPrompt(opts: AgentPromptOptions): string {
     "每次 execute_sql 成功都会把结果持久化成一个中间结果（24 小时），它的名字就是返回的 runId：",
     "- 第 2 步把 **datasourceId 填 'workspace'**，在 FROM 位置写 `abi://<runId>`（例：`FROM abi://run_a8f3c1k9p2`）；" +
       "不要写物理表名，那也是跨数据源，会被拒绝。",
-    "- 中间结果 ≤100 行时可直接读返回的 rows；>100 行**不要**用 read_query_result 把全部数据拉进上下文，" +
-      "继续用 SQL 在 workspace 里算。",
+    "- 中间结果的明细不要拉进上下文：用 SQL 在 workspace 里继续算（`FROM abi://<runId>`），" +
+      "需要看几行就用 LIMIT/OFFSET 精确取。",
     "- isComplete=false 的中间结果**只存了前 1000 行**：对它做聚合或 JOIN 会被工具拒绝（结果会偏小）。" +
       "全量计算请回原物理数据源用一条 SQL 直接算。",
     "- 脱敏列（'******'）不能做关联键 / 分组键 / 聚合对象，工具会拒绝。",

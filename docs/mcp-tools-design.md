@@ -1099,6 +1099,20 @@ type ProbeColumnValuesOutput = {
 
 ### T8 · `execute_sql`
 
+> **2026-12-03 更新 · 内联预览 + 形状摘要**
+>
+> `previewRows`（默认 20，上限 100）：`rows` 只内联这么多行；落盘失败时仍全量返回（唯一数据来源）。
+> `profile`：**仅当 `totalRows > previewRows`** 时生成，给模型判断结果形状与质量用：
+> - 每列 `nullCount` / `distinctCount`（超过 1000 记 `"1000+"`）
+> - 数值列 / 日期列：`min` / `max`（**不给 avg** —— 对截断与缺失太敏感）
+> - 文本列且 `distinctCount <= 20`：`top3`（截断到 40 字，防长文本污染上下文）
+> - 脱敏列只留 `masked: true`，不带任何统计
+> - `scope`：`full` | `truncated`；**`truncated` 时不生成 min/max**
+>   （`ORDER BY … LIMIT` 下 min 是第 N 名的值，给了会把局部当全局）
+>
+> 两条水管：模型看 `rows` + `profile`；前端结果面板走 `readPage`（按 runId，首屏 100 行），
+> 两者互不影响 —— `previewRows` 调小不会让用户的表格变少。
+
 **意图**：**唯一的 SQL 执行网关**——所有查询必须经过此工具。
 
 **输入 Schema**：
@@ -1374,9 +1388,21 @@ Agent SQL
 >   `run_cache."run_xxx"` 也认）。跨数据源引用被拒绝。
 > - 落盘失败**不报错**，降级为 `cached=false` + warning，并返回全部行（不再截到 100 行）。
 
-### T9 · `read_query_result`
+### T9 · ~~`read_query_result`~~（已取消注册）
 
-**意图**：分页读取已持久化的结果——避免大结果集反复执行，也避免把全部数据塞进模型上下文。
+> **2026-12-03 更新：工具已从注册表移除。** 结果查询统一走
+> `execute_sql(datasourceId="workspace", sql="SELECT … FROM abi://<runId> …")`：
+> 结果本来就落在 `run_cache.<runId>`，`execute_sql` 的 in-gateway 校验（归属 / 过期）
+> 与 `read_query_result` 是同一套 `resolveRunMeta`，而且能用 `WHERE` / `ORDER BY` /
+> `LIMIT OFFSET` 精确取，比盲目翻页更准。
+>
+> 同时 `execute_sql` 新增两项（见 T8）：
+> - `previewRows`（默认 20，上限 100）：内联预览行数，**不再**是固定的 100 行
+> - `profile`：只在「看不全」时给出的形状摘要（见下）。这两项一起替代了原来的「翻页」职责。
+>
+> 文件 `src/server/tools/read-query-result.ts` 保留未删，仅取消注册，便于回滚。
+
+**意图（历史）**：分页读取已持久化的结果——避免大结果集反复执行，也避免把全部数据塞进模型上下文。
 
 > **2026-12-02 更新**：结果不再存放在进程内 Map，而是 `mcp_workspace.run_cache.<runId>`（PG，24h）。
 > 原实现的「1 小时 / 30 条 LRU」限制随之取消；`expired` 也不再复用 `not_found`，

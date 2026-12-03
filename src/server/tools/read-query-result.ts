@@ -117,7 +117,7 @@ export const readQueryResultTool = {
   name: "read_query_result",
   description:
     "按 runId 分页读取 execute_sql 已持久化的结果（保留 24 小时），避免为了多看几行而重复执行大查询。" +
-    "execute_sql 已经内联返回前 100 行；只有 hasMore=true 或需要特定区间时才调用本工具。" +
+    "execute_sql 已经内联返回前几行；只有 rows.length < totalRows（没看全）或需要特定区间时才调用本工具。" +
     "注意：翻页只保证不重不漏，不保证业务顺序（顺序=原查询返回的顺序，源库未写 ORDER BY 时不保证）；" +
     "要按某个维度看前 N 条，请在 SQL 里写 ORDER BY，而不是翻页取。" +
     "返回 cache_expired 时说明结果表已被清理，用它给的 datasourceId + inputSql 重新执行 execute_sql 即可恢复。",

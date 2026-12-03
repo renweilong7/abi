@@ -127,7 +127,6 @@ export type ToolRunDetail = {
   rows?: Record<string, unknown>[];
   columns?: { name: string; type: string }[];
   totalRows?: number;
-  hasMore?: boolean;
   appliedRewrites?: unknown;
   error?: { message: string; verdict?: string; hints?: string[] };
   warnings?: string[];
@@ -491,7 +490,6 @@ export function pickToolDetail(tool: string, text: string): ToolRunDetail | unde
     rows: Array.isArray(d.rows) ? (d.rows as Record<string, unknown>[]) : undefined,
     columns: Array.isArray(d.columns) ? (d.columns as { name: string; type: string }[]) : undefined,
     totalRows: typeof d.totalRows === "number" ? d.totalRows : undefined,
-    hasMore: typeof d.hasMore === "boolean" ? d.hasMore : undefined,
     appliedRewrites: d.appliedRewrites,
     warnings: Array.isArray(d.warnings) ? (d.warnings as string[]) : undefined,
   };

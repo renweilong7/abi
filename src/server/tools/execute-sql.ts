@@ -48,6 +48,7 @@ import {
   scanResultRefs,
 } from "./refs";
 import { resolveRunMeta } from "./result-runs";
+import { buildResultProfile, describeProfileScope, type ResultProfile } from "./result-profile";
 import { CACHE_SCHEMA } from "./refs";
 import { gcExpiredRuns, reserveSlot } from "@/server/workspace/gc";
 import { rankError, type RankedError } from "./error-codes";
@@ -67,6 +68,17 @@ export const executeSqlInput = z.object({
   datasourceId: z.string().describe("数据源 ID；对已有结果做二次计算时填 'workspace'"),
   sql: z.string().min(1).describe("要执行的 SELECT / WITH 查询（单条语句）"),
   maxRows: z.number().int().min(1).max(1000).optional().describe("最大持久化及返回行数，默认 1000，上限 1000"),
+  previewRows: z
+    .number()
+    .int()
+    .min(0)
+    .max(100)
+    .default(20)
+    .describe(
+      "内联返回的预览行数，默认 20，最大 100。0 表示不返回任何行（只给 profile）。" +
+        "结果超过 previewRows 时会附带 profile（空值数 / 去重基数 / 数值列 min-max / 小基数文本列的 top3），" +
+        "帮助你在不读全部数据的情况下判断结果形状；需要具体明细时用 datasourceId=workspace 查 abi://<runId>",
+    ),
   dryRun: z
     .boolean()
     .optional()
@@ -96,10 +108,22 @@ export type ExecuteSqlOutput = {
   columns?: ResultColumn[];
   /** 前 N 行数据（正常 ≤100；落盘失败时是全部行，见 §5.2） */
   rows?: Record<string, unknown>[];
-  /** 本次结果表的行数（≤ maxRows） */
+  /**
+   * 本次结果表的行数（≤ maxRows）。
+   *
+   * **判断「看全没有」就用它**：`rows.length < totalRows` 说明上面的 rows 只是前几行。
+   * 要看具体明细，用 `datasourceId='workspace'` + `abi://<runId>` 再查一次
+   * （结果已持久化，数据不用搬进上下文）。没有独立的 hasMore —— 它能由这两个数推出来，
+   * 多一个字段只会让「少给几行」被误读成「源库还有更多」（那是 isComplete 的事）。
+   */
   totalRows?: number;
-  /** 是否还有行需要用 read_query_result 翻页 */
-  hasMore?: boolean;
+  /**
+   * 结果的形状摘要。**只在 `totalRows > previewRows`（没看全）时出现**，
+   * 全部行都已内联时不给（那时候 rows 本身就是全部信息）。
+   *
+   * `scope=truncated` 时统计只代表前 maxRows 行，min/max 已省略，不能当全局结论。
+   */
+  profile?: ResultProfile;
   /** 未被 maxRows 截断；false 表示原库还有更多数据 */
   isComplete?: boolean;
   /** == !isComplete，保留独立字段便于模型按名理解 */
@@ -131,11 +155,10 @@ export type ExecuteSqlOutput = {
   };
 };
 
-/** 内联返回的行数上限：超过这个数就必须用 read_query_result 翻页 */
-const INLINE_ROWS = 100;
-
 export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Promise<ExecuteSqlOutput> {
   const maxRows = Math.min(input.maxRows ?? 1000, 1000);
+  /** 内联预览行数：zod 已给默认值 20；落盘失败时忽略它（那时全量返回是唯一的数据来源） */
+  const previewRows = Math.min(input.previewRows ?? 20, 100);
   const startedAt = Date.now();
 
   /* ================================================================ 第 0 步：分流 */
@@ -530,17 +553,31 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
 
     /**
      * 内联行数（§5.2）：
-     *   - 落盘成功：只内联 100 行，其余用 read_query_result 翻页（数据在 PG 里，不占上下文）
+     *   - 落盘成功：只内联 previewRows 行，其余用 abi:// 在 workspace 里再查（数据在 PG 里，不占上下文）
      *   - 落盘失败：**全部返回** —— 结果表没落成，再截断就是白丢数据
      */
-    const inline = cached ? rows.slice(0, INLINE_ROWS) : rows;
+    const inline = cached ? rows.slice(0, previewRows) : rows;
+
+    /**
+     * profile **只在看不全时生成**：全部行已经内联时，再给一份统计只是重复信息。
+     * 落盘失败时 rows 是全量的，同样不需要。
+     */
+    const profile =
+      cached && rows.length > previewRows
+        ? buildResultProfile(columns, rows, {
+            maskedColumns: [...new Set(rewrites.columnMasks.map((m) => m.column))],
+            isComplete,
+          })
+        : undefined;
+    if (profile) warnings.push(describeProfileScope(profile));
+
     return {
       runId,
       status: "success",
       columns,
       rows: inline,
       totalRows: rows.length,
-      hasMore: rows.length > inline.length,
+      profile,
       isComplete,
       truncatedByMaxRows,
       maskedColumns: [...new Set(rewrites.columnMasks.map((m) => m.column))],
@@ -803,8 +840,10 @@ export const executeSqlTool = {
     "**唯一的 SQL 执行入口**：执行单条 SELECT / WITH 查询。执行前会自动套用数据权限（行级过滤、列级脱敏、表级默认筛选）并自动补 LIMIT。" +
     "每次成功执行都会把结果持久化成中间结果（返回 runId）：下一步把 datasourceId 填 'workspace'、" +
     "在 FROM 位置写 `abi://<runId>` 就能对它二次计算，数据不需要读进上下文。" +
-    "返回前 100 行数据与改写明细；结果超过 100 行时用 read_query_result 按 runId 翻页（翻页不保证业务顺序，" +
-    "要看前 N 条请在 SQL 里写 ORDER BY）。" +
+    "返回前 previewRows 行（默认 20）数据与改写明细；结果更多时附带 profile（每列空值数 / 去重基数、" +
+    "数值列 min-max、小基数文本列 top3），这是判断结果形状、质量与取值范围的主要依据。" +
+    "要看具体明细或对全部数据再计算，用 datasourceId='workspace' + `FROM abi://<runId>` 再查一次" +
+    "（结果已持久化，数据不用搬进上下文；要看前 N 条请在 SQL 里写 ORDER BY）。" +
     "单次最多 1000 行（maxRows 上限 1000）；要看更多明细，回原库用确定性 ORDER BY + LIMIT/OFFSET 分页，不要试图调大 maxRows。" +
     "执行失败会返回 error.code + verdict=FIXABLE/UNFIXABLE 与修复提示：FIXABLE 请修正 SQL 后重新调用本工具，UNFIXABLE 要换思路。" +
     "warnings 里可能包含 JOIN 治理校验结论（与治理配置的连接键不同、或没有治理关联），那是事实提示，不是报错。" +
