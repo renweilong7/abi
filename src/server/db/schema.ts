@@ -639,6 +639,23 @@ export const queryRuns = sqliteTable(
     expiresAt: integer("expires_at").notNull().default(0),
     /** 调用凭证（pat:<last4> / conv:<id>），仅观测用 */
     scopeKey: text("scope_key").notNull().default(""),
+    /**
+     * 导出用的 SQL：④⑤⑥（行级过滤 / 列级脱敏 / 表级默认筛选）之后、
+     * **补探针 LIMIT 之前**的那一版（见 tools/execute-sql.ts）。
+     *
+     * 它已经含全部安全决策，导出时只需把 LIMIT 换成导出上限即可流式重放，
+     * 不必（也不该）再跑一遍改写链路 —— 否则就是第二条权限链。
+     * 空串表示不可导出（老数据 / 写库失败 / 结果来自中间结果的二次计算）。
+     */
+    exportSql: text("export_sql").notNull().default(""),
+    /**
+     * 这条结果是否可以作为**明细**导出（0/1）。
+     *
+     * 只有 `execute_sql(purpose="export")` 且 SQL 不含 GROUP BY 时才置 1。
+     * 聚合结果照样允许导出（用户可能就是要汇总），但这个标记让工具与前台
+     * 能明确告诉用户「这是汇总结论，不是逐行明细」。
+     */
+    exportReady: integer("export_ready").notNull().default(0),
   },
   (t) => [index("run_user_idx").on(t.userId, t.createdAt)],
 );

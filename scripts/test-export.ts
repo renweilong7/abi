@@ -1,0 +1,248 @@
+/**
+ * 导出 · 纯函数单测（不连任何数据库）
+ *
+ *   npx tsx scripts/test-export.ts
+ *
+ * 覆盖三块最容易出错、且出错时**没有报错只有错数据**的逻辑：
+ *   1. 导出 SQL 生成：探针 LIMIT 换成导出上限，子查询里的 LIMIT 不能被动
+ *   2. CSV 编码：公式注入、换行、数值类型、BOM
+ *   3. 工具契约：export_data 只收 runId+format，不收 SQL
+ */
+import assert from "node:assert/strict";
+import {
+  EXPORT_MAX_ROWS,
+  buildExportSql,
+  findTopLevelLimit,
+  hasTopLevelOffset,
+  looksAggregated,
+  maskLiteralText,
+} from "../src/server/export/sql";
+import { csvChunk, csvEscape, csvHeader, exportFilename, sanitizeFilename } from "../src/server/export/csv";
+import { exportDataInput } from "../src/server/tools/export-data";
+import { executeSqlInput } from "../src/server/tools/execute-sql";
+
+let passed = 0;
+let failed = 0;
+function test(name: string, fn: () => void) {
+  try {
+    fn();
+    passed++;
+    console.log(`  ✓ ${name}`);
+  } catch (e) {
+    failed++;
+    console.error(`  ✗ ${name}\n    ${(e as Error).message}`);
+  }
+}
+
+/* ================================================================ 掩码 */
+
+console.log("\n[maskLiteralText · 字面量掩码]");
+
+test("字符串里的 LIMIT 被抹掉，长度与下标不变", () => {
+  const sql = "SELECT 'LIMIT 5' AS note";
+  const masked = maskLiteralText(sql, "postgres");
+  assert.equal(masked.length, sql.length);
+  assert.equal(masked.includes("LIMIT"), false);
+});
+
+test("引号标识符里的 LIMIT 也被抹掉（\"LIMIT\" 不是关键字）", () => {
+  const masked = maskLiteralText('SELECT "LIMIT" FROM t', "postgres");
+  assert.equal(masked.includes("LIMIT"), false);
+});
+
+test("MySQL 的 \\( 反斜杠转义不会让掩码提前结束", () => {
+  const masked = maskLiteralText("SELECT 'a\\' LIMIT 9' , b FROM t", "mysql");
+  assert.equal(masked.includes("LIMIT"), false);
+});
+
+test("行内注释里的 LIMIT 被抹掉", () => {
+  const masked = maskLiteralText("SELECT 1 -- LIMIT 7\nFROM t LIMIT 3", "postgres");
+  assert.equal(masked.indexOf("LIMIT 7"), -1);
+  assert.notEqual(masked.indexOf("LIMIT 3"), -1);
+});
+
+/* ================================================================ 顶层 LIMIT */
+
+console.log("\n[findTopLevelLimit · 只认顶层]");
+
+test("顶层 LIMIT 被找到", () => {
+  const hit = findTopLevelLimit("SELECT a FROM t\nLIMIT 1000", "postgres");
+  assert.ok(hit);
+  assert.equal(hit!.value, 1000);
+});
+
+test("子查询里的 LIMIT 不算（深度 > 0）", () => {
+  const hit = findTopLevelLimit("SELECT * FROM t WHERE id IN (SELECT id FROM u LIMIT 5)", "postgres");
+  assert.equal(hit, null);
+});
+
+test("子查询 + 顶层 LIMIT 同时存在时只认顶层", () => {
+  const sql = "SELECT * FROM (SELECT * FROM u LIMIT 5) x LIMIT 1000";
+  const hit = findTopLevelLimit(sql, "postgres");
+  assert.equal(hit!.value, 1000);
+});
+
+test("`unlimited` 这类标识符不会被当成 LIMIT", () => {
+  assert.equal(findTopLevelLimit("SELECT limited AS unlimited FROM t", "postgres"), null);
+});
+
+test("OFFSET 能被识别（LIMIT n OFFSET m 与 MySQL 的 LIMIT m, n）", () => {
+  assert.equal(hasTopLevelOffset("SELECT a FROM t LIMIT 1000 OFFSET 20", "postgres"), true);
+  assert.equal(hasTopLevelOffset("SELECT a FROM t LIMIT 20, 1000", "mysql"), true);
+  assert.equal(hasTopLevelOffset("SELECT a FROM t LIMIT 1000", "postgres"), false);
+});
+
+/* ================================================================ 生成导出 SQL */
+
+console.log("\n[buildExportSql · 导出 SQL]");
+
+test("探针 LIMIT（== maxRows）换成导出上限", () => {
+  const out = buildExportSql("SELECT a, b FROM t LIMIT 1000", "postgres", EXPORT_MAX_ROWS, 1000);
+  assert.match(out, new RegExp(`LIMIT ${EXPORT_MAX_ROWS}$`));
+  assert.doesNotMatch(out, /LIMIT 1000/);
+});
+
+test("模型自己写的更小 LIMIT 不动（那是明确意图）", () => {
+  const out = buildExportSql("SELECT a FROM t LIMIT 20", "postgres", EXPORT_MAX_ROWS, 1000);
+  assert.match(out, /LIMIT 20$/);
+});
+
+test("子查询里的 LIMIT 不被替换（换了就是另一份数据）", () => {
+  const sql = "SELECT * FROM t WHERE id IN (\n  SELECT id FROM u LIMIT 5\n) d\nLIMIT 1000";
+  const out = buildExportSql(sql, "postgres", EXPORT_MAX_ROWS, 1000);
+  assert.match(out, /SELECT id FROM u LIMIT 5/);
+  assert.match(out, new RegExp(`LIMIT ${EXPORT_MAX_ROWS}$`));
+});
+
+test("带 OFFSET 的 SQL 原样保留（改了起点就不是同一份结果）", () => {
+  const sql = "SELECT a FROM t LIMIT 1000 OFFSET 3000";
+  assert.equal(buildExportSql(sql, "postgres", EXPORT_MAX_ROWS, 1000), sql);
+});
+
+test("没有 LIMIT 时整体包一层，保证有确定的界", () => {
+  const out = buildExportSql("SELECT a FROM t", "clickhouse", EXPORT_MAX_ROWS, 1000);
+  assert.match(out, /^SELECT \* FROM \(/);
+  assert.match(out, new RegExp(`LIMIT ${EXPORT_MAX_ROWS}$`));
+});
+
+test("末尾分号被去掉（包一层时不能有分号）", () => {
+  const out = buildExportSql("SELECT a FROM t;", "postgres", EXPORT_MAX_ROWS, 1000);
+  assert.doesNotMatch(out, /;/);
+});
+
+test("中文 SQL（ClickHouse）的探针替换同样生效", () => {
+  const sql = 'SELECT info_time AS "时点", avg(price) AS "均价"\nFROM pd_shanxi.t\nGROUP BY info_time\nLIMIT 1000';
+  const out = buildExportSql(sql, "clickhouse", EXPORT_MAX_ROWS, 1000);
+  assert.match(out, new RegExp(`LIMIT ${EXPORT_MAX_ROWS}$`));
+});
+
+/* ================================================================ 聚合识别 */
+
+console.log("\n[looksAggregated · 聚合口径识别]");
+
+test("GROUP BY 被判为聚合", () => {
+  assert.equal(looksAggregated("SELECT m, count(*) FROM t GROUP BY m", "postgres"), true);
+});
+
+test("无 GROUP BY 的聚合函数也判为聚合", () => {
+  assert.equal(looksAggregated("SELECT sum(amount) FROM t", "postgres"), true);
+  assert.equal(looksAggregated("SELECT avgIf(price, market='日前') FROM t", "clickhouse"), true);
+});
+
+test("明细查询不被误判", () => {
+  assert.equal(looksAggregated("SELECT id, amount, created_at FROM t WHERE d BETWEEN '2022-01-01' AND '2025-01-01'", "postgres"), false);
+});
+
+test("字符串里的 count( 不算聚合", () => {
+  assert.equal(looksAggregated("SELECT note FROM t WHERE note = 'count(x)'", "postgres"), false);
+});
+
+/* ================================================================ CSV */
+
+console.log("\n[csvEscape · CSV 编码]");
+
+test("null → 空串；数值不加引号；布尔转文本", () => {
+  assert.equal(csvEscape(null), "");
+  assert.equal(csvEscape(undefined), "");
+  assert.equal(csvEscape(1.5), "1.5");
+  assert.equal(csvEscape(true), "true");
+});
+
+test("含逗号 / 引号 / 换行的值整体加引号并转义", () => {
+  assert.equal(csvEscape("a,b"), '"a,b"');
+  assert.equal(csvEscape('say "hi"'), '"say ""hi"""');
+  assert.equal(csvEscape("l1\nl2"), '"l1\nl2"');
+});
+
+test("公式注入被前置单引号（Excel / WPS 不再执行）", () => {
+  assert.equal(csvEscape("=HYPERLINK(\"http://x\",\"a\")"), `"'=HYPERLINK(""http://x"",""a"")"`);
+  assert.equal(csvEscape("+1"), "'+1");
+  assert.equal(csvEscape("-2"), "'-2");
+  assert.equal(csvEscape("@SUM(A1)"), "'@SUM(A1)");
+});
+
+test("负数（number 类型）不受公式注入影响", () => {
+  assert.equal(csvEscape(-12.5), "-12.5");
+});
+
+test("NaN / Infinity 不输出裸 token", () => {
+  assert.equal(csvEscape(Number.NaN), '"NaN"');
+});
+
+test("对象列序列化成 JSON", () => {
+  assert.equal(csvEscape({ a: 1 }), '"{""a"":1}"');
+});
+
+console.log("\n[csvHeader / csvChunk]");
+
+test("表头与数据行使用同一套转义", () => {
+  const cols = [{ name: "时点" }, { name: "a,b" }];
+  assert.equal(csvHeader(cols), '时点,"a,b"\r\n');
+});
+
+test("按列名取值，不依赖对象键顺序", () => {
+  const cols = [{ name: "x" }, { name: "y" }];
+  const out = csvChunk(cols, [{ y: 2, x: 1 }]);
+  assert.equal(out, "1,2\r\n");
+});
+
+test("缺列的值写成空单元格", () => {
+  const out = csvChunk([{ name: "a" }, { name: "b" }], [{ a: 1 }]);
+  assert.equal(out, "1,\r\n");
+});
+
+/* ================================================================ 文件名 */
+
+console.log("\n[exportFilename · 文件名]");
+
+test("中文标签保留，非法字符去掉", () => {
+  const name = exportFilename("2022-2025 出清电价/明细", "run_abc123def4", "csv", new Date("2026-03-04T05:06:00"));
+  assert.match(name, /^2022-2025 出清电价明细-run_abc123def4-20260304-0506\.csv$/);
+});
+
+test("空标签回退到 runId", () => {
+  assert.match(sanitizeFilename(""), /^$/);
+  const name = exportFilename("", "run_abc123def4", "csv", new Date("2026-03-04T05:06:00"));
+  assert.match(name, /^run_abc123def4-run_abc123def4-/);
+});
+
+/* ================================================================ 工具契约 */
+
+console.log("\n[工具契约 · export_data / execute_sql]");
+
+test("export_data 只收 runId + label（不收 SQL）", () => {
+  assert.equal(exportDataInput.safeParse({ runId: "run_abc123def4" }).success, true);
+  assert.equal(exportDataInput.safeParse({ runId: "run_abc123def4", sql: "SELECT 1" }).success, false);
+  assert.equal(exportDataInput.safeParse({ sql: "SELECT 1" }).success, false);
+});
+
+test("execute_sql 的 purpose 只能是 preview / export", () => {
+  assert.equal(executeSqlInput.safeParse({ datasourceId: "d", sql: "SELECT 1", purpose: "export" }).success, true);
+  assert.equal(executeSqlInput.safeParse({ datasourceId: "d", sql: "SELECT 1", purpose: "download" }).success, false);
+  // 不传时默认 preview（老调用方不受影响）
+  const parsed = executeSqlInput.parse({ datasourceId: "d", sql: "SELECT 1" });
+  assert.equal(parsed.purpose, "preview");
+});
+
+console.log(`\n${failed === 0 ? "全部通过" : "有失败"}：${passed} passed, ${failed} failed`);
+if (failed > 0) process.exit(1);

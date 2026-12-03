@@ -204,12 +204,23 @@ export function guardSql(rawSql: string, dialect: Dialect, scope: GuardScope, ma
    * 自动补 LIMIT。
    * AST 可用时看**顶层** limit 节点：正则会被子查询里的 `LIMIT` 骗过去，
    * 于是外层全表扫描却不追加 LIMIT —— 这正是原来最危险的一类漏判。
+   *
+   * ## 为什么补的是 maxRows + 1 而不是 maxRows（多取一行的探针）
+   *
+   * `execute_sql` 的约定是：驱动取 `maxRows + 1` 行，多出来的那一行说明「原库还有更多」，
+   * 据此把 `isComplete` 置 false。如果这里补的 LIMIT 恰好等于 maxRows，
+   * 驱动**永远拿不到第 maxRows + 1 行**，于是 `isComplete` 恒为 true ——
+   * 实测：99 万行的表被自动补 `LIMIT 1000` 后报告「已取全」，`TRUNCATED_SOURCE` 语义护栏、
+   * 结果卡片的「已截断」、导出的「实际行数更多」提示全部失效。
+   *
+   * 所以平台自己补的探针必须是 `maxRows + 1`：多取的那一行由 `execute_sql` 丢掉并置 `isComplete=false`。
+   * 模型/用户**显式写的** LIMIT 不受影响（那是明确意图，不是探测）。
    */
   const hasLimit = ast ? ast.hasLimit : /\blimit\s+\d+/i.test(bare);
   if (!hasLimit) {
-    const dialectLimit = dialect === "clickhouse" ? `LIMIT ${maxRows}` : `LIMIT ${maxRows}`;
+    const dialectLimit = dialect === "clickhouse" ? `LIMIT ${maxRows + 1}` : `LIMIT ${maxRows + 1}`;
     sql = `${sql}\n${dialectLimit}`;
-    warnings.push(`已自动追加 ${dialectLimit} 防止结果过大`);
+    warnings.push(`已自动追加 ${dialectLimit}（探测用：多取 1 行判断原库是否还有更多）防止结果过大`);
   }
   return { ok: true, sql, warnings };
 }

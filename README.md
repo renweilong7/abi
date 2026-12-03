@@ -118,6 +118,20 @@ npm run db:workspace        # 会生成两个低权限账号的密码并只打�
 清理：过期表由 `execute_sql` 里顺手的 lazy GC 与 `POST /api/cron/gc`（需 `settings:write`）清理；
 每用户最多并存 200 张，超出时淘汰该用户最旧的（不拒服务）。
 
+### 导出数据
+
+`execute_sql` 单次只返回 1000 行（给模型看的窗口）。用户要「导出 / 下载 / 全部明细」时：
+
+- Agent 侧：`execute_sql(purpose="export")` 登记导出口径 → `export_data(runId)` 返回下载地址；
+- 前端：结果集卡片上的「导出 CSV」按钮；
+- 接口：`GET /api/query-runs/<runId>/export`（流式 CSV）、`GET .../export/preview`（下载前提示）。
+
+导出**不从结果缓存读**，而是回到源库**流式重放** `query_runs.export_sql` 那一版已校验 SQL
+（行级过滤 / 脱敏 / 默认筛选都在文本里），所以：
+- 单次上限 20 万行，超过时文件末尾有 `__ABI_EXPORT_LIMIT_REACHED__`，文件不完整时有 `# __ABI_EXPORT_INCOMPLETE__`；
+- 中途失败 / 取消不会把源库连接池（每源 4 条）拖死；
+- 导出是「数据离开平台」，会写审计（`data_export`），权限位是 `data:export`（与 `ask:use` 任一即可）。
+
 > **已知限制**：`postgres` / `template1` 之外的其它库未做 CONNECT 收权。若你的 PG 实例上还有别的库，
 > 建议对它们执行 `REVOKE CONNECT ON DATABASE <db> FROM PUBLIC`，避免 runner 连过去读 `pg_catalog`。
 

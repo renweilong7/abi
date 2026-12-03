@@ -194,8 +194,17 @@ run_cache."run_a8f3c1k9p2" → 兼容写法（理解为内部真实表名）
 ⑥    defaultFilters（同 ④）
 ⑥.5  workspace 语义护栏                      ← 新增：TRUNCATED_SOURCE / MASKED_KEY_JOIN / CROSS_SOURCE_REF
 ⑥.6  结果表列清单改写                        ← 新增：workspace 模式下 `SELECT *` → 显式列清单（防 `_abi_*` 泄漏）
+⑥.7  导出快照：export_sql                    ← 新增：④⑤⑥ 之后、把探针 LIMIT 换成导出上限那一版 SQL 存进台账
 ⑦    执行 → 落盘（物理源：驱动取数后批量写；workspace：runner 取数后批量写）
 ```
+
+**⑥.7 导出快照**（`server/export/sql.ts` 的 `buildExportSql`）：
+`query_runs.export_sql` 保存的是**安全决策已经写在文本里**的那一版 SQL（行级过滤 / 列级脱敏 /
+表级默认筛选全部已注入）。导出时只做一件事：把探针 LIMIT 换成导出上限（20 万行），
+然后在源库上**流式重放** —— 因此导出不是第二条权限链，也不会把 1000 行上限带出去。
+
+探针 LIMIT 的约定有一个历史坑：`guardSql` 补的必须是 `maxRows + 1`（不是 `maxRows`）。
+补 `maxRows` 时驱动永远拿不到第 `maxRows + 1` 行，`isComplete` 恒为 true，导出也会误以为「已经取全」。
 
 **关键约束**：②.5 的产物是 `run_cache."<runId>"`（带 schema 的裸表）——
 后续 ③④⑤⑥ 全部按「物理表」路径走一遍，只是它们**在白名单里天然不存在**，所以：

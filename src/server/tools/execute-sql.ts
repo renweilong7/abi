@@ -63,6 +63,7 @@ import {
 import { workspaceStatus } from "@/server/workspace/pool";
 import { typeNameFromCode } from "@/server/workspace/types";
 import { RESULT_TTL_SECONDS, registerRunRow } from "./result-runs";
+import { EXPORT_MAX_ROWS, buildExportSql, looksAggregated } from "@/server/export/sql";
 
 export const executeSqlInput = z.object({
   datasourceId: z.string().describe("数据源 ID；对已有结果做二次计算时填 'workspace'"),
@@ -83,6 +84,16 @@ export const executeSqlInput = z.object({
     .boolean()
     .optional()
     .describe("为 true 时只跑改写 + EXPLAIN：返回改写后的 SQL 与估算扫描行数/计划，不拉取任何数据（默认 false）"),
+  purpose: z
+    .enum(["preview", "export"])
+    .default("preview")
+    .describe(
+      "本次查询的目的。默认 preview（看看结果 / 出结论）。" +
+        "用户要「导出 / 下载 / 全部明细 / 完整数据」时填 export：" +
+        "此时 SQL 必须是明细查询（不要 GROUP BY 聚合），时间范围按用户说的完整写全，不要自己缩成单日或抽样，" +
+        "也不要自己 LIMIT 截断 —— 下一次调用 export_data 就能把这条查询的全量（不受 1000 行限制）导出成文件。" +
+        "本工具本身在两种目的下都只返回前 maxRows 行，export 只是把这版 SQL 记为「可导出」。",
+    ),
   label: z.string().max(128).optional().describe("可选：简短标注本次查询目的，便于 list_query_runs 快速辨认"),
 }).strict();
 
@@ -153,6 +164,20 @@ export type ExecuteSqlOutput = {
     plan: string;
     error?: string;
   };
+  /**
+   * 这条结果能否导出成文件（不受 1000 行限制）。
+   *
+   * true 时下一步调 `export_data(runId)` 即可把**同一条查询的全量**导出。
+   * 不能导出的情况：结果来自中间结果的二次计算、或 SQL 无法确定导出边界 —— 见 `exportHint`。
+   */
+  exportable?: boolean;
+  /**
+   * 是否可按**逐行明细**导出（purpose=export 且 SQL 不含聚合）。
+   * false 但 `exportable=true` 时，导出的仍是聚合结果 —— 提醒用户「这是汇总结论」。
+   */
+  exportReady?: boolean;
+  /** 导出的一句话说明（模型可以直接转述给用户） */
+  exportHint?: string;
 };
 
 export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Promise<ExecuteSqlOutput> {
@@ -160,6 +185,8 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
   /** 内联预览行数：zod 已给默认值 20；落盘失败时忽略它（那时全量返回是唯一的数据来源） */
   const previewRows = Math.min(input.previewRows ?? 20, 100);
   const startedAt = Date.now();
+  /** 本次查询的目的：`export` 表示「用户要导出全量」，见下方 `exportCapable` 的说明 */
+  const purpose = input.purpose ?? "preview";
 
   /* ================================================================ 第 0 步：分流 */
   const isWorkspace = input.datasourceId === WORKSPACE_DATASOURCE;
@@ -374,6 +401,56 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
     ]);
   }
 
+  /* ================================================================ ⑥.7 导出快照
+   *
+   * **这里就是「导出用的那一版 SQL」**：④⑤⑥ 全部走完（行级过滤、列级脱敏、表级默认筛选都已在 SQL 文本里），
+   * 而 ③ 的探针 LIMIT（1000）也已经在文本里 —— 导出侧只需把那个 LIMIT 换成导出上限就能流式重跑。
+   *
+   * 为什么不让导出侧拿 inputSql 重跑：那样等于把 ①~⑥ 整条改写链在导出路径上再实现一遍，
+   * 任何一处不一致都是越权 / 脱敏失效。这里存下**已经决策完的文本**，导出只做一件事：换 LIMIT。
+   *
+   * 不导出的三种情况（`exportCapable=false`）：
+   *   - 结果来自对中间结果的二次计算（workspace）：`abi://` 引用无法在导出侧复原
+   *   - dryRun：根本没执行，也就没有可导出的结果
+   *   - SQL 里没有顶层 LIMIT 且不是 export 目的（极少见；导出侧会整体包一层兜底）
+   */
+  const isAggregateQuery = looksAggregated(sql, dialect);
+  /**
+   * 导出 SQL = 把探针 LIMIT（`maxRows`）换成导出上限。之所以现在就换好存下来，
+   * 是为了让导出侧「拿到的文本就是要执行的文本」—— 它不需要再理解任何改写逻辑。
+   */
+  /**
+   * 探针值 = `maxRows + 1`（`guardSql` 自动追加的那个数，见 guard.ts 的说明）。
+   * 导出时把它换成导出上限；模型自己写的 LIMIT 不受影响。
+   */
+  const exportSqlText = isWorkspace ? "" : buildExportSql(sql, dialect, EXPORT_MAX_ROWS, maxRows + 1);
+  const exportCapable = !isWorkspace && exportSqlText !== "";
+  /**
+   * 「可当**明细**导出」：用户明确要导出（purpose=export）且 SQL 不是聚合。
+   * 聚合结果**照样允许导出**（用户可能就是要汇总表），只是标记出来，
+   * 让前台与 export_data 能说清楚「这是汇总结论，不是逐行明细」。
+   */
+  const exportReady =
+    exportCapable && purpose === "export" && !isAggregateQuery && !isWorkspace;
+
+  if (purpose === "export") {
+    /**
+     * 导出目的的引导性提醒（不拦截）：这三条是模型最容易犯、且结果**看起来正常**的错误。
+     */
+    if (!exportCapable) {
+      warnings.push(
+        "本次结果来自对中间结果的二次计算，不能导出（导出只支持直接查物理数据源的 SQL）；要导出请回原库用一条 SQL 直接查",
+      );
+    } else if (isAggregateQuery) {
+      warnings.push(
+        "本次是聚合查询（含 GROUP BY 或聚合函数）：导出会得到汇总结论，不是逐行明细；用户要明细请去掉聚合再来",
+      );
+    }
+    if (exportCapable && exportSqlText.length >= 19_500) {
+      warnings.push("SQL 过长，导出时会被截断保存，可能无法导出；建议缩短 SQL");
+    }
+  }
+
   /* ================================================================ ⑥.5 语义护栏
    *
    * 引用中间结果时，有两类错误是「SQL 语法完全正确、结果却一定错」的：
@@ -549,6 +626,8 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
       durationMs,
       sourceRunIds: rewrites.resolvedRefs ?? [],
       contextUsed: { origin: ctx.origin, rewrites },
+      exportSql: exportSqlText,
+      exportReady,
     });
 
     /**
@@ -556,11 +635,17 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
      *   - 落盘成功：只内联 previewRows 行，其余用 abi:// 在 workspace 里再查（数据在 PG 里，不占上下文）
      *   - 落盘失败：**全部返回** —— 结果表没落成，再截断就是白丢数据
      */
-    const inline = cached ? rows.slice(0, previewRows) : rows;
+    /**
+     * 内联行数上限（硬约束）：**任何情况下都不超过 `previewRows`**。
+     *
+     * 原来落盘失败时 `inline = rows`（最多 1000 行全塞进上下文）。一次 30 列 × 1000 行 ≈ 数 MB JSON，
+     * 足以撑爆模型上下文与 MCP 客户端的消息上限 —— 而落盘失败恰恰是工作区异常时最容易发生的。
+     * 落盘失败时给「行数 + 前 previewRows 行 + 明确提示」，比塞满更有用：用户还能用导出拿到全量。
+     */
+    const inline = rows.slice(0, previewRows);
 
     /**
      * profile **只在看不全时生成**：全部行已经内联时，再给一份统计只是重复信息。
-     * 落盘失败时 rows 是全量的，同样不需要。
      */
     const profile =
       cached && rows.length > previewRows
@@ -587,6 +672,9 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
       executedSql: sql,
       warnings,
       joinChecks: joinCheck.checks,
+      exportable: exportCapable,
+      exportReady,
+      exportHint: describeExportHint({ exportCapable, exportReady, purpose, isAggregateQuery }),
     };
   } catch (e) {
     const ranked = rankError((e as Error).message ?? "执行失败");
@@ -793,6 +881,31 @@ export function extractEstimatedRows(plan: string): number | undefined {
   return Math.max(...nums);
 }
 
+/**
+ * 给模型的一句话说明：这条结果能不能导出、能导出什么。
+ *
+ * 刻意返回**提示文本**而不是让模型自己从 exportable/exportReady 推：
+ * 这正是第 3 轮那个会话出事的地方（模型看到 1000 行限制就自己拆成单日示例），
+ * 把「你可以导出全量」明明白白写在返回值里，模型才不会把导出当成做不到的事。
+ */
+function describeExportHint(args: {
+  exportCapable: boolean;
+  exportReady: boolean;
+  purpose: "preview" | "export";
+  isAggregateQuery: boolean;
+}): string {
+  if (!args.exportCapable) {
+    return "本结果不能导出（来自中间结果的二次计算）；要导出请回原物理数据源用一条 SQL 直接查，再调 export_data";
+  }
+  if (args.isAggregateQuery) {
+    return "本结果是聚合/汇总口径：export_data 会导出这份汇总结论（行数不多）。用户要的是逐行明细时，去掉 GROUP BY 重新 execute_sql(purpose=\"export\") 再导出";
+  }
+  if (args.purpose === "export") {
+    return "已按导出口径记录。调 export_data(runId) 即可把这条查询的全量导出成文件（不受 1000 行限制）；不要自己分批拉取";
+  }
+  return "本结果可导出全量。用户要导出/下载/完整明细时，调 export_data(runId) 即可（不受 1000 行限制）；若这次 SQL 是抽样或聚合，先按明细重跑一次 purpose=\"export\"";
+}
+
 /** 可修复错误给模型的改法提示 */
 function buildFixHints(ranked: RankedError): string[] {
   return [
@@ -844,7 +957,12 @@ export const executeSqlTool = {
     "数值列 min-max、小基数文本列 top3），这是判断结果形状、质量与取值范围的主要依据。" +
     "要看具体明细或对全部数据再计算，用 datasourceId='workspace' + `FROM abi://<runId>` 再查一次" +
     "（结果已持久化，数据不用搬进上下文；要看前 N 条请在 SQL 里写 ORDER BY）。" +
-    "单次最多 1000 行（maxRows 上限 1000）；要看更多明细，回原库用确定性 ORDER BY + LIMIT/OFFSET 分页，不要试图调大 maxRows。" +
+    "**本工具单次最多返回 1000 行**（maxRows 上限 1000，这是给模型看的窗口，不是数据上限）。" +
+    "用户要「导出 / 下载 / 全部明细 / 完整数据」时，**不要自己分批拉取、不要缩成单日或抽样示例**：" +
+    "把 SQL 写成明细口径（不要 GROUP BY 聚合、时间范围按用户说的写全），传 purpose='export' 执行一次，" +
+    "再调 export_data(runId) 就能把这条查询的全量（几十万行也可以）导出成文件交给用户。" +
+    "返回里的 exportable / exportHint 说明这条结果能否导出、能导出什么，按它决定下一步。" +
+    "要对全部数据做二次计算，用 datasourceId='workspace' + `FROM abi://<runId>`（不要为了多看几行重跑）。" +
     "执行失败会返回 error.code + verdict=FIXABLE/UNFIXABLE 与修复提示：FIXABLE 请修正 SQL 后重新调用本工具，UNFIXABLE 要换思路。" +
     "warnings 里可能包含 JOIN 治理校验结论（与治理配置的连接键不同、或没有治理关联），那是事实提示，不是报错。" +
     "dryRun=true 时只跑改写与 EXPLAIN（不拉数据、不落盘）。",

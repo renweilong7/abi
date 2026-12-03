@@ -74,6 +74,7 @@ const EXPECTED_TOOLS = [
   "get_table_detail",
   "get_table_relations",
   "execute_sql",
+  "export_data",
   "list_query_runs",
 ];
 
@@ -81,7 +82,7 @@ const EXPECTED_TOOLS = [
 
 console.log("\n[工具注册器]");
 
-await test("8 个工具全部注册，名称与设计文档一致", () => {
+await test("9 个工具全部注册，名称与设计文档一致", () => {
   assert.deepEqual(toolNames().sort(), [...EXPECTED_TOOLS].sort());
 });
 
@@ -183,11 +184,12 @@ await test("闸门拒绝 DDL / 多语句 / 系统库", () => {
   assert.equal(guardSql("SELECT * FROM pg_catalog.pg_tables", "postgres", { allowedTables: allowed }).ok, false);
 });
 
-await test("闸门自动补 LIMIT 且尊重已有 LIMIT", () => {
+await test("闸门自动补 LIMIT（探针 = maxRows + 1）且尊重已有 LIMIT", () => {
   const allowed = [{ schema: "main", name: "t" }];
   const r1 = guardSql("SELECT * FROM t", "sqlite", { allowedTables: allowed }, 200);
   assert.equal(r1.ok, true);
-  if (r1.ok) assert.match(r1.sql, /LIMIT 200$/);
+  // 补的是 maxRows + 1：多取的一行让 execute_sql 能判定「原库还有更多」（见 guard.ts 注释）
+  if (r1.ok) assert.match(r1.sql, /LIMIT 201$/);
   const r2 = guardSql("SELECT * FROM t LIMIT 7", "sqlite", { allowedTables: allowed }, 200);
   assert.equal(r2.ok, true);
   if (r2.ok) assert.doesNotMatch(r2.sql, /LIMIT 200/);

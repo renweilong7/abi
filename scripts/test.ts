@@ -61,7 +61,7 @@ test("拒绝系统库", () => {
   const r = guardSql("SELECT * FROM system.tables", "clickhouse", { allowedTables: allowed });
   assert.equal(r.ok, false);
 });
-test("允许 WITH 子句并自动补 LIMIT", () => {
+test("允许 WITH 子句并自动补探针 LIMIT（= maxRows + 1）", () => {
   const r = guardSql(
     "WITH t AS (SELECT customer_id, amount FROM fact_orders) SELECT customer_id, SUM(amount) FROM t GROUP BY customer_id",
     "sqlite",
@@ -69,7 +69,8 @@ test("允许 WITH 子句并自动补 LIMIT", () => {
     50,
   );
   assert.equal(r.ok, true);
-  if (r.ok) assert.match(r.sql, /LIMIT 50$/);
+  // 补 maxRows + 1：多取的一行让 execute_sql 能判定「原库还有更多」（见 guard.ts 注释）
+  if (r.ok) assert.match(r.sql, /LIMIT 51$/);
 });
 test("已有 LIMIT 时不重复追加", () => {
   const r = guardSql("SELECT order_id FROM fact_orders LIMIT 5", "sqlite", { allowedTables: allowed });

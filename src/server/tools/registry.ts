@@ -37,6 +37,10 @@ function summarize(result: ToolResult<unknown>): string {
   if (typeof (d as { status?: string }).status === "string") bits.push(`status=${(d as { status: string }).status}`);
   if (typeof (d as { totalRows?: number }).totalRows === "number") bits.push(`${(d as { totalRows: number }).totalRows} 行`);
   if (typeof (d as { feasible?: boolean }).feasible === "boolean") bits.push((d as { feasible: boolean }).feasible ? "路径可行" : "路径不可行");
+  if (typeof (d as { downloadUrl?: string }).downloadUrl === "string") {
+    const r = d as { runId?: string; knownRows?: number };
+    bits.push(`导出 ${r.runId ?? ""} 已知 ${r.knownRows ?? 0} 行`);
+  }
   return bits.join("，") || "ok";
 }
 
@@ -117,6 +121,7 @@ import { getTableDetailTool } from "./get-table-detail";
 import { getTableRelationsTool } from "./get-table-relations";
 import { executeSqlTool } from "./execute-sql";
 import { listQueryRunsTool } from "./list-query-runs";
+import { exportDataTool } from "./export-data";
 
 /**
  * 全部工具（顺序只影响 tools/list 的展示顺序：先概览、再探查、最后执行）。
@@ -134,6 +139,7 @@ export const ALL_TOOLS: ToolDef<any, any>[] = [
   getTableDetailTool,
   getTableRelationsTool,
   executeSqlTool,
+  exportDataTool,
   listQueryRunsTool,
 ];
 

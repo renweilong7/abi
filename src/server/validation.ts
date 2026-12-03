@@ -11,6 +11,7 @@ export const PERMISSIONS = {
   "quality:read": "查看质量规则与结果",
   "quality:write": "维护质量规则并执行",
   "ask:use": "使用智能问数",
+  "data:export": "导出数据（把查询结果下载成文件）",
   "user:read": "查看用户与角色",
   "user:write": "维护用户、角色、授权与数据范围",
   "model:write": "维护大模型配置",

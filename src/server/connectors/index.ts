@@ -74,6 +74,27 @@ export type QueryResult = {
 
 export type Dialect = "clickhouse" | "mysql" | "postgres" | "sqlite";
 
+/**
+ * 底层连接句柄：只给**导出**用（`server/export/stream.ts`）。
+ *
+ * 为什么需要它：`execute(sql, { maxRows })` 的契约是「把结果读回内存后截断」，
+ * 而导出必须**边读边发**（10 万行不能一次性进内存）。PG 要用服务端游标、
+ * MySQL 要用连接级 stream —— 这两个能力只能从底层连接上拿。
+ *
+ * **必须复用这里已有的连接池**，不能在导出层另开连接：数据源池都是 `max: 4`，
+ * 另开一条不受管的连接会让并发上限失效。
+ */
+export type DriverHandle = {
+  /** PostgreSQL：源库连接池（`pg.Pool`） */
+  pgPool?: unknown;
+  /** MySQL：源库连接池（`mysql2/promise` Pool） */
+  mysqlPool?: unknown;
+  /** ClickHouse：逐块返回原始响应的查询（`JSONEachRow`） */
+  clickhouseQuery?: (sql: string, signal: AbortSignal | undefined) => Promise<AsyncIterable<Uint8Array>>;
+  /** SQLite：libSQL 客户端 */
+  sqliteClient?: unknown;
+};
+
 export type Driver = {
   type: SourceType;
   dialect: Dialect;
@@ -81,6 +102,11 @@ export type Driver = {
   /** 读取表结构；传入 library 时只扫描该库（ClickHouse/MySQL）或该 schema（PG） */
   introspect(options?: { library?: string }): Promise<TableMeta[]>;
   execute(sql: string, opts?: { timeoutMs?: number; maxRows?: number }): Promise<QueryResult>;
+  /**
+   * 导出用的底层句柄（可选：只有支持的方言才有）。
+   * 不给 `execute` 加流式参数，是因为那样会让「一次读回内存」的既有契约变得含糊。
+   */
+  exportHandle?: DriverHandle;
   close(): void;
 };
 
@@ -208,9 +234,30 @@ async function clickhouseDriver(cfg: ConnectionConfig): Promise<Driver> {
     const rs = await client.query({ query: sql, format: "JSONEachRow" });
     return (await rs.json()) as Record<string, unknown>[];
   };
+  /**
+   * 导出用的流式查询：`/settings` 与 `execute` 同口径（只读 + 超时），
+   * 但多给一个 `max_result_rows = 0`（不截断）与 `output_format_json_quote_64bit_integers = 1`
+   * （大整数保持精度）。取消由 signal 交给 HTTP 层。
+   */
+  const stream = async (sql: string, signal: AbortSignal | undefined) => {
+    const rs = await client.query({
+      query: sql,
+      format: "JSONEachRow",
+      abort_signal: signal,
+      clickhouse_settings: chSettings({
+        readonly: 1,
+        max_execution_time: 120,
+        max_result_rows: 0,
+        result_overflow_mode: "break",
+        output_format_json_quote_64bit_integers: 1,
+      }),
+    });
+    return rs.stream() as AsyncIterable<Uint8Array>;
+  };
   return {
     type: "clickhouse",
     dialect: "clickhouse",
+    exportHandle: { clickhouseQuery: stream },
     async test() {
       const start = Date.now();
       try {
@@ -298,6 +345,12 @@ async function clickhouseDriver(cfg: ConnectionConfig): Promise<Driver> {
 async function mysqlDriver(cfg: ConnectionConfig): Promise<Driver> {
   const mysql = (await import("mysql2/promise")).default;
   const pool = mysql.createPool({
+    /**
+     * **导出必须走连接级 stream**（`export/stream.ts` 的 `streamMysql`），
+     * 而 mysql2 默认会把结果集整包收在连接的内存缓冲里（收完才发 `end`）。
+     * 这里放开逐行派发：不加的话，导出 20 万行时内存峰值仍等于全量。
+     */
+    rowsAsArray: false,
     host: cfg.host,
     port: Number(cfg.port) || 3306,
     database: cfg.database || undefined,
@@ -314,6 +367,8 @@ async function mysqlDriver(cfg: ConnectionConfig): Promise<Driver> {
   return {
     type: "mysql",
     dialect: "mysql",
+    // 导出：`getConnection().query()` 才能拿到可 stream 的结果对象（见 export/stream.ts 的说明）
+    exportHandle: { mysqlPool: pool },
     async test() {
       const start = Date.now();
       try {
@@ -456,6 +511,8 @@ async function postgresDriver(cfg: ConnectionConfig): Promise<Driver> {
   const driver: Driver = {
     type: "postgresql",
     dialect: "postgres",
+    // 导出：服务端游标（pg-cursor）要在这条池子连接上开
+    exportHandle: { pgPool: pool },
     async test() {
       const start = Date.now();
       try {
@@ -636,6 +693,7 @@ async function sqliteDriver(cfg: ConnectionConfig): Promise<Driver> {
   return {
     type: "sqlite",
     dialect: "sqlite",
+    exportHandle: { sqliteClient: client },
     async test() {
       const start = Date.now();
       try {

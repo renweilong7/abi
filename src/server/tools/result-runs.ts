@@ -38,6 +38,13 @@ export type RunRow = {
   durationMs: number;
   sourceRunIds: string[];
   contextUsed: unknown;
+  /**
+   * 导出用的 SQL（④⑤⑥ 之后、补探针 LIMIT 之前）。空串 = 不可导出。
+   * 见 `execute-sql.ts` 里 `buildExportSql` 的调用点与 `export/sql.ts` 的说明。
+   */
+  exportSql?: string;
+  /** 是否可当明细导出（purpose=export 且不含 GROUP BY） */
+  exportReady?: boolean;
 };
 
 /**
@@ -72,6 +79,9 @@ export async function registerRunRow(row: RunRow): Promise<void> {
     cacheActive: row.cacheActive ? 1 : 0,
     expiresAt: row.cacheActive ? Math.floor(Date.now() / 1000) + RESULT_TTL_SECONDS : 0,
     scopeKey: row.scopeKey ?? "",
+    // 超长 SQL 截断：与 guarded_sql 同口径（导出只用到外层 LIMIT 改写，2 万字足够表达任何真实查询）
+    exportSql: (row.exportSql ?? "").slice(0, 20000),
+    exportReady: row.exportReady ? 1 : 0,
   });
 }
 
@@ -92,6 +102,10 @@ export type RunMeta = {
   sourceRunIds: string[];
   expiresAt: number;
   createdAt: number;
+  /** 导出用的 SQL（空串 = 不可导出，见 execute-sql.ts） */
+  exportSql: string;
+  /** 可当明细导出（purpose=export 且不含 GROUP BY） */
+  exportReady: boolean;
 };
 
 /** 按 runId + 归属读一条台账（**不带**过期判断，由 registry 决定语义） */
@@ -161,6 +175,8 @@ function toMeta(r: typeof queryRuns.$inferSelect): RunMeta {
     sourceRunIds: parseJson<string[]>(r.sourceRunIds, []),
     expiresAt: r.expiresAt,
     createdAt: r.createdAt,
+    exportSql: r.exportSql ?? "",
+    exportReady: (r.exportReady ?? 0) === 1,
   };
 }
 

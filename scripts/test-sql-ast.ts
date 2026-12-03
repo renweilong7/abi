@@ -88,10 +88,11 @@ console.log("\n[guard · 改用 AST 后的行为]");
 
 const scope = { allowedTables: [{ schema: "public", name: "fact_orders" }, { schema: "public", name: "a" }, { schema: "public", name: "b" }] };
 
-test("子查询带 LIMIT 时，顶层仍会补 LIMIT（原正则漏洞）", () => {
+test("子查询带 LIMIT 时，顶层仍会补探针 LIMIT（= maxRows + 1，原正则漏洞）", () => {
   const r = guardSql(`SELECT * FROM (SELECT * FROM fact_orders LIMIT 5) x`, "postgres", scope, 100);
   assert.ok(r.ok);
-  assert.match(r.sql, /LIMIT 100$/);
+  // 补 maxRows + 1：多取的那一行用来判定「原库还有更多」（见 guard.ts 注释）
+  assert.match(r.sql, /LIMIT 101$/);
 });
 
 test("顶层已有 LIMIT 时不重复追加", () => {
@@ -113,7 +114,8 @@ test("CTE 名不会被当成未授权表", () => {
 test("ClickHouse 走回退路径仍能工作", () => {
   const r = guardSql(`SELECT * FROM fact_orders`, "clickhouse", scope, 100);
   assert.ok(r.ok);
-  assert.match(r.sql, /LIMIT 100$/);
+  // 与其它方言同口径：补的是探针 maxRows + 1
+  assert.match(r.sql, /LIMIT 101$/);
 });
 
 console.log("\n[dryRun · 估算行数]");

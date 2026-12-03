@@ -65,6 +65,10 @@ const COLUMNS: { table: string; column: string; ddl: string }[] = [
   // 产出这条结果的轮次：把「同一句提问里跑过的多次查询」聚成一堆（资产面板按轮分组）。
   // 老数据补成空串 = 归属未知，前端退化到按时间展示，不影响任何读取。
   { table: "query_runs", column: "turn_id", ddl: "ALTER TABLE query_runs ADD COLUMN turn_id TEXT NOT NULL DEFAULT ''" },
+  // 导出：④⑤⑥ 之后、补探针 LIMIT 之前的那一版 SQL。老数据补空串 = 不可导出，不影响任何读取。
+  { table: "query_runs", column: "export_sql", ddl: "ALTER TABLE query_runs ADD COLUMN export_sql TEXT NOT NULL DEFAULT ''" },
+  // 导出：是否可当明细导出（1 = purpose=export 且 SQL 不含 GROUP BY）
+  { table: "query_runs", column: "export_ready", ddl: "ALTER TABLE query_runs ADD COLUMN export_ready INTEGER NOT NULL DEFAULT 0" },
 ];
 
 /**
