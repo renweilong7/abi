@@ -55,55 +55,49 @@ npx tsx db/ecom/eval/run-e2e.ts --only E01,E03 --base https://api.deepseek.com/v
 
 ---
 
-## 三、当前实测结果（2026-12-02）
+## 三、当前实测结果（2026-12-04）
 
 ```
-L1 工具契约    41/45 硬断言通过（4 条失败 = 下面 3 个真实问题 + T14 的软失败）
-L2 充分性      29/29 硬断言通过
-合计           70/74 硬断言，另有 4 条软失败（△）
+L1 工具契约    36 条用例：33 条全绿，3 条失败（见下）
+L2 充分性      12 条用例：11 条全绿，1 条失败（A12）
+合计           106/113 硬断言通过，另有 5 条软失败（△）
 ```
 
-> 注：L1 里 T15/T16/T20 判失败、T14 判软失败，是本测试集**有意**留下的失败信号，
-> 不是环境没配好——环境体检 `check-env.ts` 是 9/9 全绿。
+> 退出码：有「调用未注册工具」的用例时为 1，其余情况为 0（失败用红字列出，不靠退出码判断）。
 
-### 通过的（说明工具这部分是靠谱的）
-
-- 检索：退货/销售额/客单价/库存/类目等中文业务词都能命中所属表；**没编造**不存在的「复购率」指标，还回了未命中片段 `复购,购率`。
-- 目录：冷启动全景（18 表 / 4 指标 / 2 术语）、业务域推导、`(未分类)` 口径、复合主键、视图无主键、物化视图 `relkind='m'`。
-- 外键：21 条物理外键自动同步成关联关系；多跳路径（订单→客户→大区）判定正确、无方向错误。
-- 闸门：DDL / 多语句 / 系统库都被拦；CTE 套 DELETE 也被拦。
-- 权限：analyst 看不到任何 `fact_*`；east 的非华东客户行数被行级规则压成 0；viewer 一张表看不到。
-
-### 发现的真实问题（建议按优先级修）
+### 这一轮发现的真实缺陷（建议按优先级修）
 
 | # | 用例 | 现象 | 影响 | 定位 |
 | --- | --- | --- | --- | --- |
-| **1** | T16 | `probe_column_values` 对 **mask 列**（`dim_customer.phone`）直接返回了 **8,000 个明文手机号** | 🔴 数据泄露。代码注释写着「mask 也不能给」，但实现没生效 | `src/server/tools/probe-column-values.ts` 的列级规则判定 |
-| **2** | T20 | `sum(pay_amount)` 被展开成 `sum(pay_amount) AS SUM(fact_orders."pay_amount")`，执行**语法错误**，任何「直接聚合一个指标列」的问数都失败 | 🔴 基础聚合全挂 | `src/server/fields/expand.ts` 的 `findBareOccurrences` 没排除「聚合函数参数里的裸列名」 |
-| **3** | T15 | 表上有默认筛选时，`probe_column_values` 把 `已取消 / 已退款 / 待付款` 一起过滤掉了（只剩 3 个值），Agent 据此会以为这些状态不存在 | 🟠 值探测和「这张表有哪些值」这两件事冲突 | `probe-column-values.ts` 对默认筛选的处理 |
-| **4** | T14 | `fact_order_items` join `fact_orders` 再 join `dim_product` 不报扇出；但 `sum(item_amount)` 实际会翻倍（本数据集约 ×2） | 🟠 会静默出错的数字 | `src/server/graph/graph.ts` 的 `detectFanout` 只认「同接一端表」的分叉，不认链式多端 |
+| **P0** | T08d / A12 | `dim_customer.phone/email` 的 mask 规则**根本没生效**：`get_table_detail` 返回 `accessLevel=normal` 且带出 `distinct=200 / min / max / samples`；`SELECT phone FROM dim_customer` 直接返回 **明文手机号**，`maskedColumns=[]` | 🔴 数据泄露 | `buildAccessPlan` 已把 3 条列规则算进 `plan.scope.scopes`，但 `getTableDetail` 用到的 `ctx` 里没有生效范围（`scopeKey=user:…`）。**按 eval 环境推断**（未在真实实例复现）：`buildToolContext` 没有把数据源级 grant 上挂的 scope 并进 ctx；若有数据源「默认范围」，grant 上的 mask 规则会被它顶掉 |
+| **P1** | T20 / T20b / T20c | 裸列被指标展开逻辑误伤：`SELECT sum(pay_amount) FROM fact_orders` → `sum(pay_amount) AS SUM(fact_orders."pay_amount")`；`sum(销售额)` 则变成 `sum("销售额") AS SUM(...)` —— 两者都直接语法错误 | 🔴 任何「直接聚合某列/某指标」的问数都会失败，L2 的 A01/A03 也落不了地 | `src/server/fields/expand.ts` 的裸名识别：`AS x` 里的 x、以及聚合函数参数里的列名都被当成指标名替换 |
 
-另有 2 条软失败（数据相关，非缺陷）：
+### 软失败（△，不判错）
 
-- `A03/A09` 的指标口径断言改为走 `search_assets`（`get_metric_definition` 已下线）：校验指标能被检索到、归属表正确、聚合方式与 `registry.json` 的声明一致。任一项不满足记为软失败。
-- `T20` 的数值断言依赖当前数据快照，重建后会计为软失败而不是判错。
+| 用例 | 原因 |
+| --- | --- |
+| T24（导出） | 评测库未配置结果工作区（PG），execute_sql 不落盘 → 导出正确地回「已过期被清理」。配 `ABI_WORKSPACE_URL` 后重跑即转硬判定 |
+| T12e（扇出） | `fact_order_items → dim_product` 实际是直连边，`growsRows=false`；链式多端的扇出仍是已知设计口径问题 |
+| T20/T20b 数值、T20c 行数 | 依赖当前数据快照，重建数据后会自然变软失败 |
 
-### 顺带发现（测试集本身覆盖到、可作后续用例）
+### 通过的（说明这些能力是靠谱的）
 
-- 平台管理员（`isAdmin`）的访问计划不挂任何 scope，只有「数据源默认范围」对管理员生效；按 `grant.scopeId` 挂的脱敏规则对 admin **无效**（入口：`policy/access.ts` 的 `unrestricted` 分支）。
-- 视图 / 物化视图没有物理「列标签」入口，`v_order_summary`、`mv_daily_sales` 永远停留在 `(未分类)`。
-
----
+- 检索：退货/销售额/客单价/库存/类目等中文业务词都能命中所属表；**没编造**不存在的「复购率」指标，还回了未命中片段。
+- 目录：冷启动全景（18 表 / 4 指标）、业务域推导、`(未分类)` 口径、复合主键、视图无主键、物化视图 `relkind='m'`、分页 `hasMore` 与域计数一致。
+- 外键：物理外键自动同步成关联关系；多表子图给出 `direct / path / disconnected` 与推荐根表；所有边都是多→一。
+- 闸门：DDL / 多语句 / 系统库都被拦；CTE 套 DELETE 也被拦；显式口径不被二次过滤；中文别名自动修补。
+- 权限：analyst 看不到任何 `fact_*`；east 的非华东客户行数被行级规则压成 0；viewer 一张表看不到；没授权的用户 `list_datasources` 返回 0 个库。
+- 可发现性：`probe_column_values` 下线后，低基数列（`order_status`）的取样值仍能从 `get_table_detail` 的列 stats 拿到。
 
 ## 四、文件
 
 | 文件 | 作用 |
 | --- | --- |
-| `setup.ts` | 把 [registry.json](registry.json) 里的数据源 / 默认筛选 / 字段标签 / 数据范围 / 授权 / 指标 / 术语写进**评测专用**平台库，并调真实 `scanDatasource()` 扫描 |
+| `setup.ts` | 把 [registry.json](registry.json) 里的数据源 / 默认筛选 / 字段标签 / 数据范围 / 授权 / 指标 / 术语写进**评测专用**平台库，并调真实 `scanDatasource()` 扫描。`run.ts` 启动时会先 `migrate()`，库是旧 schema 也不会整轮报错 |
 | `check-env.ts` | 环境体检，9 条前提逐条打勾；不通过就不要看后面的分数 |
 | `registry.json` | 治理资产定义（数据源连接、默认筛选谓词、打标签的字段、行/列规则、授权、指标、术语） |
 | `tests.json` | **测试集本体**：28 条 tool + 12 条 ability + 12 条 e2e，每条带 why 与 golden |
-| `run.ts` | L1 + L2 运行器（无 LLM），支持 `--layer / --id / -v / --json` |
+| `run.ts` | L1 + L2 运行器（无 LLM），支持 `--layer / --id / -v / --json`；用例引用了未注册工具时判 ✗ 并以退出码 1 结束 |
 | `run-e2e.ts` | L3 运行器：function-calling 多轮 loop，按 golden 判分 |
 | `golden.sql` | 基准答案的 SQL，可直接在 `abi_ecom_test` 上执行核对 |
 

@@ -131,7 +131,7 @@ test-retry.ts · test-settings.ts + 新增 test-mcp-server.ts / test-check-join-
 | `README.md:234` | 把 `POST /api/ask` 列为问数主入口 | 改为 `/api/conversations/turn` + `/api/mcp` |
 | `README.md:189,209,218` | 仍写 `ask/` 目录与旧问数主流程 | 按新目录重写第 3 节 |
 | `mcp-tools-design.md:1163` | 「任务台走 `/api/tasks`」 | 实际是 `/api/conversations/turn`，且**没有** `/api/tasks` 路由 |
-| `docs/ask-data-flow.md`、`docs/ask-flow-current.md` | 描述已删除的 `/api/ask` | 移到 `docs/archive/` |
+| `docs/ask-data-flow.md`、`docs/ask-flow-current.md` | 描述已删除的 `/api/ask` | 已移入 `docs/archive/`（不随仓库公开） |
 | `mcp-tools-design.md` §10 | L1/L3/L4 状态过期 | 按 §7 复核结果重写 |
 
 ---

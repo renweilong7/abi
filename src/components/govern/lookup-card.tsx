@@ -13,7 +13,7 @@
  *   1. 列出的选项都是**已存在的关联关系**（先把 JOIN 配好，再来声明退化）
  *   2. 声明需要单独一次「声明为维度退化」操作，并显式选择展示列
  *
- * 设计文档：docs/ask-subgraph-redesign.md §6.3
+ * 背景：lookup（维度退化）的设计意图已失效，原设计稿不在仓库内；以 `src/server/graph/lookup.ts` 的三条约束为准。
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowRight, Loader2, Sparkles, Undo2, Info } from "lucide-react";
