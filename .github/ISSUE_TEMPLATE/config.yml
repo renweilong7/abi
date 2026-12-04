@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 贡献规则
+    url: https://gitee.com/ren_weilong/abi/blob/main/CONTRIBUTING.md
+    about: 当前阶段架构仍在收敛，请先读这里再提 issue 或 PR
