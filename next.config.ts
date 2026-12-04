@@ -1,6 +1,18 @@
 import type { NextConfig } from "next";
 
+// 开发模式下允许跨域访问 /_next/* 等 dev 资源的主机（Next 默认只信任 localhost）。
+// 通过局域网 IP 或远程 IP 访问 dev server 时，需把该主机写进列表，否则
+// HMR / React Refresh 请求会被拦截并输出 "Cross-origin request blocked" 警告。
+// 可用环境变量 ALLOWED_DEV_ORIGINS 追加，逗号分隔，例如 "192.168.1.10,foo.local"。
+const allowedDevOrigins = [
+  "47.95.227.51",
+  ...(process.env.ALLOWED_DEV_ORIGINS?.split(",")
+    .map((origin) => origin.trim())
+    .filter(Boolean) ?? []),
+];
+
 const nextConfig: NextConfig = {
+  allowedDevOrigins,
   serverExternalPackages: [
     "@libsql/client",
     "libsql",

@@ -27,6 +27,10 @@ export default async function OverviewPage() {
   const user = await getSessionUser();
   if (!user) redirect("/login");
 
+  // 问数概况只展示当前用户自己的运行记录：非管理员不得看到他人的提问（与 /history 同口径）。
+  // `audit:read` 是可单独授予的权限，不等于“可看全部用户”，所以这里按 isAdmin 判定。
+  const runScope = user.isAdmin ? undefined : eq(queryRuns.userId, user.id);
+
   const [dsRows, objCount, metRows, qRules, qRes, recentRuns, , semCount, recentObj] =
     await Promise.all([
       db.select().from(datasources),
@@ -34,7 +38,7 @@ export default async function OverviewPage() {
       db.select().from(metrics),
       db.select().from(qualityRules),
       db.select().from(qualityResults).orderBy(desc(qualityResults.runAt)).limit(300),
-      db.select().from(queryRuns).orderBy(desc(queryRuns.createdAt)).limit(8),
+      db.select().from(queryRuns).where(runScope).orderBy(desc(queryRuns.createdAt)).limit(8),
       db.select({ c: sql<number>`count(*)` }).from(users),
       db.select({ c: sql<number>`count(*)` }).from(semanticTables),
       db.select().from(objects).where(eq(objects.missing, 0)).orderBy(desc(objects.popularity), desc(objects.certified)).limit(6),
@@ -162,13 +166,15 @@ export default async function OverviewPage() {
         {/* 问数概况 */}
         <section className="card">
           <div className="card-header">
-            <h2 className="card-title">问数概况</h2>
+            <h2 className="card-title">{user.isAdmin ? "问数概况" : "我的问数"}</h2>
             <Activity className="h-4 w-4 text-slate-300" />
           </div>
           <div className="px-4 py-3.5">
             <div className="flex items-end justify-between">
               <div>
-                <p className="text-[12px] text-slate-500">最近 {recentRuns.length} 次问数成功率</p>
+                <p className="text-[12px] text-slate-500">
+                  {user.isAdmin ? "全部用户" : "你"}最近 {recentRuns.length} 次问数成功率
+                </p>
                 <p className="num mt-1 text-[26px] font-semibold leading-none text-slate-900">
                   {recentRuns.length ? `${successRate}%` : "—"}
                 </p>
@@ -207,7 +213,7 @@ export default async function OverviewPage() {
                     {dsName.get(r.datasourceId ?? "") ?? ""} · {formatRelative(r.createdAt)}
                   </p>
                 </div>
-                {can(user, "audit:read") && (
+                {user.isAdmin && can(user, "audit:read") && (
                   <Link href="/history" className="shrink-0 text-[11.5px] text-brand-700 hover:underline">
                     详情
                   </Link>
