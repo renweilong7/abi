@@ -8,6 +8,7 @@ import { Modal } from "@/components/ui/modal";
 import { Field } from "@/components/ui/primitives";
 import { Select } from "@/components/ui/select";
 import { api, useToast } from "@/components/ui/toast";
+import { DerivedFieldModal } from "@/components/govern/derived-field-modal";
 import { cn } from "@/components/ui/cn";
 
 type Status = "draft" | "certified" | "deprecated";
@@ -262,17 +263,24 @@ export function MetricsPage({
         </div>
       )}
 
+      {/* 编辑已有旧指标（历史 metrics 表） */}
       <MetricModal
-        open={creating || Boolean(editing)}
+        open={Boolean(editing)}
         item={editing}
         semanticTables={semanticTables}
-        onClose={() => {
-          setCreating(false);
+        onClose={() => setEditing(null)}
+        onSaved={() => {
           setEditing(null);
+          router.refresh();
         }}
+      />
+
+      {/* 新增派生字段（三段式）：不再先选表，归属表由第一个输入决定 */}
+      <DerivedFieldModal
+        open={creating}
+        onClose={() => setCreating(false)}
         onSaved={() => {
           setCreating(false);
-          setEditing(null);
           router.refresh();
         }}
       />
@@ -394,7 +402,7 @@ function MetricModal({
         const t = tables.find((x) => x.name === sem.tableName);
         if (!t) return setCols([]);
         return api<{ name: string; dataType: string; semanticType: string; role: string; comment: string }[]>(`/api/lookup?objectId=${t.id}`)
-          .then((r) => setCols(r.filter((c) => c.role === "metric")))
+          .then((r) => setCols(r.filter((c) => c.role === "measure")))
           .catch(() => setCols([]));
       })
       .catch(() => setCols([]));

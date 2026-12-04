@@ -1,6 +1,6 @@
 import { NextRequest } from "next/server";
 import { db } from "@/server/db";
-import { objects, columns, datasources, metrics, glossary, semanticTables, qualityRules, qualityResults } from "@/server/db/schema";
+import { objects, columns, datasources, metrics, semanticTables, qualityRules, qualityResults } from "@/server/db/schema";
 import { and, desc, eq, inArray } from "drizzle-orm";
 import { requireUser, requirePermission, can } from "@/server/auth";
 import { handle, json, fail } from "@/server/http";
@@ -8,8 +8,12 @@ import { parseJson } from "@/lib/utils";
 import { getDriver } from "@/server/connectors/pool";
 import { accessPlanFor, tableAllowed } from "@/server/policy/access";
 import { applyRowRules } from "@/server/policy/scope";
-import { guardSql } from "@/server/semantic/guard";
+import { loadDefaultFilters, normalizeDefaultFilter } from "@/server/govern/default-filter";
+import { checkPredicates, conditionTreeSql, groupSize, parseConditionTree, type PredicateGroup } from "@/server/govern/predicate";
+import { logAudit } from "@/server/audit";
 import { classifyColumn, guessColumnRole, guessSemanticType } from "@/server/govern/profile";
+import { GRAIN_NOTE_MAX_LEN, formatGrainKeys, parseGrainKeys, serializeGrainKeys, validateGrainKeys } from "@/server/govern/grain";
+import { domainSummaryFor } from "@/server/govern/field-assets";
 
 /** 表详情 + 字段 + 关联治理资产 + 样例数据 */
 export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
@@ -30,7 +34,6 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
     const metricRows = await db.select().from(metrics);
     const semTables = await db.select().from(semanticTables).where(eq(semanticTables.objectId, id));
     const semIds = new Set(semTables.map((s) => s.id));
-    const glos = await db.select().from(glossary);
 
     const maskRules = plan.scope.scopes.flatMap((s) => s.columnRules.filter((r) => r.datasourceId === ds.id));
 
@@ -57,7 +60,12 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
             .map((c) => (src.dialect === "mysql" ? `\`${c.name}\`` : `"${c.name}"`))
             .join(", ");
           const base = `SELECT ${selectList} FROM ${table} LIMIT 20`;
-          const rw = applyRowRules(src.dialect, base, plan.scope, ds.id);
+          /**
+           * 预览同样带**表级默认筛选**：治理人员在配置时看到的样例，
+           * 应当与「问数/下游使用这张表时」看到的数据口径一致。
+           */
+          const df = await loadDefaultFilters(ds.id, src.dialect);
+          const rw = applyRowRules(src.dialect, base, plan.scope, ds.id, { defaultFilters: df.byKey });
           if (rw.blocked.length > 0) {
             sample.error = `字段 ${rw.blocked.join("、")} 受保护，无法预览`;
           } else {
@@ -82,7 +90,8 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
         displayName: obj.displayName,
         comment: obj.comment,
         description: obj.description,
-        domain: obj.domain,
+        /** 业务域：由列标签单向推导（与 browse_catalog / 元数据页同口径） */
+        domains: (await domainSummaryFor(obj.id)).domains,
         owner: obj.owner,
         sensitivity: obj.sensitivity,
         certified: obj.certified === 1,
@@ -113,21 +122,26 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
       semanticConfig: semTables.length
         ? { id: semTables[0].id, enabled: semTables[0].enabled === 1, timeDimension: obj.timeDimension }
         : null,
-      tableConfig: { timeDimension: obj.timeDimension, inSemanticLayer: semTables.length > 0 },
-      // 绑定到本表的业务术语（含字段绑定）
-      glossaryAll: glos
-        .filter((g) => parseJson<{ object: string }[]>(g.bindings, []).some((b) => b.object === obj.name || b.object === `${obj.schemaName}.${obj.name}`))
-        .map((g) => ({
-          id: g.id,
-          term: g.term,
-          definition: g.definition,
-          status: g.status,
-          synonyms: parseJson<string[]>(g.synonyms, []),
-          columns: parseJson<{ object: string; column: string }[]>(g.bindings, [])
-            .filter((b) => b.object === obj.name || b.object === `${obj.schemaName}.${obj.name}`)
-            .map((b) => b.column)
-            .filter(Boolean),
-        })),
+      tableConfig: {
+        timeDimension: obj.timeDimension,
+        /**
+         * 业务粒度键：用哪几列的组合唯一定位一行。
+         * 顺带把配置时的字段可用性带出来，前端据此标出「已停用 / 已不存在」的旧键，
+         * 而不是让用户看到一个空选择框却不知道为什么。
+         */
+        grain: parseGrainKeys(obj.grain),
+        grainNote: obj.grainNote,
+        grainAvailability: parseGrainKeys(obj.grain).map((name) => {
+          const c = cols.find((x) => x.name === name);
+          return { name, enabled: c ? c.enabled === 1 : false, exists: Boolean(c) };
+        }),
+        inSemanticLayer: semTables.length > 0,
+        /** 表级默认筛选：条件树（AND / OR / NOT + 括号），下游使用这张表时必须带上 */
+        defaultFilter: normalizeDefaultFilter(obj.defaultFilter),
+        defaultFilterSql: groupSize(normalizeDefaultFilter(obj.defaultFilter))
+          ? conditionTreeSql(normalizeDefaultFilter(obj.defaultFilter), "", true, ds.type as "clickhouse" | "mysql" | "postgres" | "sqlite")
+          : "",
+      },
       // 本表的质量规则 + 最近一次结果
       quality: await db
         .select()
@@ -164,12 +178,6 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
       metrics: metricRows
         .filter((m) => m.semanticTableId && semIds.has(m.semanticTableId))
         .map((m) => ({ id: m.id, code: m.code, name: m.name, agg: m.agg, metricColumn: m.metricColumn, status: m.status, unit: m.unit })),
-      glossary: glos
-        .filter((g) => {
-          const b = parseJson<{ object: string }[]>(g.bindings, []);
-          return b.some((x) => x.object === obj.name || x.object === `${obj.schemaName}.${obj.name}`);
-        })
-        .map((g) => ({ id: g.id, term: g.term, definition: g.definition, status: g.status })),
       inSemanticLayer: semTables.length > 0,
       sample,
       policy: {
@@ -187,6 +195,13 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
     const { id } = await ctx.params;
     const body = await json<{
       timeDimension?: string;
+      /** 业务粒度键：选哪些列唯一定位一行（传 [] 表示清除） */
+      grain?: unknown;
+      /** 粒度补充说明（一句话；传 "" 表示清除） */
+      grainNote?: string;
+      /** 表级默认筛选：Predicate[]（传 [] 表示清除） */
+      /** 条件树 `{ items: [...] }`（旧数组形态也接受，等于全部 AND） */
+      defaultFilter?: unknown;
       columnId?: string;
       displayName?: string;
       comment?: string;
@@ -195,6 +210,40 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
       enabled?: boolean;
       classification?: string;
     }>(req);
+    /**
+     * 表级默认筛选：下游使用这张表时必须带上的条件。
+     *
+     * 只接受「列 op 字面量」的结构化条件（不接受自由 SQL），写前校验：
+     *   - 字段必须存在且**未停用**（停用列不会进入任何下游）
+     *   - 操作符、值的个数与形态必须合法
+     * 传空数组表示清除。
+     */
+    if (body.defaultFilter !== undefined) {
+      // PATCH 入口已经 requirePermission("catalog:write")，这里只取当前用户用于审计
+      const session = await requireUser();
+      const [obj] = await db.select().from(objects).where(eq(objects.id, id)).limit(1);
+      if (!obj) return fail(404, "表不存在");
+      const cols = await db.select().from(columns).where(and(eq(columns.objectId, id), eq(columns.enabled, 1)));
+      // 解析 + 归一：接受条件树 { items: [...] } 或旧数组形态；操作符统一成大写字面量
+      const tree = parseConditionTree(body.defaultFilter);
+      const err = checkPredicates(tree, new Set(cols.map((c) => c.name)));
+      if (err) return fail(400, err);
+      // 按字段类型标注 numeric：数值/日期列原样渲染，其余一律加引号（年份、邮编不能变数字）
+      const typeOf = new Map(cols.map((c) => [c.name, c.dataType]));
+      tagNumeric(tree, typeOf);
+      await db.update(objects).set({ defaultFilter: JSON.stringify(tree) }).where(eq(objects.id, id));
+      await logAudit({
+        userId: session.id,
+        actorName: session.name,
+        action: "table.default_filter.update",
+        targetType: "table",
+        targetId: obj.id,
+        detail: `${obj.schemaName}.${obj.name} → ${groupSize(tree) ? JSON.stringify(tree) : "（清除）"}`,
+      });
+      // 回传归一后的树：前端拿它作为「已保存」的基准，避免两边结构不一致
+      return Response.json({ ok: true, defaultFilter: tree });
+    }
+
     // 表级：时间维度字段直接配置在表上，不依赖是否纳入语义模型
     if (body.timeDimension !== undefined) {
       if (body.timeDimension) {
@@ -203,6 +252,50 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
       }
       await db.update(objects).set({ timeDimension: body.timeDimension || "" }).where(eq(objects.id, id));
       return Response.json({ ok: true });
+    }
+
+    /**
+     * 业务粒度：「这张表的一行代表什么」，用**哪几列的组合**唯一定位一行 + 一句补充说明。
+     *
+     * 粒度键只下发给模型做口径判断，**不进入 SQL 改写**，所以校验比默认筛选宽松：
+     *   - 必须至少选一列，字段必须存在且**启用**（停用列不进任何下游，选它当粒度键没意义）
+     *   - 不许重复；顺序保留用户勾选顺序（复合键的列序在展示与提示词里保持一致）
+     * 传 [] 表示清除。写成功回传归一后的结构，前端拿它作为「已保存」的基准。
+     */
+    if (body.grain !== undefined || body.grainNote !== undefined) {
+      const session = await requireUser();
+      const [obj] = await db.select().from(objects).where(eq(objects.id, id)).limit(1);
+      if (!obj) return fail(404, "表不存在");
+
+      const patch: { grain?: string; grainNote?: string } = {};
+      let nextKeys = parseGrainKeys(obj.grain);
+      if (body.grain !== undefined) {
+        const empty = Array.isArray(body.grain) && body.grain.length === 0;
+        if (empty) nextKeys = [];
+        else {
+          const cols = await db.select().from(columns).where(and(eq(columns.objectId, id), eq(columns.enabled, 1)));
+          const { keys, err } = validateGrainKeys(body.grain, new Set(cols.map((c) => c.name)));
+          if (err) return fail(400, err);
+          nextKeys = keys;
+        }
+        patch.grain = serializeGrainKeys(nextKeys);
+      }
+      if (body.grainNote !== undefined) {
+        if (typeof body.grainNote !== "string") return fail(400, "粒度说明必须是文本");
+        patch.grainNote = body.grainNote.trim().slice(0, GRAIN_NOTE_MAX_LEN);
+      }
+      await db.update(objects).set(patch).where(eq(objects.id, id));
+      const grainNote = patch.grainNote ?? obj.grainNote;
+      const desc = `${formatGrainKeys(nextKeys) || "（清除）"}${grainNote ? ` · ${grainNote}` : ""}`;
+      await logAudit({
+        userId: session.id,
+        actorName: session.name,
+        action: "table.grain.update",
+        targetType: "table",
+        targetId: obj.id,
+        detail: `${obj.schemaName}.${obj.name} → ${desc}`,
+      });
+      return Response.json({ ok: true, grain: nextKeys, grainNote });
     }
 
     if (!body.columnId) return fail(400, "缺少 columnId");
@@ -243,4 +336,25 @@ export async function PUT(req: NextRequest, ctx: { params: Promise<{ id: string 
     }
     return Response.json({ updated: cols.length });
   });
+}
+
+/**
+ * 给条件树里的叶子打上 `numeric` 标记：
+ * 数值/日期类型的列按原样渲染（`amount >= 100`），其余按字符串渲染（`year >= '2024'`）。
+ * 递归处理分组，写库前统一在这里做，读路径不必关心字段类型。
+ */
+function tagNumeric(group: PredicateGroup, typeOf: Map<string, string>): void {
+  for (const item of group.items) {
+    if ("items" in item) {
+      tagNumeric(item, typeOf);
+      continue;
+    }
+    item.numeric = isNumericType(typeOf.get(item.column) ?? "");
+  }
+}
+
+/** 判断字段类型是否应走数值/日期比较（文本、编码类字段一律加引号） */
+function isNumericType(dataType: string): boolean {
+  const t = dataType.toLowerCase();
+  return /^(u?int|int|bigint|smallint|tinyint|mediumint|float|double|decimal|numeric|number|real|money)/.test(t);
 }

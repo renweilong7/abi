@@ -74,6 +74,34 @@ export type QueryResult = {
 
 export type Dialect = "clickhouse" | "mysql" | "postgres" | "sqlite";
 
+/**
+ * 底层连接句柄：只给**导出**用（`server/export/stream.ts`）。
+ *
+ * 为什么需要它：`execute(sql, { maxRows })` 的契约是「把结果读回内存后截断」，
+ * 而导出必须**边读边发**（10 万行不能一次性进内存）。PG 要用服务端游标、
+ * MySQL 要用连接级 stream —— 这两个能力只能从底层连接上拿。
+ *
+ * **必须复用这里已有的连接池**，不能在导出层另开连接：数据源池都是 `max: 4`，
+ * 另开一条不受管的连接会让并发上限失效。
+ */
+export type DriverHandle = {
+  /** PostgreSQL：源库连接池（`pg.Pool`） */
+  pgPool?: unknown;
+  /** MySQL：源库连接池（`mysql2/promise` Pool） */
+  mysqlPool?: unknown;
+  /**
+   * ClickHouse：逐行返回原始响应的查询（`JSONEachRow`）。
+   *
+   * ⚠️ **不是字节流**：`@clickhouse/client` 的 `ResultSet.stream()` 已经按行切分，
+   * 每次 yield 一个「本次到达的行」数组，行形如 `{ text, json() }`。
+   * 这里刻意写成 `unknown`（而不是 `AsyncIterable<Uint8Array>`）：
+   * 之前那个类型断言让消费方误以为拿到的是字节，直到导出时才在运行时炸开。
+   */
+  clickhouseQuery?: (sql: string, signal: AbortSignal | undefined) => Promise<AsyncIterable<unknown>>;
+  /** SQLite：libSQL 客户端 */
+  sqliteClient?: unknown;
+};
+
 export type Driver = {
   type: SourceType;
   dialect: Dialect;
@@ -81,6 +109,11 @@ export type Driver = {
   /** 读取表结构；传入 library 时只扫描该库（ClickHouse/MySQL）或该 schema（PG） */
   introspect(options?: { library?: string }): Promise<TableMeta[]>;
   execute(sql: string, opts?: { timeoutMs?: number; maxRows?: number }): Promise<QueryResult>;
+  /**
+   * 导出用的底层句柄（可选：只有支持的方言才有）。
+   * 不给 `execute` 加流式参数，是因为那样会让「一次读回内存」的既有契约变得含糊。
+   */
+  exportHandle?: DriverHandle;
   close(): void;
 };
 
@@ -153,6 +186,30 @@ export function withTimeout<T>(promise: Promise<T>, ms: number, label = "查询�
   ]);
 }
 
+/**
+ * 把结果集收敛到 `maxRows` 的**硬上界**（roadmap X1）。
+ *
+ * 约定：调用方传 `maxRows` 时希望「最多拿这么多行」，而不是「先全量读回再 slice」。
+ * 三个驱动里 ClickHouse 由 `max_result_rows` 在服务端截断、PG 用游标只取 N 行；
+ * MySQL / SQLite 没有服务端可见的游标接口（mysql2 的游标只对 prepared statement 可用，
+ * 而我们的 SQL 是动态文本），只能读完之后截断 —— 此时**内存峰值仍是全量**，
+ * 但**返回值**受控，`totalRows / is_complete` 的语义才成立。
+ *
+ * `truncated` 的含义：**源库可能还有更多行**（我们取到了 maxRows+1 或更多）。
+ * 多取的那一行在这里被丢掉，由调用方用它判断「是否完整」。
+ */
+export function truncateRows(
+  columns: QueryResult["columns"],
+  rows: Record<string, unknown>[],
+  startedAt: number,
+  maxRows?: number,
+): QueryResult {
+  if (!maxRows || maxRows <= 0 || rows.length <= maxRows) {
+    return { columns, rows, durationMs: Date.now() - startedAt };
+  }
+  return { columns, rows: rows.slice(0, maxRows), durationMs: Date.now() - startedAt, truncated: true };
+}
+
 function pick<T>(v: unknown, fallback: T): T {
   if (v === undefined || v === null || v === "") return fallback;
   return v as T;
@@ -184,9 +241,34 @@ async function clickhouseDriver(cfg: ConnectionConfig): Promise<Driver> {
     const rs = await client.query({ query: sql, format: "JSONEachRow" });
     return (await rs.json()) as Record<string, unknown>[];
   };
+  /**
+   * 导出用的流式查询：`/settings` 与 `execute` 同口径（只读 + 超时），
+   * 但多给一个 `max_result_rows = 0`（不截断）与 `output_format_json_quote_64bit_integers = 1`
+   * （大整数保持精度）。取消由 signal 交给 HTTP 层。
+   */
+  const stream = async (sql: string, signal: AbortSignal | undefined) => {
+    const rs = await client.query({
+      query: sql,
+      format: "JSONEachRow",
+      abort_signal: signal,
+      clickhouse_settings: chSettings({
+        readonly: 1,
+        max_execution_time: 120,
+        max_result_rows: 0,
+        result_overflow_mode: "break",
+        output_format_json_quote_64bit_integers: 1,
+      }),
+    });
+    /**
+     * ⚠️ 返回的是**行**（`{ text, json() }`），不是字节：`stream()` 内部用 objectMode 的
+     * Transform 按换行切好了。导出侧（`export/stream.ts`）按行取 `text` 落盘。
+     */
+    return rs.stream() as AsyncIterable<unknown>;
+  };
   return {
     type: "clickhouse",
     dialect: "clickhouse",
+    exportHandle: { clickhouseQuery: stream },
     async test() {
       const start = Date.now();
       try {
@@ -274,6 +356,12 @@ async function clickhouseDriver(cfg: ConnectionConfig): Promise<Driver> {
 async function mysqlDriver(cfg: ConnectionConfig): Promise<Driver> {
   const mysql = (await import("mysql2/promise")).default;
   const pool = mysql.createPool({
+    /**
+     * **导出必须走连接级 stream**（`export/stream.ts` 的 `streamMysql`），
+     * 而 mysql2 默认会把结果集整包收在连接的内存缓冲里（收完才发 `end`）。
+     * 这里放开逐行派发：不加的话，导出 20 万行时内存峰值仍等于全量。
+     */
+    rowsAsArray: false,
     host: cfg.host,
     port: Number(cfg.port) || 3306,
     database: cfg.database || undefined,
@@ -290,6 +378,8 @@ async function mysqlDriver(cfg: ConnectionConfig): Promise<Driver> {
   return {
     type: "mysql",
     dialect: "mysql",
+    // 导出：`getConnection().query()` 才能拿到可 stream 的结果对象（见 export/stream.ts 的说明）
+    exportHandle: { mysqlPool: pool },
     async test() {
       const start = Date.now();
       try {
@@ -379,7 +469,15 @@ async function mysqlDriver(cfg: ConnectionConfig): Promise<Driver> {
         name: f.name,
         type: String(f.type ?? ""),
       }));
-      return { columns, rows: list, durationMs: Date.now() - start };
+      /**
+       * X1：`maxRows` 必须是**硬上界**。
+       *
+       * mysql2 的 `query()` 会把整个结果集读进内存后才返回，没有游标模式（游标只在
+       * `execute()` 的 prepared statement 上才有）。所以这里只能「读完之后截断」——
+       * 内存峰值依然是全量，但**返回值**受控，`totalRows / is_complete` 的语义才是对的。
+       * 超过上限时 `truncated=true`，调用方据此判定「源库还有更多数据」。
+       */
+      return truncateRows(columns, list, start, opts?.maxRows);
     },
     close() {
       void pool.end();
@@ -389,15 +487,27 @@ async function mysqlDriver(cfg: ConnectionConfig): Promise<Driver> {
 
 /* ------------------------------------------------------------------ PostgreSQL */
 
-async function postgresDriver(cfg: ConnectionConfig): Promise<Driver> {
-  const { Pool, types } = await import("pg");
-  // int8 / numeric 转字符串会破坏图表，这里统一转 number（超出安全整数时保留字符串）
+/**
+ * pg 的类型解析约定（**全局单例**，`pg.types` 是模块级对象）。
+ *
+ * int8 / numeric 默认会被解析成字符串：直接给前端会破坏图表，给模型也会让
+ * `{"cnt": "15863"}` 这种结果看起来像文本。统一转 number，超出安全整数时保留字符串。
+ *
+ * 结果工作区的连接池也要调它 —— 否则同一条查询从 `run_cache` 读回来是 `"1"`、
+ * 从源库读回来是 `1`，模型会以为类型变了。
+ */
+export function applyPgTypeParsers(types: typeof import("pg").types): void {
   types.setTypeParser(1700, (v) => (v === null ? null : Number(v)));
   types.setTypeParser(20, (v) => {
     if (v === null) return null;
     const n = Number(v);
     return Number.isSafeInteger(n) ? n : v;
   });
+}
+
+async function postgresDriver(cfg: ConnectionConfig): Promise<Driver> {
+  const { Pool, types } = await import("pg");
+  applyPgTypeParsers(types);
   const pool = new Pool({
     host: cfg.host,
     port: Number(cfg.port) || 5432,
@@ -412,6 +522,8 @@ async function postgresDriver(cfg: ConnectionConfig): Promise<Driver> {
   const driver: Driver = {
     type: "postgresql",
     dialect: "postgres",
+    // 导出：服务端游标（pg-cursor）要在这条池子连接上开
+    exportHandle: { pgPool: pool },
     async test() {
       const start = Date.now();
       try {
@@ -526,17 +638,43 @@ async function postgresDriver(cfg: ConnectionConfig): Promise<Driver> {
     async execute(sql, opts) {
       const start = Date.now();
       const client = await pool.connect();
+      /**
+       * X1：`maxRows` 必须是**硬上界**，且 PG 上要真的少传。
+       *
+       * 不能用 `client.query()` —— 那会把结果集全部预取到内存。这里改用**游标**：
+       * `DECLARE … CURSOR FOR` 把执行推迟到 `FETCH`，`FETCH FORWARD n` 只取 n 行，
+       * `CLOSE` 之后服务端不再往下算。多取 1 行用来判定「是否还有更多」。
+       *
+       * 游标只在事务里有效，且 `BEGIN READ ONLY` 已经在下面开好了。
+       */
       try {
         await client.query("BEGIN READ ONLY");
-        const r = (await client.query(sql)) as unknown as {
+        const limit = opts?.maxRows;
+        if (!limit || limit <= 0) {
+          const r = (await client.query(sql)) as unknown as {
+            fields?: { name: string; dataTypeID?: number }[];
+            rows: Record<string, unknown>[];
+          };
+          return {
+            columns: (r.fields ?? []).map((f) => ({ name: f.name, type: String(f.dataTypeID ?? "") })),
+            rows: r.rows ?? [],
+            durationMs: Date.now() - start,
+          };
+        }
+        // 游标名是随机的：同一连接池里可能并发复用，固定名会互相覆盖
+        const cursor = `abi_c${Math.random().toString(36).slice(2, 10)}`;
+        await client.query(`DECLARE ${cursor} NO SCROLL CURSOR FOR ${sql}`);
+        const r = (await client.query(`FETCH FORWARD ${limit + 1} FROM ${cursor}`)) as unknown as {
           fields?: { name: string; dataTypeID?: number }[];
           rows: Record<string, unknown>[];
         };
-        return {
-          columns: (r.fields ?? []).map((f) => ({ name: f.name, type: String(f.dataTypeID ?? "") })),
-          rows: r.rows ?? [],
-          durationMs: Date.now() - start,
-        };
+        await client.query(`CLOSE ${cursor}`);
+        return truncateRows(
+          (r.fields ?? []).map((f) => ({ name: f.name, type: String(f.dataTypeID ?? "") })),
+          r.rows ?? [],
+          start,
+          limit,
+        );
       } finally {
         await client.query("ROLLBACK").catch(() => {});
         client.release();
@@ -566,6 +704,7 @@ async function sqliteDriver(cfg: ConnectionConfig): Promise<Driver> {
   return {
     type: "sqlite",
     dialect: "sqlite",
+    exportHandle: { sqliteClient: client },
     async test() {
       const start = Date.now();
       try {
@@ -640,12 +779,13 @@ async function sqliteDriver(cfg: ConnectionConfig): Promise<Driver> {
         });
         return o;
       });
-      return {
-        columns: rs.columns.map((c) => ({ name: String(c), type: "" })),
-        rows: objects,
-        durationMs: Date.now() - start,
-        truncated: opts?.maxRows ? objects.length > opts.maxRows : false,
-      };
+      // X1：libSQL 同样没有服务端游标，只能在组装后截断（与 MySQL 同一口径）
+      return truncateRows(
+        rs.columns.map((c) => ({ name: String(c), type: "" })),
+        objects,
+        start,
+        opts?.maxRows,
+      );
     },
     close() {
       void client.close();

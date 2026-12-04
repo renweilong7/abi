@@ -24,7 +24,28 @@ node_modules/
 *.tsbuildinfo
 next-env.d.ts
 
-# ---- 平台数据（演示库与元数据库） ----
-data/*.db
-data/*.db-shm
-data/*.db-wal
+# ---- 平台数据（演示库、元数据库与评测库） ----
+data/**/*.db
+data/**/*.db-shm
+data/**/*.db-wal
+
+# ---- 任何位置的数据文件：库、备份、导出的 CSV / 表格（源代码里的 .sql / .json / .csv 夹具用 ! 单独放行） ----
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.dump
+*.bak
+*.parquet
+*.xlsx
+*.csv
+# 例外：不是"数据"，而是脚本/测试夹具的数据（见 .agents/skills 与 db/ecom/eval）
+!db/**/*.csv
+!.agents/**/*.csv
+
+# ---- 交互原型（本地设计评审用，不入库） ----
+public/scene-proto/
+
+# ---- 历史归档的设计文档（描述已删除的旧管线，不随仓库公开） ----
+docs/archive/

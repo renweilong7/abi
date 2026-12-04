@@ -6,7 +6,6 @@ import { useRouter } from "next/navigation";
 import {
   Plus,
   Database,
-  RefreshCw,
   Plug,
   Loader2,
   CheckCircle2,

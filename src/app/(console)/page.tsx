@@ -6,21 +6,20 @@ import {
   Ruler,
   ShieldCheck,
   Sparkles,
-  BookMarked,
   Network,
-  ArrowRight,
   CheckCircle2,
   XCircle,
   Clock,
   Activity,
 } from "lucide-react";
 import { db } from "@/server/db";
-import { datasources, objects, metrics, glossary, qualityRules, qualityResults, queryRuns, users, semanticTables } from "@/server/db/schema";
+import { datasources, objects, metrics, qualityRules, qualityResults, queryRuns, users, semanticTables } from "@/server/db/schema";
 import { desc, sql, eq, inArray } from "drizzle-orm";
 import { can, getSessionUser } from "@/server/auth";
 import { PageHeader, StatCard, ProgressBar } from "@/components/ui/primitives";
 import { formatNumber, formatRelative } from "@/lib/utils";
 import { accessPlanFor, tableAllowed } from "@/server/policy/access";
+import { domainSummaryForMany } from "@/server/govern/field-assets";
 
 export const dynamic = "force-dynamic";
 
@@ -28,19 +27,25 @@ export default async function OverviewPage() {
   const user = await getSessionUser();
   if (!user) redirect("/login");
 
-  const [dsRows, objCount, metRows, gloRows, qRules, qRes, recentRuns, userCount, semCount, recentObj] =
+  // 问数概况只展示当前用户自己的运行记录：非管理员不得看到他人的提问（与 /history 同口径）。
+  // `audit:read` 是可单独授予的权限，不等于“可看全部用户”，所以这里按 isAdmin 判定。
+  const runScope = user.isAdmin ? undefined : eq(queryRuns.userId, user.id);
+
+  const [dsRows, objCount, metRows, qRules, qRes, recentRuns, , semCount, recentObj] =
     await Promise.all([
       db.select().from(datasources),
       db.select({ c: sql<number>`count(*)` }).from(objects).where(eq(objects.missing, 0)),
       db.select().from(metrics),
-      db.select({ c: sql<number>`count(*)` }).from(glossary),
       db.select().from(qualityRules),
       db.select().from(qualityResults).orderBy(desc(qualityResults.runAt)).limit(300),
-      db.select().from(queryRuns).orderBy(desc(queryRuns.createdAt)).limit(8),
+      db.select().from(queryRuns).where(runScope).orderBy(desc(queryRuns.createdAt)).limit(8),
       db.select({ c: sql<number>`count(*)` }).from(users),
       db.select({ c: sql<number>`count(*)` }).from(semanticTables),
       db.select().from(objects).where(eq(objects.missing, 0)).orderBy(desc(objects.popularity), desc(objects.certified)).limit(6),
     ]);
+
+  // 最近治理表 → 业务域：与 browse_catalog / 数据中心同口径（由列标签单向推导）
+  const recentDomains = await domainSummaryForMany(recentObj.map((o) => o.id));
 
   // 数据范围可视化：统计当前用户可见表数
   let visible = 0;
@@ -74,7 +79,7 @@ export default async function OverviewPage() {
         description="一个平台完成数据接入 → 治理 → 可信问数。治理资产会被自动带入每一次问数。"
         actions={
           can(user, "ask:use") && (
-            <Link href="/ask" className="btn-primary">
+            <Link href="/chat" className="btn-primary">
               <Sparkles className="h-4 w-4" />
               开始问数
             </Link>
@@ -102,13 +107,12 @@ export default async function OverviewPage() {
           <div className="card-header">
             <div>
               <h2 className="card-title">治理资产概览</h2>
-              <p className="mt-0.5 text-[12px] text-slate-500">这些资产会作为上下文注入智能问数，保证口径统一</p>
+              <p className="mt-0.5 text-[12px] text-slate-500">指标承载计算口径；术语只承载解释，二者不混用</p>
             </div>
             <Network className="h-4 w-4 text-slate-300" />
           </div>
           <div className="grid grid-cols-2 divide-x divide-slate-100 sm:grid-cols-4">
             {[
-              { label: "业务术语", value: gloRows[0]?.c ?? 0, href: "/glossary", icon: BookMarked, perm: "glossary:read" },
               { label: "指标口径", value: metRows.length, href: "/metrics", icon: Ruler, perm: "metric:read" },
               { label: "纳入问数召回的表", value: semCount[0]?.c ?? 0, href: "/sources", icon: Network, perm: "catalog:read" },
             ].map((x) => {
@@ -162,13 +166,15 @@ export default async function OverviewPage() {
         {/* 问数概况 */}
         <section className="card">
           <div className="card-header">
-            <h2 className="card-title">问数概况</h2>
+            <h2 className="card-title">{user.isAdmin ? "问数概况" : "我的问数"}</h2>
             <Activity className="h-4 w-4 text-slate-300" />
           </div>
           <div className="px-4 py-3.5">
             <div className="flex items-end justify-between">
               <div>
-                <p className="text-[12px] text-slate-500">最近 {recentRuns.length} 次问数成功率</p>
+                <p className="text-[12px] text-slate-500">
+                  {user.isAdmin ? "全部用户" : "你"}最近 {recentRuns.length} 次问数成功率
+                </p>
                 <p className="num mt-1 text-[26px] font-semibold leading-none text-slate-900">
                   {recentRuns.length ? `${successRate}%` : "—"}
                 </p>
@@ -207,7 +213,7 @@ export default async function OverviewPage() {
                     {dsName.get(r.datasourceId ?? "") ?? ""} · {formatRelative(r.createdAt)}
                   </p>
                 </div>
-                {can(user, "audit:read") && (
+                {user.isAdmin && can(user, "audit:read") && (
                   <Link href="/history" className="shrink-0 text-[11.5px] text-brand-700 hover:underline">
                     详情
                   </Link>
@@ -242,14 +248,14 @@ export default async function OverviewPage() {
                 {recentObj.map((o) => (
                   <tr key={o.id}>
                     <td>
-                      <Link href={`/sources/${o.datasourceId}/tables/${o.id}`} className="font-medium text-slate-900 hover:text-brand-700">
+                      <Link href={`/metadata/${o.datasourceId}?table=${o.id}`} className="font-medium text-slate-900 hover:text-brand-700">
                         {o.displayName || o.name}
                       </Link>
                       <p className="font-mono text-[11px] text-slate-400">
                         {o.schemaName}.{o.name}
                       </p>
                     </td>
-                    <td className="text-slate-500">{o.domain || "—"}</td>
+                    <td className="text-slate-500">{recentDomains.get(o.id)?.join("、") || "—"}</td>
                     <td className="num text-right">{formatNumber(o.rowCount)}</td>
                     <td className="num text-right">{o.popularity}</td>
                     <td>{o.certified === 1 ? <span className="badge-amber">已认证</span> : <span className="badge-slate">普通</span>}</td>
@@ -258,7 +264,7 @@ export default async function OverviewPage() {
                 {recentObj.length === 0 && (
                   <tr>
                     <td colSpan={5} className="py-10 text-center text-slate-400">
-                      还没有纳管任何表，前往「数据源与元数据」登记一个库并扫描
+                      还没有纳管任何表，前往「数据源」登记一个库并扫描
                     </td>
                   </tr>
                 )}

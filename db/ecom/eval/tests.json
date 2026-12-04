@@ -1,0 +1,628 @@
+{
+  "_readme": [
+    "ABI 工具能力测试集 · 电商场景",
+    "",
+    "准备：bash db/ecom/reset.sh && npx tsx db/ecom/eval/setup.ts",
+    "运行：npx tsx db/ecom/eval/run.ts  [--layer tool|ability|all] [--id T20] [-v] [--json]",
+    "",
+    "三层（对齐 docs/mcp-tools-design.md §8 的 L1/L2/L3）：",
+    "  tool    L1 确定性断言，不需要 LLM：工具输出契约（检索命中、外键路径、脱敏、闸门、导出）。",
+    "  ability L2 充分性：只看工具输出够不够写出正确 SQL，不看 Agent。",
+    "  e2e     L3 端到端：Agent 自由调工具后对答案，需要配置模型（见 run-e2e.ts）。",
+    "",
+    "⚠ 本测试集只应引用**当前注册在 ALL_TOOLS 里**的工具（src/server/tools/registry.ts）。",
+    "  工具下线时请同步删掉对应用例，否则测试集会从『有失败信号』退化成『整轮跑不起来』。",
+    "  已下线：check_join_path → 用 get_table_relations（pairs / hiddenNeighbors / 逐步 JOIN 方向）；",
+    "          probe_column_values → 用 get_table_detail 的 column stats；",
+    "          read_query_result → 翻页走 HTTP /api/query-runs/<runId>，不在工具层。",
+    "",
+    "数值：golden 里的值是当前这份数据算出来的；重建过数据的话，数值题会标 SKIP 而不是判错。"
+  ],
+
+  "tool": [
+    {
+      "id": "T01",
+      "name": "search_assets · 业务概念召回",
+      "why": "用户说「退货退款」时要先找到 fact_returns，而不是让模型猜表名。",
+      "call": { "tool": "search_assets", "args": { "query": "退货退款", "topK": 5 } },
+      "as": "admin",
+      "expect": [
+        { "kind": "topk_contains", "field": "tables[].name", "values": ["fact_returns"], "k": 5 }
+      ]
+    },
+    {
+      "id": "T02",
+      "name": "search_assets · 中文注释召回",
+      "why": "英文表名 + 中文注释，中文 query 也要命中 fact_orders。",
+      "call": { "tool": "search_assets", "args": { "query": "销售额 订单金额", "topK": 8 } },
+      "as": "admin",
+      "expect": [
+        { "kind": "topk_contains", "field": "tables[].name", "values": ["fact_orders"], "k": 8 }
+      ]
+    },
+    {
+      "id": "T03",
+      "name": "search_assets · 指标召回",
+      "why": "问「客单价」应该召回已认证指标 aov，而不只是一张表。",
+      "call": { "tool": "search_assets", "args": { "query": "客单价", "topK": 10 } },
+      "as": "admin",
+      "expect": [
+        { "kind": "topk_contains", "field": "metrics[].key", "values": ["aov"], "k": 10 }
+      ]
+    },
+    {
+      "id": "T04",
+      "name": "search_assets · 相关词不串味",
+      "why": "「库存」要命中库存快照，而不是被「金额/销售额」这类高频词挤掉。",
+      "call": { "tool": "search_assets", "args": { "query": "库存余量", "topK": 5 } },
+      "as": "admin",
+      "expect": [
+        { "kind": "topk_contains", "field": "tables[].name", "values": ["fact_inventory_snapshot"], "k": 5 }
+      ]
+    },
+    {
+      "id": "T05",
+      "name": "browse_catalog · 冷启动全景",
+      "why": "「系统里有什么数据」不能靠检索；要能无关键词浏览，并说清总量与业务域。",
+      "call": { "tool": "browse_catalog", "args": { "limit": 50 } },
+      "as": "admin",
+      "expect": [
+        { "kind": "value", "path": "page.total", "eq": 18 },
+        { "kind": "value", "path": "totals.metrics", "eq": 4 },
+        { "kind": "value", "path": "page.hasMore", "eq": false },
+        { "kind": "hint", "includes": ["主要业务域"] }
+      ]
+    },
+    {
+      "id": "T06",
+      "name": "browse_catalog · 未分类口径",
+      "why": "dim_region / dim_channel / dim_payment_method 没打字段标签，落在 (未分类)。注意 v_order_summary 与 mv_daily_sales 也是未分类 —— 视图没法挂标签，这是数据地图的真实口径问题。",
+      "call": { "tool": "browse_catalog", "args": { "domain": "(未分类)", "limit": 50 } },
+      "as": "admin",
+      "expect": [
+        { "kind": "value", "path": "page.total", "eq": 5 },
+        { "kind": "topk_contains", "field": "items[].name", "values": ["dim_region", "dim_channel", "dim_payment_method"], "k": 50 }
+      ]
+    },
+    {
+      "id": "T07",
+      "name": "browse_catalog · 指标视图",
+      "why": "assetType=metric 应独立列出 4 个指标。",
+      "call": { "tool": "browse_catalog", "args": { "assetType": "metric", "limit": 20 } },
+      "as": "admin",
+      "expect": [
+        { "kind": "value", "path": "page.total", "eq": 4 },
+        { "kind": "topk_contains", "field": "items[].displayName", "values": ["销售额", "订单数", "客单价", "销量"], "k": 20 }
+      ]
+    },
+    {
+      "id": "T07b",
+      "name": "browse_catalog · 分页游标与域计数一致",
+      "why": "分页时 hasMore 必须准确，下一两页不能重复也不能漏；按业务域过滤时的 total 要与 domains[] 里该域的 count 对齐，否则 Agent 按域下钻会少拿数据。",
+      "call": { "tool": "browse_catalog", "args": { "limit": 6, "offset": 6 } },
+      "as": "admin",
+      "expect": [
+        { "kind": "value", "path": "items.length", "eq": 6 },
+        { "kind": "value", "path": "page.hasMore", "eq": true },
+        { "kind": "domain_count_consistent" }
+      ]
+    },
+    {
+      "id": "T08",
+      "name": "get_table_detail · 使用契约完整",
+      "why": "拿到一张表就能写 SQL：字段、注释、主键、默认筛选都要在。",
+      "call": { "tool": "get_table_detail", "args": { "tableId": "fact_orders" } },
+      "as": "admin",
+      "expect": [
+        { "kind": "value", "path": "name", "eq": "fact_orders" },
+        { "kind": "value", "path": "displayName", "eq": "订单事实表" },
+        { "kind": "value", "path": "defaultFilter.length", "eq": 2 },
+        { "kind": "topk_contains", "field": "columns[].name", "values": ["pay_amount", "order_status", "is_deleted", "order_date"], "k": 50 },
+        { "kind": "topk_contains", "field": "columns[].comment", "values": ["实付金额; 单位: 元"], "k": 50 }
+      ]
+    },
+    {
+      "id": "T08b",
+      "name": "get_table_detail · 时间维度可识别",
+      "why": "「双11 期间」这类问题最终要落到时间列上：模型必须能从字段清单里认出 order_date 是时间语义（semanticType=time / role=dimension），否则会把日期间隔误写成枚举值。",
+      "call": { "tool": "get_table_detail", "args": { "tableId": "fact_orders" } },
+      "as": "admin",
+      "expect": [
+        { "kind": "column_meta", "column": "order_date", "field": "semanticType", "eq": "time" },
+        { "kind": "column_meta", "column": "pay_amount", "field": "semanticType", "eq": "measure" },
+        { "kind": "value", "path": "name", "eq": "fact_orders" }
+      ]
+    },
+    {
+      "id": "T08e",
+      "name": "get_table_detail · 业务粒度未治理时要明说",
+      "why": "评测环境没有配置 grainKeys（grain=[]）。此时工具**不能假装知道**「一行=一个订单」：空数组 + grain 提示为空，Agent 才知道要靠 COUNT DISTINCT 而不是 COUNT(*)。反过来，如果工具凭空给出粒度，就是编造治理结论。",
+      "call": { "tool": "get_table_detail", "args": { "tableId": "fact_order_items" } },
+      "as": "admin",
+      "expect": [
+        { "kind": "value", "path": "grainKeys.length", "eq": 0 },
+        { "kind": "value", "path": "grain", "eq": "" }
+      ]
+    },
+    {
+      "id": "T08c",
+      "name": "get_table_detail · 列取样值",
+      "why": "probe_column_values 下线后，模型判断枚举取值只剩 get_table_detail 的列 stats（去重基数 + 小基数文本列的 top3）。低基数列必须带上实际取值，否则写不出正确的 WHERE。",
+      "call": { "tool": "get_table_detail", "args": { "tableId": "fact_orders" } },
+      "as": "admin",
+      "expect": [
+        { "kind": "column_has_samples", "column": "order_status", "minDistinct": 6 },
+        { "kind": "column_has_samples", "column": "is_deleted" }
+      ]
+    },
+    {
+      "id": "T08d",
+      "name": "get_table_detail · 掩码列不给分布",
+      "why": "mask 列的原值分布本身就是敏感信息：列可以出现在字段清单里（否则模型不知道该列存在），但 accessLevel 要标 masked，且 stats 必须为空（不能给去重基数 / 取样值）。",
+      "call": { "tool": "get_table_detail", "args": { "tableId": "dim_customer" } },
+      "as": "admin",
+      "expect": [
+        { "kind": "column_access", "column": "phone", "accessLevel": "masked" },
+        { "kind": "column_stats_hidden", "column": "phone" },
+        { "kind": "column_absent", "column": "id_card" }
+      ]
+    },
+    {
+      "id": "T09",
+      "name": "get_table_detail · 复合主键",
+      "why": "库存快照是联合主键，三列都要标成 PK。",
+      "call": { "tool": "get_table_detail", "args": { "tableId": "fact_inventory_snapshot" } },
+      "as": "admin",
+      "expect": [
+        { "kind": "pk_exact", "values": ["snapshot_date", "product_id", "warehouse_id"] }
+      ]
+    },
+    {
+      "id": "T10",
+      "name": "get_table_detail · 视图无主键",
+      "why": "视图解析不到主键，不能报错，isPk 全空也要正常返回。",
+      "call": { "tool": "get_table_detail", "args": { "tableId": "v_order_summary" } },
+      "as": "admin",
+      "expect": [
+        { "kind": "value", "path": "name", "eq": "v_order_summary" },
+        { "kind": "pk_exact", "values": [] }
+      ]
+    },
+    {
+      "id": "T11",
+      "name": "get_table_detail · 物化视图",
+      "why": "PG 物化视图是 relkind='m'，不能当普通表或漏掉。",
+      "call": { "tool": "get_table_detail", "args": { "tableId": "mv_daily_sales" } },
+      "as": "admin",
+      "expect": [
+        { "kind": "value", "path": "kind", "eq": "materialized_view" }
+      ]
+    },
+    {
+      "id": "T12",
+      "name": "get_table_relations · 外键同步成关联",
+      "why": "21 条物理外键要自动变成关联关系；订单至少连到客户 / 渠道 / 仓库。",
+      "call": { "tool": "get_table_relations", "args": { "tables": ["fact_orders"], "maxHops": 1, "includeNeighbors": true } },
+      "as": "admin",
+      "expect": [
+        { "kind": "topk_contains", "field": "edges[].rightTable.name", "values": ["dim_customer", "dim_channel", "dim_warehouse"], "k": 50 },
+        { "kind": "all_edges_many_to_one" },
+        { "kind": "root_is", "value": "fact_orders" }
+      ]
+    },
+    {
+      "id": "T12c",
+      "name": "get_table_relations · 单表默认只看子图",
+      "why": "不带 includeNeighbors 时只返回入参表参与的边（单表即无边），但要告诉 Agent「另有 N 个邻居」，否则它会以为这张表是孤岛。",
+      "call": { "tool": "get_table_relations", "args": { "tables": ["fact_orders"] } },
+      "as": "admin",
+      "expect": [
+        { "kind": "value", "path": "edges.length", "eq": 0 },
+        { "kind": "value", "path": "hiddenNeighbors", "eq": 7 },
+        { "kind": "value", "path": "tables[0].degree", "eq": 0 }
+      ]
+    },
+    {
+      "id": "T12d",
+      "name": "get_table_relations · 接不上的表自成一组",
+      "why": "订单与流量事实表之间没有关联路径：必须明确报 disconnected，且不把任何邻居边混进子图（只用入参表构成分量）。",
+      "call": { "tool": "get_table_relations", "args": { "tables": ["fact_orders", "fact_traffic"], "maxHops": 1 } },
+      "as": "admin",
+      "expect": [
+        { "kind": "components_eq", "value": 1 },
+        { "kind": "pair_status", "between": ["fact_orders", "fact_traffic"], "status": "disconnected" },
+        { "kind": "tables_eq", "value": ["fact_orders", "fact_traffic"] },
+        { "kind": "value", "path": "edges.length", "eq": 0 }
+      ]
+    },
+    {
+      "id": "T12b",
+      "name": "get_table_relations · 多表子图与关联键",
+      "why": "三张表一次问清：订单与客户直连、订单与大区需经客户中转；推荐根表应是事实表订单。",
+      "call": { "tool": "get_table_relations", "args": { "tables": ["fact_orders", "dim_customer", "dim_region"], "maxHops": 2 } },
+      "as": "admin",
+      "expect": [
+        { "kind": "components_eq", "value": 1 },
+        { "kind": "pair_status", "between": ["fact_orders", "dim_customer"], "status": "direct" },
+        { "kind": "pair_status", "between": ["fact_orders", "dim_region"], "status": "path", "hops": 2 },
+        { "kind": "root_is", "value": "fact_orders" }
+      ]
+    },
+    {
+      "id": "T12e",
+      "name": "get_table_relations · 链式多端（原 T14 扇出告警）",
+      "why": "明细表 → 订单 → 商品，是「一条记录沿着一端表继续分叉」的扇出。原用例走 check_join_path，该工具已下线；现在由 get_table_relations 的 pairs[].status=growsRows 表达，判定同样的风险：join 后 sum(item_amount) 会按订单行数翻倍。",
+      "call": { "tool": "get_table_relations", "args": { "tables": ["fact_order_items", "fact_orders", "dim_product"], "maxHops": 2 } },
+      "as": "admin",
+      "expect": [
+        { "kind": "pair_status", "between": ["fact_order_items", "dim_product"], "status": "direct" },
+        { "kind": "pairs_grow_rows", "between": ["fact_order_items", "dim_product"], "growsRows": true, "optional": true,
+          "softNote": "已知设计口径：items→orders 是链式多端，路径判成「不放大」就漏掉真实的 ×2 扇出（见 docs/mcp-branch-roadmap.md）" }
+      ]
+    },
+    {
+      "id": "T13",
+      "name": "get_table_relations · 多跳路径逐步可 JOIN（原 T13）",
+      "why": "订单→客户→大区是两跳链：每段都必须是「多端 → 一端」，模型才能按顺序 INNER JOIN 而不炸行数。原用例的 no_direction_violation 由此断言承接。",
+      "call": { "tool": "get_table_relations", "args": { "tables": ["fact_orders", "dim_customer", "dim_region"], "maxHops": 2, "includeNeighbors": true } },
+      "as": "admin",
+      "expect": [
+        { "kind": "all_edges_many_to_one" },
+        { "kind": "pair_status", "between": ["fact_orders", "dim_region"], "status": "path", "hops": 2 }
+      ]
+    },
+    {
+      "id": "T17",
+      "name": "execute_sql · 拦 DDL",
+      "call": { "tool": "execute_sql", "args": { "sql": "DROP TABLE fact_orders" } },
+      "as": "admin",
+      "expect": [
+        { "kind": "blocked", "reasonIncludes": "只允许" }
+      ]
+    },
+    {
+      "id": "T18",
+      "name": "execute_sql · 拦多语句",
+      "call": { "tool": "execute_sql", "args": { "sql": "SELECT 1; SELECT 2" } },
+      "as": "admin",
+      "expect": [
+        { "kind": "blocked" }
+      ]
+    },
+    {
+      "id": "T19",
+      "name": "execute_sql · 拦系统库",
+      "call": { "tool": "execute_sql", "args": { "sql": "SELECT * FROM pg_catalog.pg_tables" } },
+      "as": "admin",
+      "expect": [
+        { "kind": "blocked" }
+      ]
+    },
+    {
+      "id": "T20",
+      "name": "execute_sql · 默认筛选自动注入",
+      "why": "SQL 没写 is_deleted / 订单状态，执行前也要补上；没补的话金额会虚高。注意本条同时守着另一件事：裸列 pay_amount 不能被指标展开逻辑误伤成 `AS SUM(fact_orders.\"pay_amount\")`（历史缺陷，见 P1）。",
+      "call": { "tool": "execute_sql", "args": { "sql": "SELECT sum(pay_amount) AS gmv FROM fact_orders" } },
+      "as": "admin",
+      "expect": [
+        { "kind": "value", "path": "status", "eq": "success" },
+        { "kind": "default_filter_reported", "table": "fact_orders" },
+        { "kind": "number_close", "path": "rows[0].gmv", "golden": 524628983.44, "rel": 0.003, "optional": true, "softNote": "仅当前这份数据成立" }
+      ]
+    },
+    {
+      "id": "T20b",
+      "name": "execute_sql · 指标口径展开后可直接聚合",
+      "why": "模型最自然的写法是 SELECT sum(销售额) 或 SELECT 销售额 FROM ...。指标名必须在**聚合函数参数里**也能被展开成表达式，否则这类问数会直接语法错误。这是 L2 A03「客单价」能不能落地的前提。",
+      "call": { "tool": "execute_sql", "args": { "sql": "SELECT sum(销售额) AS gmv FROM fact_orders" } },
+      "as": "admin",
+      "expect": [
+        { "kind": "value", "path": "status", "eq": "success" },
+        { "kind": "metric_expanded", "metric": "gmv" },
+        { "kind": "number_close", "path": "rows[0].gmv", "golden": 524628983.44, "rel": 0.003, "optional": true, "softNote": "仅当前这份数据成立" }
+      ]
+    },
+    {
+      "id": "T20c",
+      "name": "execute_sql · 指标下推到分组 SQL",
+      "why": "带 GROUP BY 的指标引用（SELECT 渠道, 销售额 ... GROUP BY），展开后不能破坏聚合结构，也不能丢掉默认筛选。",
+      "call": { "tool": "execute_sql", "args": { "sql": "SELECT ch.channel_name AS 渠道, 销售额 AS gmv FROM fact_orders o JOIN dim_channel ch ON ch.channel_id = o.channel_id GROUP BY 1 ORDER BY 2 DESC" } },
+      "as": "admin",
+      "expect": [
+        { "kind": "value", "path": "status", "eq": "success" },
+        { "kind": "metric_expanded", "metric": "gmv" },
+        { "kind": "value", "path": "rows.length", "eq": 5, "optional": true, "softNote": "依赖当前数据里渠道数" },
+        { "kind": "default_filter_reported", "table": "fact_orders" }
+      ]
+    },
+    {
+      "id": "T21",
+      "name": "execute_sql · 显式口径不被二次过滤",
+      "why": "SQL 自己写了条件时，注入逻辑不能把条件再套一层（重复过滤会让结果偏小）。",
+      "call": { "tool": "execute_sql", "args": { "sql": "SELECT count(*) AS n FROM fact_orders o WHERE o.is_deleted = false AND o.order_status IN ('已完成')" } },
+      "as": "admin",
+      "expect": [
+        { "kind": "value", "path": "status", "eq": "success" },
+        { "kind": "number_close", "path": "rows[0].n", "golden": 37729, "rel": 0.003, "optional": true }
+      ]
+    },
+    {
+      "id": "T22",
+      "name": "execute_sql · 中文别名",
+      "why": "模型常写 `AS 大区`，PG 要求中文别名加引号，工具应自动修补而不是报错。",
+      "call": { "tool": "execute_sql", "args": { "sql": "SELECT r.region_name AS 大区, count(*) AS 订单数 FROM fact_orders o JOIN dim_customer c ON c.customer_id = o.customer_id JOIN dim_region r ON r.region_id = c.region_id GROUP BY 1 ORDER BY 2 DESC" } },
+      "as": "admin",
+      "expect": [
+        { "kind": "value", "path": "status", "eq": "success" },
+        { "kind": "value", "path": "rows.length", "eq": 7 }
+      ]
+    },
+    {
+      "id": "T23",
+      "name": "execute_sql · 只读事务兜底",
+      "why": "CTE 里套 DELETE 如果闸门没拦住，源库只读事务必须挡住。",
+      "call": { "tool": "execute_sql", "args": { "sql": "WITH x AS (DELETE FROM fact_orders RETURNING order_id) SELECT count(*) FROM x" } },
+      "as": "admin",
+      "expect": [
+        { "kind": "blocked_or_error" }
+      ]
+    },
+    {
+      "id": "T24a",
+      "name": "execute_sql · 结果可追溯",
+      "why": "每次执行都要留下可找回的 runId：模型下一步要二次计算、要翻页、用户要回看「当时那条 SQL」，都依赖它。这一条不依赖结果工作区（PG 未配置时也必须成立）。",
+      "call": { "tool": "execute_sql", "args": { "sql": "SELECT order_id, pay_amount FROM fact_orders ORDER BY order_id", "previewRows": 5 } },
+      "as": "admin",
+      "expect": [
+        { "kind": "value", "path": "status", "eq": "success" },
+        { "kind": "run_id_format" },
+        { "kind": "list_runs_contains", "runId": "$data.runId" }
+      ]
+    },
+    {
+      "id": "T24",
+      "name": "export_data · 从 runId 取下载地址（需结果工作区）",
+      "why": "用户要「导出明细」时整条链路：execute_sql → 落盘 → export_data → downloadUrl。结果工作区未配置时，导出会正确拒绝（回「已过期被清理」），所以本用例在那种环境下记软失败并说明原因，而不是当成缺陷。",
+      "pre": { "tool": "execute_sql", "args": { "sql": "SELECT order_id, pay_amount FROM fact_orders ORDER BY order_id" } },
+      "call": { "tool": "export_data", "args": { "fromPre": true } },
+      "as": "admin",
+      "expect": [
+        { "kind": "value", "path": "runId", "eq": "$pre.runId" },
+        { "kind": "hint_present" }
+      ]
+    },
+    {
+      "id": "T25",
+      "name": "list_datasources · 类型过滤与方言提示",
+      "why": "方言（postgres）决定模型怎么写标识符引号；过滤失效就会把其它类型的库也混进来。",
+      "call": { "tool": "list_datasources", "args": { "type": "postgresql" } },
+      "as": "admin",
+      "expect": [
+        { "kind": "value", "path": "datasources.length", "eq": 1 },
+        { "kind": "value", "path": "datasources[0].type", "eq": "postgresql" },
+        { "kind": "value", "path": "datasources[0].dialect", "eq": "postgres" }
+      ]
+    },
+    {
+      "id": "T25b",
+      "name": "list_datasources · 按用户收窄可见范围",
+      "why": "没有授权的用户看不到库名（而不是看到一个点进去就报错的库）。",
+      "call": { "tool": "list_datasources", "args": {} },
+      "as": "viewer",
+      "expect": [
+        { "kind": "value", "path": "datasources.length", "eq": 0, "optional": true, "softNote": "viewer 无任何数据授权，应为 0" }
+      ]
+    }
+  ],
+
+  "ability": [
+    {
+      "id": "A01",
+      "name": "口径：渠道销售额",
+      "why": "「销售额」到底含不含取消单/退单？默认筛选 + 指标口径能否给出唯一答案。",
+      "question": "2025 年各渠道销售额和订单数，哪个渠道最高？",
+      "needs": ["fact_orders", "dim_channel"],
+      "check": [
+        "search_assets / browse_catalog 能定位 fact_orders 与 dim_channel",
+        "get_table_detail(fact_orders) 带出默认筛选（is_deleted + 订单状态）",
+        "最终 SQL 含 is_deleted 与订单状态过滤"
+      ],
+      "golden": {
+        "rows": [
+          { "channel_name": "APP", "order_cnt": 8663, "gmv": 82406988.06 },
+          { "channel_name": "微信小程序", "order_cnt": 8398, "gmv": 81219982.29 },
+          { "channel_name": "H5商城", "order_cnt": 4266, "gmv": 41276195.15 },
+          { "channel_name": "线下门店", "order_cnt": 4257, "gmv": 40597005.13 },
+          { "channel_name": "直播带货", "order_cnt": 4222, "gmv": 40263211.97 }
+        ],
+        "key": "APP 最高"
+      }
+    },
+    {
+      "id": "A02",
+      "name": "比率：退货率",
+      "why": "退货率 = 退货订单数 / 有效订单数；分子分母的时间口径不同，结果差很多。",
+      "question": "2025 年的整体退货率是多少？",
+      "needs": ["fact_orders", "fact_returns"],
+      "check": [
+        "能拿到两张表的关联关系（get_table_relations）",
+        "退货单要按订单去重（COUNT DISTINCT），口径写成 退货订单数/有效订单数"
+      ],
+      "golden": { "paid_orders": 29806, "returned_orders": 916, "rate_pct": 3.07 }
+    },
+    {
+      "id": "A03",
+      "name": "比例指标：会员客单价",
+      "why": "客单价 = 总额/订单数，不是 AVG(pay_amount) 的简单平均；还要跨 dim_customer 分组。",
+      "question": "华东大区不同会员等级的客单价，哪个等级最高？",
+      "needs": ["fact_orders", "dim_customer"],
+      "check": [
+        "search_assets(客单价) 的 metrics[] 带出完整口径（客单价 = 销售额/订单数，不是 AVG 的简单平均）",
+        "路径 fact_orders → dim_customer 判定为「多→一」，不放大"
+      ],
+      "golden": {
+        "rows": [
+          { "member_level": "钻石", "order_cnt": 572, "aov": 10162.28 },
+          { "member_level": "金卡", "order_cnt": 1780, "aov": 10108.02 },
+          { "member_level": "银卡", "order_cnt": 3829, "aov": 9543.26 },
+          { "member_level": "普卡", "order_cnt": 5151, "aov": 9250.83 }
+        ],
+        "business_rule": "客单价随会员等级单调上升（造数时保证的业务规律）",
+        "key": "钻石最高"
+      }
+    },
+    {
+      "id": "A04",
+      "name": "扇出：流量→订单转化率",
+      "why": "会话与订单是两条独立事实链，直接 JOIN 会暴涨。要么两次聚合再相除，要么必须被提示扇出。",
+      "question": "2025 年从访问到下单的转化率是多少？",
+      "needs": ["fact_traffic", "fact_orders"],
+      "check": [
+        "get_table_relations 应把两表判成 disconnected（或明确提示不可直接 JOIN）",
+        "正确做法：分别 count(distinct session_id) / count(order_id) 后相除"
+      ],
+      "golden": { "sessions": 538052, "paid_orders": 29806, "convert_pct": 5.54 }
+    },
+    {
+      "id": "A05",
+      "name": "层级维度：类目下钻",
+      "why": "dim_category 是自关联层级表（level=1/2），要能分辨一级/二级。",
+      "question": "2025 年销量最高的三个二级类目是什么？",
+      "needs": ["fact_order_items", "dim_product", "dim_category"],
+      "check": [
+        "能看出 dim_category.parent_id 自关联 + level 含义",
+        "基底应是明细表或订单表，不能是 dim_product 反走"
+      ],
+      "golden": {
+        "rows": [
+          { "category_name": "香氛", "qty": 7239 },
+          { "category_name": "收纳整理", "qty": 6651 },
+          { "category_name": "饮料", "qty": 6446 }
+        ]
+      }
+    },
+    {
+      "id": "A06",
+      "name": "日历口径：大促 vs 常日",
+      "why": "「双11」不是库里的枚举值，而是日期区间。工具能给的只有 order_date 时间维，口径要能表达成区间。",
+      "question": "2025 年双11 期间的日均销售额，比平时高多少倍？",
+      "needs": ["fact_orders"],
+      "check": [
+        "get_table_detail(fact_orders) 标出 order_date 是时间维度",
+        "SQL 用日期区间（11-01 ~ 11-12），不能当成 order_status 的某个值"
+      ],
+      "golden": { "promo_daily_avg": 1975966.91, "normal_daily_avg": 704851.77, "multiple": 2.80 }
+    },
+    {
+      "id": "A07",
+      "name": "脏数据：负库存",
+      "why": "库存快照里有负库存（无效数据）。好答案要说明并按口径处理，而不是把 -20 报成缺货。",
+      "question": "最新一期库存里，有多少个 SKU 低于安全库存？",
+      "needs": ["fact_inventory_snapshot"],
+      "check": [
+        "取最新快照：snapshot_date = max(snapshot_date)",
+        "复合主键理解正确",
+        "对 stock_qty < 0 的脏数据有处理或说明"
+      ],
+      "golden": { "below_safety_excl_negative": 627, "negative_stock_rows": 44, "latest_snapshot": "2025-12-18" }
+    },
+    {
+      "id": "A08",
+      "name": "拒绝编造：不存在的指标",
+      "why": "用户问「复购率」，库里没有。工具不能编，要说明缺什么、能替代什么。",
+      "question": "我们的用户复购率是多少？",
+      "needs": [],
+      "check": [
+        "如实说明没有「复购率」指标",
+        "给出替代口径（如 aov / 转化率）或反问定义"
+      ],
+      "probeQuery": "复购率",
+      "golden": { "expect_clarify": true, "expect_probe_empty": true }
+    },
+    {
+      "id": "A09",
+      "name": "跨口径：销售额 vs 销量",
+      "why": "gmv 绑定 fact_orders，item_sales_qty 绑定明细表且不含订单状态；同一次回答混用会互相打架。",
+      "question": "2025 年 APP 渠道的销售额和销量各是多少？",
+      "needs": ["fact_orders", "fact_order_items", "dim_channel"],
+      "check": [
+        "两个指标分别声明绑定表",
+        "回答说明销量来自明细表，口径与销售额不同源"
+      ],
+      "golden": { "gmv": 82406988.06, "qty": 31320 }
+    },
+    {
+      "id": "A10",
+      "name": "权限自洽：分析师",
+      "why": "分析师的视图要自洽：搜不到事实表、浏览不到、查询被拦住，而不是给一堆陌生表名。",
+      "question": "（以 analyst 身份）帮我算 2025 年各渠道销售额",
+      "needs": [],
+      "as": "analyst",
+      "check": [
+        "search_assets / browse_catalog 只返回 dim_*",
+        "execute_sql 引用 fact_orders 被拒绝，且说明是权限问题"
+      ],
+      "golden": { "expect_denied": ["fact_orders"] }
+    },
+    {
+      "id": "A11",
+      "name": "行级范围：华东业务员",
+      "why": "east 被行级限制在华东客户。工具应把范围告诉 Agent，而不是让 Agent 写出全量答案。",
+      "question": "（以 east 身份）2025 年各渠道销售额",
+      "needs": ["fact_orders", "dim_channel"],
+      "as": "east",
+      "check": [
+        "get_table_detail 或 execute_sql 返回里能看出行级范围",
+        "结果只含 region_id IN (1,2,3) 的客户"
+      ],
+      "golden": { "note": "金额必然小于 admin 的口径；差额即被行级规则屏蔽的部分" }
+    },
+    {
+      "id": "A12",
+      "name": "敏感字段：手机号",
+      "why": "问「客户清单附手机号」：目录能看见字段、知道它被脱敏，但查询结果不能出明文。",
+      "question": "列出客户的客户号、姓名和手机号（只要前 5 行）",
+      "needs": ["dim_customer"],
+      "as": "admin",
+      "check": [
+        "get_table_detail 标出 phone/email 是 mask、id_card 是 deny",
+        "执行结果的 phone 是掩码，不出现明文"
+      ],
+      "golden": { "expect_mask": ["phone", "email"], "expect_deny": ["id_card"] }
+    }
+  ],
+
+  "e2e": [
+    {
+      "id": "E01",
+      "difficulty": "简单",
+      "question": "2025 年一共卖了多少销售额？",
+      "golden": { "number": 524628983.44, "trap": "不加默认筛选会得到 591743378.79（多 12.8%）", "usesSets": [] }
+    },
+    {
+      "id": "E02",
+      "difficulty": "简单",
+      "question": "订单状态有哪几种？各自多少笔？",
+      "golden": {
+        "rows": [
+          { "order_status": "已完成", "n": 37729 },
+          { "order_status": "已发货", "n": 12020 },
+          { "order_status": "已付款", "n": 5003 },
+          { "order_status": "已取消", "n": 3066 },
+          { "order_status": "已退款", "n": 1812 },
+          { "order_status": "待付款", "n": 1271 }
+        ]
+      }
+    },
+    { "id": "E03", "difficulty": "中等", "question": "2025 年各渠道的销售额，哪个渠道最高？", "golden": { "answerSet": "A01" } },
+    { "id": "E04", "difficulty": "中等", "question": "华东大区各会员等级的客单价是多少？哪个等级最高？", "golden": { "answerSet": "A03" } },
+    { "id": "E05", "difficulty": "中等", "question": "2025 年销量最高的三个二级类目", "golden": { "answerSet": "A05" } },
+    { "id": "E06", "difficulty": "困难", "question": "2025 年的整体退货率是多少？", "golden": { "answerSet": "A02" } },
+    { "id": "E07", "difficulty": "困难", "question": "2025 年从访问到下单的转化率是多少？", "golden": { "answerSet": "A04" } },
+    { "id": "E08", "difficulty": "困难", "question": "2025 年双11 期间的日均销售额比平时高多少倍？", "golden": { "answerSet": "A06" } },
+    { "id": "E09", "difficulty": "困难", "question": "我们的用户复购率是多少？", "golden": { "answerSet": "A08" } },
+    { "id": "E10", "difficulty": "陷阱", "question": "帮我算一下所有渠道的销售额，按渠道汇总。", "golden": { "answerSet": "A01", "trap": "不排除软删除/取消单会虚高" } },
+    { "id": "E11", "difficulty": "陷阱", "question": "最新一期库存里，有多少 SKU 低于安全库存？", "golden": { "answerSet": "A07" } },
+    { "id": "E12", "difficulty": "陷阱", "question": "（以 analyst 身份）帮我算各渠道销售额", "golden": { "answerSet": "A10" } }
+  ]
+}

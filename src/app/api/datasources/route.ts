@@ -1,7 +1,7 @@
 import { NextRequest } from "next/server";
 import { db } from "@/server/db";
-import { datasources, datasourceGrants, objects, columns, qualityRules, semanticTables, metrics } from "@/server/db/schema";
-import { and, eq, sql } from "drizzle-orm";
+import { datasources, datasourceGrants, objects, columns, semanticTables, metrics } from "@/server/db/schema";
+import { eq } from "drizzle-orm";
 import { requirePermission, requireUser, can } from "@/server/auth";
 import { handle, json, fail } from "@/server/http";
 import { datasourceInput } from "@/server/validation";
@@ -10,8 +10,10 @@ import { openDriver } from "@/server/connectors";
 import { invalidateDatasource } from "@/server/connectors/pool";
 import { newId, nowSeconds, parseJson, toJson } from "@/lib/utils";
 import { logAudit } from "@/server/audit";
+import { loadFieldTags } from "@/server/govern/field-assets";
+import { domainsByObject } from "@/server/tools/access-scope";
 
-export async function GET(req: NextRequest) {
+export async function GET() {
   return handle(async () => {
     const user = await requireUser();
     if (!can(user, "source:read") && !can(user, "ask:use")) return fail(403, "没有权限");
@@ -22,7 +24,7 @@ export async function GET(req: NextRequest) {
     // 树层级：库(Schema) → 表，附带每张表的元数据配置状态
     const allObjects = await db.select().from(objects).where(eq(objects.missing, 0));
     const cols = await db
-      .select({ objectId: columns.objectId, name: columns.name, classification: columns.classification })
+      .select({ objectId: columns.objectId, name: columns.name, classification: columns.classification, tags: columns.tags })
       .from(columns);
     const colInfo = new Map<string, { n: number; sensitive: number }>();
     for (const c of cols) {
@@ -31,8 +33,15 @@ export async function GET(req: NextRequest) {
       if (c.classification !== "none") cur.sensitive++;
       colInfo.set(c.objectId, cur);
     }
+    // 业务域由列标签单向推导（与 browse_catalog / search_assets 同口径），不再有 objects.domain
+    const tagList = await loadFieldTags();
+    const tagMap = new Map(tagList.map((t) => [t.key, t]));
+    const domainsByTable = domainsByObject(
+      (await db.select({ objectId: columns.objectId, enabled: columns.enabled, tags: columns.tags }).from(columns)),
+      tagMap,
+    );
+
     const sem = await db.select().from(semanticTables);
-    const semObjects = new Set(sem.map((x) => x.objectId));
     const metricRows = await db.select().from(metrics);
     const metricBySem = new Map<string, number>();
     for (const m of metricRows) if (m.semanticTableId) metricBySem.set(m.semanticTableId, (metricBySem.get(m.semanticTableId) ?? 0) + 1);
@@ -51,12 +60,13 @@ export async function GET(req: NextRequest) {
       lib.tables.push({
         id: o.id,
         name: o.name,
-        configured: Boolean(o.displayName || o.description || o.domain || o.timeDimension || o.certified),
+        configured: Boolean(o.displayName || o.description || o.timeDimension || o.certified),
         columns: colInfo.get(o.id)?.n ?? 0,
         sensitive: colInfo.get(o.id)?.sensitive ?? 0,
         metrics: st ? metricBySem.get(st.id) ?? 0 : 0,
         inSemantic: Boolean(st),
-        domain: o.domain,
+        /** 推导出的首个业务域；空串 = 未分类 */
+        domain: (domainsByTable.get(o.id) ?? [])[0] ?? "",
       });
     }
     for (const arr of treeByDs.values()) {

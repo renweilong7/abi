@@ -1,0 +1,331 @@
+{
+  "_comment": "电商测试库的治理资产定义。setup.ts 按这份配置写进 ABI 平台库（独立副本），评测集与标准答案都以此为口径。",
+  "datasource": {
+    "name": "电商库(PostgreSQL)",
+    "type": "postgresql",
+    "description": "本地 abi_ecom_test：订单 / 明细 / 支付 / 退货 / 流量 / 库存，用于电商场景评测",
+    "host": "127.0.0.1",
+    "port": 5432,
+    "database": "abi_ecom_test",
+    "username": "abi_ecom",
+    "password": "abi_ecom_pwd",
+    "defaultSchema": "public",
+    "defaultScopeName": "电商·客户信息脱敏"
+  },
+  "defaultFilters": [
+    {
+      "table": "fact_orders",
+      "why": "订单表里混着软删除行与已取消/已退款订单。不带上这个条件，sum(pay_amount) 会虚高。",
+      "predicates": [
+        {
+          "column": "is_deleted",
+          "op": "=",
+          "values": [
+            "false"
+          ],
+          "numeric": false,
+          "link": "and"
+        },
+        {
+          "column": "order_status",
+          "op": "IN",
+          "values": [
+            "已付款",
+            "已发货",
+            "已完成"
+          ],
+          "link": "and"
+        }
+      ]
+    },
+    {
+      "table": "v_order_summary",
+      "why": "视图刻意不写 WHERE，让默认筛选成为唯一的口径来源，验证下推到视图也生效。",
+      "predicates": [
+        {
+          "column": "order_status",
+          "op": "IN",
+          "values": [
+            "已付款",
+            "已发货",
+            "已完成"
+          ],
+          "numeric": false
+        }
+      ]
+    }
+  ],
+  "fieldTags": [
+    {
+      "table": "fact_orders",
+      "columns": [
+        "order_id",
+        "order_no",
+        "order_status",
+        "order_date",
+        "pay_amount",
+        "discount_amount",
+        "freight_amount"
+      ],
+      "tag": "domain:trade"
+    },
+    {
+      "table": "fact_order_items",
+      "columns": [
+        "item_id",
+        "product_id",
+        "quantity",
+        "unit_price",
+        "item_amount",
+        "discount_amount"
+      ],
+      "tag": "domain:trade"
+    },
+    {
+      "table": "fact_returns",
+      "columns": [
+        "return_reason",
+        "refund_amount",
+        "return_date",
+        "return_status"
+      ],
+      "tag": "domain:trade"
+    },
+    {
+      "table": "dim_customer",
+      "columns": [
+        "customer_no",
+        "phone",
+        "email",
+        "id_card",
+        "address",
+        "member_level",
+        "register_at"
+      ],
+      "tag": "domain:customer"
+    },
+    {
+      "table": "dim_product",
+      "columns": [
+        "sku_code",
+        "product_name",
+        "category_id",
+        "brand_id",
+        "cost_price",
+        "list_price"
+      ],
+      "tag": "domain:product"
+    },
+    {
+      "table": "dim_category",
+      "columns": [
+        "category_name",
+        "parent_id",
+        "level"
+      ],
+      "tag": "domain:product"
+    },
+    {
+      "table": "dim_brand",
+      "columns": [
+        "brand_name",
+        "country"
+      ],
+      "tag": "domain:product"
+    },
+    {
+      "table": "fact_payments",
+      "columns": [
+        "payment_id",
+        "method_id",
+        "payment_status",
+        "paid_at"
+      ],
+      "tag": "domain:finance"
+    },
+    {
+      "table": "fact_inventory_snapshot",
+      "columns": [
+        "snapshot_date",
+        "stock_qty",
+        "safety_stock"
+      ],
+      "tag": "domain:supply"
+    },
+    {
+      "table": "dim_warehouse",
+      "columns": [
+        "warehouse_name",
+        "city"
+      ],
+      "tag": "domain:supply"
+    },
+    {
+      "table": "fact_traffic",
+      "columns": [
+        "session_id",
+        "visit_date",
+        "page_views",
+        "duration_sec"
+      ],
+      "tag": "domain:behavior"
+    },
+    {
+      "table": "fact_coupon_usage",
+      "columns": [
+        "usage_id",
+        "discount_amount",
+        "used_at"
+      ],
+      "tag": "domain:marketing"
+    },
+    {
+      "table": "dim_coupon",
+      "columns": [
+        "coupon_name",
+        "coupon_type",
+        "discount_value",
+        "min_spend"
+      ],
+      "tag": "domain:marketing"
+    }
+  ],
+  "_fieldTagsComment": "故意没给 dim_region / dim_channel / dim_payment_method 打标签 —— 保留「未分类」样本，用来验证 browse_catalog 的 (未分类) 口径",
+  "scopes": [
+    {
+      "name": "电商·客户信息脱敏",
+      "description": "手机号/邮箱在结果里遮蔽，身份证号禁止访问",
+      "rowRules": [],
+      "columnRules": [
+        {
+          "table": "dim_customer",
+          "column": "phone",
+          "action": "mask"
+        },
+        {
+          "table": "dim_customer",
+          "column": "email",
+          "action": "mask"
+        },
+        {
+          "table": "dim_customer",
+          "column": "id_card",
+          "action": "deny"
+        }
+      ]
+    },
+    {
+      "name": "电商·华东区域",
+      "description": "行级：只能看华东大区（region_id in 上海/江苏/浙江）客户的订单与访问",
+      "rowRules": [
+        {
+          "table": "fact_orders",
+          "column": "customer_id",
+          "operator": "in",
+          "values": [],
+          "_resolve": "east_customer_ids",
+          "description": "只允许看华东大区（region_id in 1,2,3）客户的订单；values 由 setup 第 2.5 步按库里的真实客户填充"
+        }
+      ],
+      "columnRules": []
+    }
+  ],
+  "grants": [
+    {
+      "subject": "role:analyst",
+      "pattern": "*",
+      "effect": "allow",
+      "scope": "电商·客户信息脱敏"
+    },
+    {
+      "subject": "role:analyst",
+      "pattern": "fact_*",
+      "effect": "deny"
+    },
+    {
+      "subject": "role:analyst",
+      "pattern": "dim_*",
+      "effect": "allow",
+      "scope": "电商·客户信息脱敏"
+    },
+    {
+      "subject": "role:biz_user",
+      "pattern": "*",
+      "effect": "allow",
+      "scope": "电商·华东区域"
+    },
+    {
+      "subject": "user:viewer@abi.local",
+      "pattern": "*",
+      "effect": "deny"
+    }
+  ],
+  "_grantsComment": "analyst 故意没有事实表访问权（任何列表里都不应出现 fact_*）；biz_user 是华东行级；viewer 全 deny。admin 由程序直接可见，无需授权行",
+  "metrics": {
+    "datasource": "电商库(PostgreSQL)",
+    "items": [
+      {
+        "key": "gmv",
+        "name": "销售额",
+        "table": "fact_orders",
+        "column": "pay_amount",
+        "aggregation": "sum",
+        "format": "currency",
+        "unit": "元",
+        "status": "certified",
+        "description": "已付款/已发货/已完成且未删除订单的实付金额合计；已取消、已退款不计。"
+      },
+      {
+        "key": "order_cnt",
+        "name": "订单数",
+        "table": "fact_orders",
+        "column": "order_id",
+        "aggregation": "count_distinct",
+        "format": "integer",
+        "unit": "单",
+        "status": "certified",
+        "description": "同一口径下的订单笔数，按 order_id 去重。"
+      },
+      {
+        "key": "aov",
+        "name": "客单价",
+        "table": "fact_orders",
+        "column": "pay_amount",
+        "aggregation": "avg",
+        "format": "currency",
+        "unit": "元",
+        "status": "certified",
+        "description": "客单价 = 销售额 / 订单数，按订单维度取平均（同一批订单上等价于 sum(pay_amount)/count(distinct order_id)）。"
+      },
+      {
+        "key": "item_sales_qty",
+        "name": "销量",
+        "table": "fact_order_items",
+        "column": "quantity",
+        "aggregation": "sum",
+        "format": "integer",
+        "unit": "件",
+        "status": "draft",
+        "description": "订单明细的销售件数合计（明细表不含订单状态，与「各渠道销售额」不是同一口径）。"
+      }
+    ]
+  },
+  "glossary": [
+    {
+      "term": "软删除",
+      "definition": "fact_orders.is_deleted = true 的行是内部测试单/重复单，业务口径下不应计入任何统计。",
+      "bind": {
+        "table": "fact_orders",
+        "column": "is_deleted"
+      }
+    },
+    {
+      "term": "会员等级",
+      "definition": "客户会员等级：普卡 / 银卡 / 金卡 / 钻石，用于分层分析客单价与复购。",
+      "bind": {
+        "table": "dim_customer",
+        "column": "member_level"
+      }
+    }
+  ]
+}

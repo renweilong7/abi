@@ -1,22 +1,74 @@
 import { client } from "./index";
 import { CN_WORDS } from "../govern/profile";
+import { FIELD_TAG_SEEDS } from "./schema";
 
 /**
  * 幂等迁移：老库补列、清理历史遗留的自动生成名。
  * 在 seed 与启动时调用，可安全重复执行。
  */
+/**
+ * 代码依赖、但**可能不存在于老库**的列 —— 迁移必须补齐的清单。
+ *
+ * 这张表同时服务两件事：
+ *   1. `migrate()` 按它补列；
+ *   2. `verifySchema()` 按它校验「库里的列」是否满足「代码的期望」。
+ * 加新列时**只改这里一处**，两边自动保持一致。
+ */
 const COLUMNS: { table: string; column: string; ddl: string }[] = [
   { table: "objects", column: "synced_comment", ddl: "ALTER TABLE objects ADD COLUMN synced_comment TEXT NOT NULL DEFAULT ''" },
   { table: "objects", column: "time_dimension", ddl: "ALTER TABLE objects ADD COLUMN time_dimension TEXT NOT NULL DEFAULT ''" },
+  // 表级默认筛选：JSON Predicate[]，下游使用该表时强制带入（见 govern/default-filter.ts）
+  { table: "objects", column: "default_filter", ddl: "ALTER TABLE objects ADD COLUMN default_filter TEXT NOT NULL DEFAULT '[]'" },
+  // 业务粒度：JSON string[] 选哪些列作为粒度键（见 govern/grain.ts）；只下发给模型做口径判断，不参与 SQL 改写。
+  // 注意：早期版本把它建成了自由文本，由 migrateGrainToColumnKeys 兜底改造
+  { table: "objects", column: "grain", ddl: "ALTER TABLE objects ADD COLUMN grain TEXT NOT NULL DEFAULT '[]'" },
+  // 粒度补充说明：自然语言，解释粒度键之外的口径（如「每天只保留首条」）
+  { table: "objects", column: "grain_note", ddl: "ALTER TABLE objects ADD COLUMN grain_note TEXT NOT NULL DEFAULT ''" },
+  { table: "messages", column: "seq", ddl: "ALTER TABLE messages ADD COLUMN seq INTEGER NOT NULL DEFAULT 0" },
+  // 澄清 checkpoint：独立于 conversations.context，避免被成功轮的 bumpConversation 覆盖
+  { table: "conversations", column: "clarify_checkpoint", ddl: "ALTER TABLE conversations ADD COLUMN clarify_checkpoint TEXT NOT NULL DEFAULT ''" },
   { table: "columns", column: "role", ddl: "ALTER TABLE columns ADD COLUMN role TEXT NOT NULL DEFAULT 'none'" },
   { table: "columns", column: "enabled", ddl: "ALTER TABLE columns ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1" },
+  // 字段级召回资产：别名 / 关键词 / 标签。三者语义不同，见 schema.ts 注释与 docs/field-recall-assets-v2-concept.md
+  { table: "columns", column: "aliases", ddl: "ALTER TABLE columns ADD COLUMN aliases TEXT NOT NULL DEFAULT '[]'" },
+  { table: "columns", column: "keywords", ddl: "ALTER TABLE columns ADD COLUMN keywords TEXT NOT NULL DEFAULT '[]'" },
+  { table: "columns", column: "tags", ddl: "ALTER TABLE columns ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'" },
   { table: "semantic_relations", column: "source", ddl: "ALTER TABLE semantic_relations ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'" },
   { table: "semantic_relations", column: "constraint_name", ddl: "ALTER TABLE semantic_relations ADD COLUMN constraint_name TEXT NOT NULL DEFAULT ''" },
   { table: "semantic_relations", column: "conditions", ddl: "ALTER TABLE semantic_relations ADD COLUMN conditions TEXT NOT NULL DEFAULT '[]'" },
+  // 维度退化：role=lookup 的关系会被引擎自动展开，display_columns 是带出的展示列
+  { table: "semantic_relations", column: "role", ddl: "ALTER TABLE semantic_relations ADD COLUMN role TEXT NOT NULL DEFAULT 'join'" },
+  { table: "semantic_relations", column: "display_columns", ddl: "ALTER TABLE semantic_relations ADD COLUMN display_columns TEXT NOT NULL DEFAULT '[]'" },
   { table: "semantic_relations", column: "description", ddl: "ALTER TABLE semantic_relations ADD COLUMN description TEXT NOT NULL DEFAULT ''" },
   { table: "semantic_relations", column: "created_by", ddl: "ALTER TABLE semantic_relations ADD COLUMN created_by TEXT NOT NULL DEFAULT ''" },
   { table: "semantic_relations", column: "created_at", ddl: "ALTER TABLE semantic_relations ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0" },
   { table: "semantic_relations", column: "updated_at", ddl: "ALTER TABLE semantic_relations ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0" },
+  // 轨迹：模型与工具调用的完整记录（DSH 风格轨迹面板的数据源）
+  { table: "turns", column: "trace", ddl: "ALTER TABLE turns ADD COLUMN trace TEXT NOT NULL DEFAULT '[]'" },
+
+  /* ---- 多步分析：结果表台账（docs/multi-step-analysis-landing.md §2.1） ----
+   * 每次 execute_sql 成功都会把结果物化成 mcp_workspace.run_cache.<runId>，
+   * 这些列描述那张表的形状与生命周期。老库补列后 cache_active 默认 0 ——
+   * 语义即「没有结果表」，历史页与查询照常。 */
+  { table: "query_runs", column: "source_run_ids", ddl: "ALTER TABLE query_runs ADD COLUMN source_run_ids TEXT NOT NULL DEFAULT '[]'" },
+  { table: "query_runs", column: "label", ddl: "ALTER TABLE query_runs ADD COLUMN label TEXT NOT NULL DEFAULT ''" },
+  { table: "query_runs", column: "columns_json", ddl: "ALTER TABLE query_runs ADD COLUMN columns_json TEXT NOT NULL DEFAULT '[]'" },
+  { table: "query_runs", column: "masked_columns", ddl: "ALTER TABLE query_runs ADD COLUMN masked_columns TEXT NOT NULL DEFAULT '[]'" },
+  // 未被 maxRows 截断；0 表示原库还有更多数据没取（语义护栏 TRUNCATED_SOURCE 依赖它）
+  { table: "query_runs", column: "is_complete", ddl: "ALTER TABLE query_runs ADD COLUMN is_complete INTEGER NOT NULL DEFAULT 1" },
+  { table: "query_runs", column: "error_code", ddl: "ALTER TABLE query_runs ADD COLUMN error_code TEXT NOT NULL DEFAULT ''" },
+  // 结果表是否仍在 PG 里（降级/失败/过期 GC 后置 0）
+  { table: "query_runs", column: "cache_active", ddl: "ALTER TABLE query_runs ADD COLUMN cache_active INTEGER NOT NULL DEFAULT 0" },
+  { table: "query_runs", column: "expires_at", ddl: "ALTER TABLE query_runs ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0" },
+  // 调用凭证（pat:<last4> / conv:<id>），仅观测用，不参与访问判定
+  { table: "query_runs", column: "scope_key", ddl: "ALTER TABLE query_runs ADD COLUMN scope_key TEXT NOT NULL DEFAULT ''" },
+  // 产出这条结果的轮次：把「同一句提问里跑过的多次查询」聚成一堆（资产面板按轮分组）。
+  // 老数据补成空串 = 归属未知，前端退化到按时间展示，不影响任何读取。
+  { table: "query_runs", column: "turn_id", ddl: "ALTER TABLE query_runs ADD COLUMN turn_id TEXT NOT NULL DEFAULT ''" },
+  // 导出：④⑤⑥ 之后、补探针 LIMIT 之前的那一版 SQL。老数据补空串 = 不可导出，不影响任何读取。
+  { table: "query_runs", column: "export_sql", ddl: "ALTER TABLE query_runs ADD COLUMN export_sql TEXT NOT NULL DEFAULT ''" },
+  // 导出：是否可当明细导出（1 = purpose=export 且 SQL 不含 GROUP BY）
+  { table: "query_runs", column: "export_ready", ddl: "ALTER TABLE query_runs ADD COLUMN export_ready INTEGER NOT NULL DEFAULT 0" },
 ];
 
 /**
@@ -52,10 +104,19 @@ export async function migrate(): Promise<string[]> {
   const colsWrapped = await migrateRelationColumnsToJson();
   if (colsWrapped > 0) applied.push(`semantic_relations.column(JSON 数组，${colsWrapped} 行)`);
 
+  const grainFixed = await migrateGrainToColumnKeys();
+  if (grainFixed > 0) applied.push(`objects.grain(改为粒度键，${grainFixed} 行)`);
+
   // 补建可能缺失的索引（新表在 ensureSchema 里建，这里兜住老库）
   for (const stmt of [
     "CREATE INDEX IF NOT EXISTS rel_left_idx ON semantic_relations(left_table_id)",
     "CREATE INDEX IF NOT EXISTS rel_right_idx ON semantic_relations(right_table_id)",
+    "CREATE INDEX IF NOT EXISTS field_tags_domain_idx ON field_tags(domain)",
+    // 多步分析：按数据源列历史（list_query_runs）、按过期时间做 GC
+    "CREATE INDEX IF NOT EXISTS run_user_list_idx ON query_runs(user_id, datasource_id, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS run_gc_idx ON query_runs(expires_at) WHERE cache_active = 1",
+    // 资产面板按轮次取「这一句提问跑过哪些查询」
+    "CREATE INDEX IF NOT EXISTS run_turn_idx ON query_runs(turn_id) WHERE turn_id != ''",
   ]) {
     try {
       await client.execute(stmt);
@@ -63,7 +124,142 @@ export async function migrate(): Promise<string[]> {
       // 索引已存在
     }
   }
+
+  const seededTags = await seedFieldTags();
+  if (seededTags > 0) applied.push(`field_tags(基线词表 ${seededTags} 条)`);
+
+  const freed = await makeFieldsObjectIdNullable();
+  if (freed) applied.push("fields.object_id(改为可空：指标不再归属单张表)");
+
+  const droppedDomain = await dropObjectsDomain();
+  if (droppedDomain) applied.push(`objects.domain(已删除：业务域改由列标签推导，丢弃 ${droppedDomain} 行历史值)`);
+
+  // 角色权限对齐当前 PERMISSIONS：清掉已下线功能的废键，补给内置角色该有的新权限
+  const rolesReconciled = await reconcileRolePermissions();
+  if (rolesReconciled > 0) applied.push(`roles.permissions(对齐当前权限清单，${rolesReconciled} 个角色)`);
   return applied;
+}
+
+/**
+ * 删除 `objects.domain`（历史遗留的表级业务域）。
+ *
+ * 为什么删：它是扫描期自动归类（`guessDomain`）留下的值，写入入口关闭后只剩残留；
+ * 而 `search_assets` / `get_table_detail` 仍在直读它，于是同一张表在召回工具里是「能源能耗」、
+ * 在浏览工具里是「公有数据」。表级业务域的唯一来源改为**启用列标签的 domain 并集**
+ * （`govern/field-assets.ts` 的 `tableDomains()`），不再需要一个列来存第二份。
+ *
+ * 幂等：列已不存在时直接返回 0。
+ * 数据后果：丢弃有值的历史行（本库 25 行「能源能耗 / 设备物联」等）——这些域在 `field_tags`
+ * 里没有对应标签，本来就只作只读展示，不参与任何召回。
+ */
+async function dropObjectsDomain(): Promise<number> {
+  const info = await client.execute("PRAGMA table_info(objects)");
+  const has = info.rows.some((r) => String(r.name) === "domain");
+  if (!has) return 0;
+
+  // SQLite 3.35+ 支持 DROP COLUMN。objects.domain 没被任何索引引用，可以直接删。
+  // 更老的引擎（理论上不会出现）退化成重建表：把除 domain 之外的列拷过去。
+  const version = await client.execute("SELECT sqlite_version() AS v");
+  const [major, minor] = String(version.rows[0]?.v ?? "0.0").split(".").map(Number);
+  const supportsDrop = major > 3 || (major === 3 && minor >= 35);
+
+  const discarded = await client.execute("SELECT count(*) AS n FROM objects WHERE domain != ''");
+  const rows = Number(discarded.rows[0]?.n ?? 0);
+
+  if (supportsDrop) {
+    await client.execute("ALTER TABLE objects DROP COLUMN domain");
+  } else {
+    const keep = (info.rows.map((r) => String(r.name)) as string[]).filter((n) => n !== "domain");
+    const cols = keep.join(", ");
+    await client.execute("ALTER TABLE objects RENAME TO objects_old");
+    await client.execute(OBJECTS_DDL_WITHOUT_DOMAIN);
+    await client.execute(`INSERT INTO objects (${cols}) SELECT ${cols} FROM objects_old`);
+    await client.execute("DROP TABLE objects_old");
+    await client.execute("CREATE UNIQUE INDEX IF NOT EXISTS objects_uq ON objects(datasource_id, schema_name, name)");
+  }
+  return rows;
+}
+
+/** 老引擎兜底用的 objects 建表语句（与 ddl.ts 保持一致，不含 domain） */
+const OBJECTS_DDL_WITHOUT_DOMAIN = `CREATE TABLE objects (
+  id TEXT PRIMARY KEY,
+  datasource_id TEXT NOT NULL,
+  schema_name TEXT NOT NULL,
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'table',
+  comment TEXT NOT NULL DEFAULT '',
+  display_name TEXT NOT NULL DEFAULT '',
+  description TEXT NOT NULL DEFAULT '',
+  row_count REAL,
+  size_bytes REAL,
+  sensitivity TEXT NOT NULL DEFAULT 'internal',
+  owner TEXT NOT NULL DEFAULT '',
+  certified INTEGER NOT NULL DEFAULT 0,
+  popularity INTEGER NOT NULL DEFAULT 0,
+  last_synced_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  synced_comment TEXT NOT NULL DEFAULT '',
+  time_dimension TEXT NOT NULL DEFAULT '',
+  default_filter TEXT NOT NULL DEFAULT '[]',
+  grain TEXT NOT NULL DEFAULT '[]',
+  grain_note TEXT NOT NULL DEFAULT '',
+  missing INTEGER NOT NULL DEFAULT 0
+)`;
+
+/**
+ * 字段标签词表的基线：只建**词表本身**，不往任何列回填。
+ *
+ * 重要边界（见 docs/field-recall-assets-v2-concept.md §3.5）：
+ *   - 列标签只能人工维护，不做继承、不做回填、不自动生成；
+ *   - 这里的初始词表来自 objects.domain 的既有取值收敛，属于"分类法初始化"，不是数据回填。
+ * 幂等：按 key 去重，已存在的跳过（不覆盖人工改过的 name/domain）。
+ */
+async function seedFieldTags(): Promise<number> {
+  const info = await client.execute("PRAGMA table_info(field_tags)");
+  if (info.rows.length === 0) return 0;
+  let added = 0;
+  for (let i = 0; i < FIELD_TAG_SEEDS.length; i++) {
+    const t = FIELD_TAG_SEEDS[i];
+    const exists = await client.execute({ sql: "SELECT id FROM field_tags WHERE key = ?", args: [t.key] });
+    if (exists.rows.length > 0) continue;
+    await client.execute({
+      sql: "INSERT INTO field_tags (id, key, name, domain, description, enabled, sort_order, created_at) VALUES (?, ?, ?, ?, ?, 1, ?, unixepoch())",
+      args: [`ftag_${t.key.replace(/[^a-z0-9]/gi, "_")}`, t.key, t.name, t.domain, t.description, i],
+    });
+    added++;
+  }
+  return added;
+}
+
+/**
+ * 校验「库里的表结构」是否满足「代码的期望」。
+ *
+ * 为什么要做这件事：drizzle 的 `select()` 会列出 schema.ts 里声明的**全部**列，
+ * 而 SQLite 的补列依赖 migrate.ts —— 只要迁移没跑（老库 / 热更新没重启 / 迁移静默失败），
+ * 就会在**第一次打开相关页面**时抛 `no such column`，而不是在启动时。
+ *
+ * 返回缺失的 `表.列` 列表；空数组表示结构一致。
+ */
+export async function verifySchema(): Promise<string[]> {
+  const missing: string[] = [];
+  const byTable = new Map<string, string[]>();
+  for (const c of COLUMNS) {
+    byTable.set(c.table, [...(byTable.get(c.table) ?? []), c.column]);
+  }
+  for (const [table, wanted] of byTable) {
+    const info = await client.execute(`PRAGMA table_info(${table})`);
+    if (info.rows.length === 0) {
+      missing.push(`${table}（整表缺失）`);
+      continue;
+    }
+    const have = new Set(info.rows.map((r) => String(r.name)));
+    for (const col of wanted) if (!have.has(col)) missing.push(`${table}.${col}`);
+  }
+  // 独立建表（不通过 COLUMNS 补列）的关键表
+  for (const t of ["field_tags"]) {
+    const info = await client.execute(`PRAGMA table_info(${t})`);
+    if (info.rows.length === 0) missing.push(`${t}（整表缺失）`);
+  }
+  return missing;
 }
 
 /**
@@ -94,6 +290,34 @@ async function migrateRelationColumnsToJson(): Promise<number> {
     touched++;
   }
   return touched;
+}
+
+/**
+ * 业务粒度：从「自由文本」改造成「选列得到的粒度键」。
+ *
+ * 早期版本把 grain 存成一句话（如「一行 = 一个订单（order_id）」），现在改成 JSON string[]。
+ * SQLite 不支持改列类型，所以这里做**列重建**；重建前的历史文本搬到 grain_note，
+ * 粒度键留空由治理人员重新勾选——文本里写没写列名无法可靠判定，宁可不猜。
+ *
+ * 幂等：只有 grain 列仍是自由文本（默认值不是 '[]'）时才重建。
+ * 注意：本函数在 COLUMNS 补列循环之后执行，此时 grain_note 一定已存在。
+ */
+async function migrateGrainToColumnKeys(): Promise<number> {
+  const info = await client.execute("PRAGMA table_info(objects)");
+  const grainCol = info.rows.find((r) => String(r.name) === "grain");
+  if (!grainCol) return 0;
+  if (String(grainCol.dflt_value ?? "") === "'[]'") return 0; // 已是粒度键格式
+
+  const legacyRows = await client.execute("SELECT count(*) AS n FROM objects WHERE grain <> ''");
+  const legacy = Number(legacyRows.rows[0]?.n ?? 0);
+
+  // 历史文本原样作为补充说明（已是合法数组的当然是空值，不会命中）
+  await client.execute(
+    "UPDATE objects SET grain_note = trim(grain) WHERE grain <> '' AND trim(grain) <> '[]'",
+  );
+  await client.execute("ALTER TABLE objects DROP COLUMN grain");
+  await client.execute("ALTER TABLE objects ADD COLUMN grain TEXT NOT NULL DEFAULT '[]'");
+  return legacy;
 }
 
 /**
@@ -139,4 +363,103 @@ export async function cleanMachineTranslatedNames(dryRun = false): Promise<{ id:
     }
   }
   return cleaned;
+}
+
+/**
+ * 把 `fields.object_id` 从 NOT NULL 改为可空。
+ *
+ * 指标是「派生字段」，由多个表的字段组合计算得出，**不归属任何单张表**，
+ * 所以它的 object_id 为 null。SQLite 不支持直接改列约束，只能重建表。
+ * 该迁移幂等：已是可空时直接返回 false。
+ */
+async function makeFieldsObjectIdNullable(): Promise<boolean> {
+  const info = await client.execute("PRAGMA table_info(fields)");
+  const col = info.rows.find((r) => String(r.name) === "object_id");
+  if (!col || Number(col.notnull) === 0) return false;
+
+  await client.execute("ALTER TABLE fields RENAME TO fields_old");
+  await client.execute(`CREATE TABLE fields (
+    id TEXT PRIMARY KEY,
+    object_id TEXT,
+    key TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'native',
+    display_name TEXT NOT NULL DEFAULT '',
+    comment TEXT NOT NULL DEFAULT '',
+    position INTEGER NOT NULL DEFAULT 0,
+    data_type TEXT NOT NULL DEFAULT '',
+    semantic_type TEXT NOT NULL DEFAULT 'unknown',
+    role TEXT NOT NULL DEFAULT 'none',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    classification TEXT NOT NULL DEFAULT 'none',
+    aliases TEXT NOT NULL DEFAULT '[]',
+    keywords TEXT NOT NULL DEFAULT '[]',
+    tags TEXT NOT NULL DEFAULT '[]',
+    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+  )`);
+  await client.execute("INSERT INTO fields SELECT * FROM fields_old");
+  await client.execute("DROP TABLE fields_old");
+  // 原生字段在同表内 key 唯一；派生字段不归属表，不参与该约束
+  await client.execute("CREATE UNIQUE INDEX IF NOT EXISTS fields_uq ON fields(object_id, key) WHERE object_id IS NOT NULL");
+  await client.execute("CREATE INDEX IF NOT EXISTS fields_kind_idx ON fields(kind)");
+  return true;
+}
+
+/**
+ * 把已落库角色的权限清单对齐到当前代码。
+ *
+ * 为什么需要：`roles.permissions` 是**落库的 JSON 快照**，而权限清单在
+ * `validation.ts` 里随功能演进。删功能时（如原 `glossary:*` 术语链路下线）旧键会留在库里；
+ * 加功能时（如 `data:export` / `settings:write`）老库里的角色又拿不到新键。
+ * 结果是「一个角色既有一半废键、又缺一半新能力」，而 `can()` 只做包含判断，不会报错，
+ * 只表现为「某个按钮点了没反应 / 某个接口 403」，极难排查（管理员因为 `isAdmin` 短路看不出问题）。
+ *
+ * 处理方式：
+ *   - **废弃键**（不在当前 `PERMISSIONS` 里）→ 直接删除，它们已不对应任何能力；
+ *   - **新增键**（当前有、角色没有）→ 只补给「内置角色」（key 在 `BUILTIN_ROLES` 里），
+ *     且按该角色的**功能定位**增量补，而不是统一全给（否则「只读访客」会突然能改治理资产）。
+ *
+ * 幂等：没有任何变化时返回 0，不写库。
+ */
+const BUILTIN_ROLE_UPGRADES: Record<string, string[]> = {
+  // 内置角色 → 新增功能时默认应获得的权限
+  admin: [],
+  analyst: ["data:export"],
+  biz_user: ["data:export"],
+  viewer: [],
+  demo_full_access: [],
+};
+
+async function reconcileRolePermissions(): Promise<number> {
+  const { PERMISSIONS } = await import("../validation");
+  const valid = new Set(Object.keys(PERMISSIONS));
+  let changed = 0;
+
+  const rows = await client.execute("SELECT id, key, permissions FROM roles");
+  for (const row of rows.rows) {
+    const key = String(row.key);
+    const id = String(row.id);
+    let current: string[];
+    try {
+      const parsed = JSON.parse(String(row.permissions ?? "[]"));
+      if (!Array.isArray(parsed)) continue;
+      current = parsed.filter((x): x is string => typeof x === "string");
+    } catch {
+      continue;
+    }
+
+    const kept = current.filter((p) => valid.has(p));
+    const additions = (BUILTIN_ROLE_UPGRADES[key] ?? []).filter((p) => !kept.includes(p));
+    const next = [...kept, ...additions];
+
+    // 顺序无关，按集合比较，避免每次都写库
+    const same = next.length === current.length && next.every((p) => current.includes(p));
+    if (same) continue;
+
+    await client.execute({
+      sql: "UPDATE roles SET permissions = ? WHERE id = ?",
+      args: [JSON.stringify(next), id],
+    });
+    changed++;
+  }
+  return changed;
 }

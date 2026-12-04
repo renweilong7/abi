@@ -9,7 +9,7 @@
 import { createClient } from "@libsql/client";
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { createHash, createCipheriv, randomBytes, scryptSync } from "node:crypto";
+import { randomBytes, scryptSync } from "node:crypto";
 
 const ROOT = process.cwd();
 const DATA_DIR = path.join(ROOT, "data");
@@ -17,19 +17,9 @@ mkdirSync(DATA_DIR, { recursive: true });
 const ABI_DB = path.join(DATA_DIR, "abi.db");
 const DEMO_DB = path.join(DATA_DIR, "demo.db");
 
-function secret(): string {
-  return process.env.ABI_SECRET ?? "abi-dev-secret-change-me-in-production";
-}
 function hashPassword(password: string): string {
   const salt = randomBytes(16).toString("hex");
   return `scrypt$${salt}$${scryptSync(password, salt, 64).toString("hex")}`;
-}
-function encrypt(plain: string): string {
-  const key = createHash("sha256").update(secret()).update("enc").digest();
-  const iv = randomBytes(12);
-  const cipher = createCipheriv("aes-256-gcm", key, iv);
-  const enc = Buffer.concat([cipher.update(plain, "utf8"), cipher.final()]);
-  return `v1:${iv.toString("base64")}:${cipher.getAuthTag().toString("base64")}:${enc.toString("base64")}`;
 }
 const id = () => randomBytes(9).toString("hex");
 const now = () => Math.floor(Date.now() / 1000);
@@ -243,6 +233,8 @@ async function seedPlatform(demoTables: number, demoOrders: number) {
   // 与线上老库保持一致：执行幂等迁移
   const { migrate } = await import("../src/server/db/migrate");
   await migrate();
+  // 权限清单以 validation.ts 为唯一来源（seed 不再手抄一份，见下方 perm 的注释）
+  const { PERMISSIONS } = await import("../src/server/validation");
 
   // 库已存在：只补结构，不写演示数据。
   // 演示数据里的 id（object_id / table_id 等）每次运行都会重新生成，
@@ -262,25 +254,51 @@ async function seedPlatform(demoTables: number, demoOrders: number) {
   }
 
   const t = now();
+  /**
+   * 权限清单的唯一来源是 `validation.ts` 的 `PERMISSIONS`。
+   *
+   * 这里**不再手抄一份**：以前 seed 自己维护 `PERM`，删掉术语链路后仍留着
+   * `glossary:read/write`，同时漏掉了后来新增的 `data:export` / `settings:write` ——
+   * 于是新建的库里，管理员以外的角色（甚至在 `isAdmin` 之外的判断路径上）
+   * 会拿到一份「有一半是废键、另一半缺项」的权力清单。从定义处派生，漂移就不会再发生。
+   */
   const perm = {
     admin: "*",
     analyst: [
       "catalog:read", "catalog:write", "source:read", "scan:run",
-      "glossary:read", "glossary:write", "metric:read", "metric:write",
-      "quality:read", "quality:write",
-      "ask:use", "audit:read",
+      "metric:read", "metric:write", "quality:read", "quality:write",
+      "ask:use", "data:export", "audit:read",
     ],
-    biz: ["catalog:read", "glossary:read", "metric:read", "quality:read", "ask:use"],
-    viewer: ["catalog:read", "glossary:read", "metric:read"],
+    biz: ["catalog:read", "metric:read", "quality:read", "ask:use", "data:export"],
+    viewer: ["catalog:read", "metric:read"],
+    /**
+     * 开源版「开箱即用」用的角色：**拥有全部功能权限，且不受数据范围限制**。
+     *
+     * 为什么不是「删掉权限」：权限（行级过滤 / 列级遮蔽 / 表级白名单）是 ABI 的
+     * 安全底座，也是治理能力的来源。删掉它得到的不是「精简版」，而是
+     * 「谁都能查全库、脱敏失效」的版本 —— 出事的是使用者的数据、背锅的是平台。
+     *
+     * 正确做法是**降低配置门槛**：装在本地、库是自己的、只有自己一个人用的时候，
+     * 不该逼用户先配角色、授权、数据范围才能问第一个问题。
+     * 需要治理时，把用户换回 analyst / biz_user 即可，体系原样都在。
+     */
+    demo: Object.keys(PERMISSIONS),
   };
 
   /* 角色 */
-  const roleId = { admin: id(), analyst: id(), biz: id(), viewer: id() };
+  const roleId = { admin: id(), analyst: id(), biz: id(), viewer: id(), demo: id() };
   const roleRows = [
-    [roleId.admin, "admin", "超级管理员", "拥有全部权限，含用户、权限与模型配置", JSON.stringify(Object.keys(PERM))],
+    [roleId.admin, "admin", "超级管理员", "拥有全部权限，含用户、权限与模型配置", JSON.stringify(Object.keys(PERMISSIONS))],
     [roleId.analyst, "analyst", "数据分析师", "治理资产维护 + 智能问数，可查看全量数据", JSON.stringify(perm.analyst)],
     [roleId.biz, "biz_user", "业务用户", "面向业务人员的问数角色，受数据范围限制", JSON.stringify(perm.biz)],
     [roleId.viewer, "viewer", "只读访客", "仅浏览数据目录与指标口径", JSON.stringify(perm.viewer)],
+    [
+      roleId.demo,
+      "demo_full_access",
+      "演示·全放行",
+      "开源版开箱即用：全部功能权限、不受数据范围限制。仅适合本机单人使用，接入真实数据前请换回受控角色",
+      JSON.stringify(perm.demo),
+    ],
   ];
   for (const r of roleRows) {
     await db.execute({ sql: "INSERT INTO roles SELECT ?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM roles WHERE key = ?)", args: [r[0], r[1], r[2], r[3], r[4], 1, t, r[1]] });
@@ -301,6 +319,14 @@ async function seedPlatform(demoTables: number, demoOrders: number) {
     });
     await db.execute({ sql: "INSERT OR IGNORE INTO user_roles VALUES (?,?)", args: [uid as string, rid as string] });
   }
+  /**
+   * 给「数据分析师」再挂一个「演示·全放行」。
+   *
+   * 为什么不直接换掉原本的受限角色：演示环境的价值之一就是**同一问题对比不同权限**的结果
+   * （行级过滤、脱敏）。挂上全放行后 analyst 不再受限，但那两个受限角色（east / viewer）
+   * 与「超级管理员」都还在，对比路径不受影响；而开源用户拿到的第一个账号就该能直接问数。
+   */
+  await db.execute({ sql: "INSERT OR IGNORE INTO user_roles VALUES (?,?)", args: [analystId, roleId.demo] });
 
   /* 数据源：演示 SQLite */
   const dsId = id();
@@ -366,18 +392,29 @@ async function seedPlatform(demoTables: number, demoOrders: number) {
     [id(), "role", roleId.biz, dsId, "*", "allow", scopeEast],
     [id(), "role", roleId.biz, dsId, "dim_customer", "allow", scopeMask],
     [id(), "user", viewerId, dsId, "*", "deny", null],
+    /**
+     * 「演示·全放行」：整库放行、**不挂数据范围**（不脱敏、不过滤）。
+     *
+     * 这是开源版的开箱即用路径：装在本机、库是自己的、只有自己一个人用 ——
+     * 不该为了问第一个问题先配角色、授权、数据范围。
+     * 注意它**没有绕过**任何权限体系：仍然走 grant → 可见表 → 闸门这条线，
+     * 只是把所有表都授权了、把数据范围留空。接入真实数据时把用户换回受控角色即可。
+     */
+    [id(), "role", roleId.demo, dsId, "*", "allow", null],
   ];
   for (const g of grants) {
     await db.execute({ sql: "INSERT INTO datasource_grants VALUES (?,?,?,?,?,?,?)", args: g as never[] });
   }
 
   /* 数据目录（模拟一次扫描的结果，真实环境由「扫描」生成） */
+  // 表级业务域不再存在（objects.domain 已删）：演示库也不写 domain，
+  // 由字段标签推导（见 src/server/govern/field-assets.ts 的 tableDomains）。
   const tables = [
-    ["fact_orders", "订单事实表", "每一笔销售订单明细", "销售交易", "internal", 1, demoOrders],
-    ["dim_customer", "客户维度表", "客户主数据，含联系方式（敏感）", "客户主数据", "confidential", 1, 120],
-    ["dim_product", "商品维度表", "商品与价格", "商品主数据", "internal", 1, 10],
-    ["dim_region", "区域维度表", "大区与省份", "客户主数据", "public", 0, 10],
-    ["fact_visits", "访问行为事实表", "客户访问与浏览行为", "行为分析", "internal", 0, 6000],
+    ["fact_orders", "订单事实表", "每一笔销售订单明细", "internal", 1, demoOrders],
+    ["dim_customer", "客户维度表", "客户主数据，含联系方式（敏感）", "confidential", 1, 120],
+    ["dim_product", "商品维度表", "商品与价格", "internal", 1, 10],
+    ["dim_region", "区域维度表", "大区与省份", "public", 0, 10],
+    ["fact_visits", "访问行为事实表", "客户访问与浏览行为", "internal", 0, 6000],
   ];
   const objId: Record<string, string> = {};
   /** 演示表的时间维度：直接在数据目录上配置 */
@@ -385,18 +422,28 @@ async function seedPlatform(demoTables: number, demoOrders: number) {
     fact_orders: "order_date",
     fact_visits: "visit_date",
   };
-  for (const [name, display, comment, domain, sens, cert, rows] of tables) {
+  /** 演示表的业务粒度键：哪几列的组合唯一定位一行（随 get_table_detail 下发给模型） */
+  const grainOf: Record<string, string[]> = {
+    fact_orders: ["order_id"],
+    dim_customer: ["customer_id"],
+    dim_product: ["product_id"],
+    dim_region: ["region_id"],
+    fact_visits: ["visit_id"],
+  };
+  for (const [name, display, comment, sens, cert, rows] of tables) {
     const oid = id();
     objId[name as string] = oid;
     await db.execute({
-      sql: "INSERT INTO objects VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-      // 列顺序见 src/server/db/ddl.ts 的 objects 表定义（含 synced_comment / time_dimension）
+      // 显式列名：objects 的列顺序不再与这里的位置绑定（domain 已删除）
+      sql: "INSERT INTO objects (id,datasource_id,schema_name,name,kind,comment,display_name,description,row_count,size_bytes,sensitivity,owner,certified,popularity,last_synced_at,synced_comment,time_dimension,grain,grain_note,missing) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
       args: [
         oid, dsId, "main", name as string, "table", comment as string, display as string,
-        comment as string, rows as number, 0, sens as string, domain as string, "", cert as number, 0,
+        comment as string, rows as number, 0, sens as string, "", cert as number, 0,
         t, /* last_synced_at */
         comment as string, /* synced_comment */
         timeDim[name as string] ?? "", /* time_dimension */
+        JSON.stringify(grainOf[name as string] ?? []), /* grain */
+        "", /* grain_note */
         0, /* missing */
       ],
     });
@@ -438,33 +485,45 @@ async function seedPlatform(demoTables: number, demoOrders: number) {
   for (let i = 0; i < cols.length; i++) {
     const [tbl, name, type, sem, cls, comment, pk, display] = cols[i];
     await db.execute({
-      sql: "INSERT INTO columns SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM columns WHERE object_id = ? AND name = ?)",
       // 列顺序：id, object_id, name, position, data_type, semantic_type, role, enabled,
-      //          comment, display_name, classification, is_pk, is_nullable, stats
+      //          comment, display_name, classification, is_pk, is_nullable, stats,
+      //          aliases, keywords, tags
+      // 后三列是字段级召回资产（见 docs/field-recall-assets-v2-concept.md），
+      // 演示数据不预置，全部给空数组 —— 新建库必须把 17 列都写全，
+      // 否则 `INSERT INTO columns SELECT` 会因为列数不匹配直接失败（开源用户第一次 `npm run db:seed` 就卡在这里）。
+      sql: "INSERT INTO columns SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM columns WHERE object_id = ? AND name = ?)",
       args: [
         id(), objId[tbl], name, i, type, sem,
         // 业务角色默认：数值型→指标，其余→维度
         sem === "measure" ? "metric" : "dimension",
         1, /* enabled */
         comment, display, cls, pk, name === "order_id" || name === "customer_id" ? 0 : 1, "{}",
+        "[]", "[]", "[]",
         objId[tbl], name,
       ],
     });
   }
 
   /* 业务术语 */
+  //
+  // 定位（docs/semantic-assets-concept.md）：术语只承载**不可执行的解释**，
+  // 不再承载计算口径与字段绑定。
+  //   - 能算成一个数的（销售额、客单价）→ 指标（见下方 metricSeeds）
+  //   - 能当条件用的（有效订单、大区）   → 表级默认筛选 / 字段取值约束
+  //   - 只是解释的（履约、SKU）         → 术语
+  //
+  // 原先这里放了销售额/订单量/客单价/活跃客户/大区/有效订单六条，其中前四条与指标完全重复，
+  // 后两条本质是谓词。这正是"同一件事填两处、模型不知道按哪个算"的来源，已按新定义清理。
   const glossaryTerms = [
-    ["销售额", ["营收", "销售金额", "成交额", "GMV"], "已完成订单的订单金额合计（不含取消与退款），按 order_date 归期。", "销售交易", "approved", [{ datasourceId: dsId, object: "fact_orders", column: "amount" }]],
-    ["订单量", ["单量", "成交单数"], "已完成状态的订单笔数。", "销售交易", "approved", [{ datasourceId: dsId, object: "fact_orders", column: "order_id" }]],
-    ["客单价", ["平均订单金额", "AOV"], "销售额 ÷ 订单量，反映单笔成交规模。", "销售交易", "approved", [{ datasourceId: dsId, object: "fact_orders", column: "amount" }]],
-    ["活跃客户", ["活跃用户", "活跃客户数"], "统计周期内至少有一笔访问或下单的客户。", "客户主数据", "approved", [{ datasourceId: dsId, object: "fact_visits", column: "customer_id" }]],
-    ["大区", ["区域", "片区"], "销售管理口径：华东、华北、华南、西南、西北五个大区。", "客户主数据", "approved", [{ datasourceId: dsId, object: "dim_region", column: "region_name" }]],
-    ["有效订单", ["有效单"], "order_status 为「已完成」的订单，不含取消与退款。", "销售交易", "approved", [{ datasourceId: dsId, object: "fact_orders", column: "order_status" }]],
+    ["GMV", ["商品交易总额", "成交总额"], "含未支付订单、含退货前金额的商品交易总额，与「销售额」不同：销售额只统计已完成订单。", "销售交易", "approved"],
+    ["履约", ["履约完成", "履单"], "从商家发货到买家签收的完整过程。履约状态与订单状态不是一回事。", "物流履约", "approved"],
+    ["SKU", ["最小库存单位"], "库存管理的最小单位，一个商品可对应多个 SKU（如颜色/尺码）。", "商品主数据", "approved"],
+    ["退款与销售额的关系", ["退货口径"], "退款不计入销售额：销售额只统计 order_status = 「已完成」的订单，已取消与已退款订单均不参与计算。", "销售交易", "approved"],
   ];
-  for (const [term, syn, def, domain, status, bindings] of glossaryTerms) {
+  for (const [term, syn, def, domain, status] of glossaryTerms) {
     await db.execute({
-      sql: "INSERT INTO glossary SELECT ?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM glossary WHERE term = ?)",
-      args: [id(), term as string, JSON.stringify(syn), def as string, domain as string, "陈分析师", status as string, JSON.stringify(bindings), t, term as string],
+      sql: "INSERT INTO glossary (id, term, synonyms, definition, domain, owner, status, bindings, created_at) SELECT ?,?,?,?,?,?,?,'[]',? WHERE NOT EXISTS (SELECT 1 FROM glossary WHERE term = ?)",
+      args: [id(), term as string, JSON.stringify(syn), def as string, domain as string, "陈分析师", status as string, t, term as string],
     });
   }
 
@@ -580,14 +639,6 @@ async function seedPlatform(demoTables: number, demoOrders: number) {
     );
   }
 }
-
-// 权限清单（与 src/server/validation.ts 保持一致）
-const PERM: Record<string, string> = {
-  "catalog:read": "", "catalog:write": "", "source:read": "", "source:write": "", "scan:run": "",
-  "glossary:read": "", "glossary:write": "", "metric:read": "", "metric:write": "",
-  "quality:read": "", "quality:write": "",
-  "ask:use": "", "user:read": "", "user:write": "", "model:write": "", "audit:read": "",
-};
 
 async function main() {
   const force = process.argv.includes("--force");

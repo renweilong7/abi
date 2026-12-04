@@ -6,16 +6,16 @@ export const PERMISSIONS = {
   "source:read": "查看数据源",
   "source:write": "新增 / 修改数据源",
   "scan:run": "触发元数据扫描与探查",
-  "glossary:read": "查看业务术语",
-  "glossary:write": "维护业务术语",
   "metric:read": "查看指标",
   "metric:write": "维护指标口径",
   "quality:read": "查看质量规则与结果",
   "quality:write": "维护质量规则并执行",
   "ask:use": "使用智能问数",
+  "data:export": "导出数据（把查询结果下载成文件）",
   "user:read": "查看用户与角色",
   "user:write": "维护用户、角色、授权与数据范围",
   "model:write": "维护大模型配置",
+  "settings:write": "维护系统设置（检索 TopN 等）",
   "audit:read": "查看审计日志与问数记录",
 } as const;
 
@@ -95,16 +95,6 @@ export const scopeInput = z.object({
 
 /* ------------------------------------------------------------------ 治理 */
 
-export const glossaryInput = z.object({
-  term: z.string().min(1, "请填写术语"),
-  synonyms: z.array(z.string()).default([]),
-  definition: z.string().default(""),
-  domain: z.string().default(""),
-  owner: z.string().default(""),
-  status: z.enum(["draft", "approved", "deprecated"]).default("draft"),
-  bindings: z.array(z.object({ datasourceId: z.string(), object: z.string(), column: z.string().default("") })).default([]),
-});
-
 export const metricInput = z.object({
   code: z.string().min(1, "请填写指标编码"),
   name: z.string().min(1, "请填写指标名称"),
@@ -144,7 +134,11 @@ export const modelInput = z.object({
   model: z.string().min(1, "请填写模型名称"),
   apiKey: z.string().default(""),
   temperature: z.coerce.number().min(0).max(2).default(0),
-  maxTokens: z.coerce.number().int().min(256).max(32000).default(2048),
+  /**
+   * 输出 token 上限。0 = 不限制（不发送 max_tokens，交给服务端默认值）。
+   * 默认 0：推理型模型在小上限下常在推理阶段耗尽预算，返回空正文。
+   */
+  maxTokens: z.coerce.number().int().min(0).max(32000).default(0),
   isDefault: z.coerce.boolean().default(false),
 });
 
@@ -172,10 +166,26 @@ export const askInput = z.object({
   question: z.string().min(1, "请输入问题").max(2000),
   conversationId: z.string().nullable().default(null),
   datasourceId: z.string().nullable().default(null),
+  /** HITL：用户在澄清卡片上的作答 */
+  clarifyAnswer: z
+    .object({
+      selected: z.array(z.string()).optional(),
+      text: z.string().max(1000).optional(),
+    })
+    .nullable()
+    .default(null),
+});
+
+/** 系统设置：目前只有检索参数 */
+export const settingsInput = z.object({
+  recall: z
+    .object({
+      maxTables: z.number().int().min(1).max(20).optional(),
+    })
+    .optional(),
 });
 
 export type ScopeInput = z.infer<typeof scopeInput>;
-export type GlossaryInput = z.infer<typeof glossaryInput>;
 export type MetricInput = z.infer<typeof metricInput>;
 export type QualityRuleInput = z.infer<typeof qualityRuleInput>;
 export type ModelInput = z.infer<typeof modelInput>;

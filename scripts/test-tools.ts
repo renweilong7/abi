@@ -1,0 +1,595 @@
+/**
+ * L1 单元评测 · 工具层（无需 LLM 即可运行）
+ *
+ *   npx tsx scripts/test-tools.ts
+ *
+ * 覆盖：
+ *   - registry：Zod → JSON Schema（MCP 描述）、参数校验、未知入参不越界
+ *   - 工具定义完整性：8 个工具齐全、描述不为空、入参 schema 可转 JSON Schema
+ *   - search_assets 的 L1 recall：给定 query，期望表出现在 TopK 的命中率（需要库里有数据才有意义）
+ *   - browse_catalog：无关键词冷启动（过滤 / 分页 / 业务域计数 / 越权不外泄），是 search_assets 的**浏览模态**
+ *   - execute_sql 前置管线：中文别名、方言引号、禁止 DDL、空表清单拒绝
+ *   - 结果表台账：runId 归属校验（别人的结果一律 not_found）
+ *
+ * 说明：涉及数据库的用例在库为空时自动跳过（打印 SKIP），不把「没数据」当成失败。
+ */
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { TEMP_DB_SCRIPT } from "./fixtures/browse-catalog-tempdb";
+import { client, db } from "../src/server/db";
+import { columns, datasources, fieldTags, objects, userRoles, users } from "../src/server/db/schema";
+import { eq } from "drizzle-orm";
+import { ALL_TOOLS, describeTools, getToolDef, runTool, toolNames, zodToJsonSchema } from "../src/server/tools/registry";
+import { buildToolContext } from "../src/server/tools/context-builder";
+import { listDatasourcesInput } from "../src/server/tools/list-datasources";
+import { searchAssetsInput } from "../src/server/tools/search-assets";
+import { browseCatalogInput, UNCLASSIFIED_DOMAIN } from "../src/server/tools/browse-catalog";
+import { executeSqlInput } from "../src/server/tools/execute-sql";
+import { resolveRunMeta } from "../src/server/tools/result-runs";
+import { truncateRows } from "../src/server/connectors";
+import { initializeResult } from "../src/server/mcp/server";
+import { fixChineseIdentifiers } from "../src/server/sql/fixup";
+import { guardSql } from "../src/server/sql/guard";
+import type { SessionUser } from "../src/server/auth";
+
+let passed = 0;
+let failed = 0;
+let skipped = 0;
+
+/** browse_catalog 的返回形状（只测用到的字段；避免脚本里维护第三份类型） */
+type BrowseOut = {
+  hint: string;
+  assetType: "table" | "metric";
+  items: { objectId: string; name: string; certified: boolean; columns?: unknown; defaultFilter?: unknown }[];
+  page: { offset: number; limit: number; total: number; hasMore: boolean };
+  domains?: { domain: string; count: number; certifiedCount: number }[];
+  totals: { tables: number; metrics: number };
+  inaccessibleTableCount?: number;
+  nextStep?: string;
+};
+
+async function test(name: string, fn: () => void | Promise<void>) {
+  try {
+    await fn();
+    passed++;
+    console.log(`  ✓ ${name}`);
+  } catch (e) {
+    failed++;
+    console.error(`  ✗ ${name}\n    ${(e as Error).message}`);
+  }
+}
+
+function skip(name: string, why: string) {
+  skipped++;
+  console.log(`  ⊘ ${name}（跳过：${why}）`);
+}
+
+const EXPECTED_TOOLS = [
+  "list_datasources",
+  "search_assets",
+  "browse_catalog",
+  "get_table_detail",
+  "get_table_relations",
+  "execute_sql",
+  "export_data",
+  "list_query_runs",
+];
+
+/* ================================================================== 注册器 */
+
+console.log("\n[工具注册器]");
+
+await test("9 个工具全部注册，名称与设计文档一致", () => {
+  assert.deepEqual(toolNames().sort(), [...EXPECTED_TOOLS].sort());
+});
+
+await test("MCP 只暴露数据治理工具：不含 ask_user（外部 Agent 自带提问能力）", () => {
+  // ask_user 只给 ABI 内置 Agent 用（见 server/agent/ask-user.ts）。
+  // 若哪天有人把它塞进 ALL_TOOLS，外部 Agent（Codex / Claude Code）里会出现两个「问用户」工具。
+  assert.ok(!toolNames().includes("ask_user"), "ask_user 不能出现在 MCP 工具表里");
+  assert.ok(!describeTools().some((t) => t.name === "ask_user"));
+});
+
+await test("每个工具都有非空描述（模型靠它决定调不调）", () => {
+  for (const t of ALL_TOOLS) {
+    assert.ok(t.description.length > 30, `${t.name} 的描述太短`);
+  }
+});
+
+/**
+ * 防回归：工具编排交给模型，别又在给模型看的文案里写回固定流程。
+ * 硬约束（如「必须带上默认筛选」「不要越权」）允许保留 —— 这里只禁「跨工具的顺序规定」。
+ */
+const ORDERING_PHRASES = ["第一步", "推荐顺序", "必须先调用", "之前必须调用", "必须再用", "然后再用", "按以下顺序"];
+
+await test("MCP instructions 不规定调用顺序，只声明事实与边界", () => {
+  const { instructions } = initializeResult({ protocolVersion: "2025-06-18" }) as { instructions: string };
+  for (const p of ORDERING_PHRASES) {
+    assert.ok(!instructions.includes(p), `instructions 里仍规定顺序：「${p}」`);
+  }
+  // 必须保留的两条绝对边界
+  assert.ok(instructions.includes("数据权限"), "instructions 应说明权限自动套用");
+  assert.ok(instructions.includes("execute_sql"), "instructions 应指明 SQL 执行入口");
+  // 明确把编排权交给模型
+  assert.ok(instructions.includes("自行规划"), "instructions 应把调用顺序交还给模型");
+});
+
+await test("工具描述里不夹带跨工具的顺序规定", () => {
+  for (const t of ALL_TOOLS) {
+    for (const p of ORDERING_PHRASES) {
+      assert.ok(!t.description.includes(p), `${t.name} 的描述里仍规定顺序：「${p}」`);
+    }
+  }
+});
+
+await test("每个工具的入参都能转成 JSON Schema 对象", () => {
+  for (const d of describeTools()) {
+    assert.equal(d.inputSchema.type, "object", d.name);
+    assert.ok(d.inputSchema.properties, `${d.name} 没有 properties`);
+  }
+});
+
+await test("JSON Schema 带上字段说明与必填约束", () => {
+  const s = zodToJsonSchema(searchAssetsInput) as Record<string, unknown>;
+  assert.deepEqual(s.required, ["query"]);
+  const props = s.properties as Record<string, { description?: string }>;
+  assert.ok(props.query.description && props.query.description.length > 3);
+});
+
+await test("browse_catalog 是「无关键词」的浏览入口：除 assetType 外全部可选", () => {
+  const s = zodToJsonSchema(browseCatalogInput) as Record<string, unknown>;
+  // 冷启动时 Agent 可能什么都不传：没有 required 才允许这样调
+  assert.equal(s.required, undefined);
+  const props = s.properties as Record<string, { description?: string; enum?: string[] }>;
+  assert.deepEqual(props.assetType.enum, ["table", "metric"]);
+  for (const key of ["domain", "certifiedOnly", "offset", "limit", "datasourceId"]) {
+    assert.ok(props[key], `缺少入参 ${key}`);
+  }
+  assert.ok(props.domain.description?.includes(UNCLASSIFIED_DOMAIN), "domain 的说明应告诉 Agent 如何只看未分类");
+  // 分页参数有上界：防止一次把整库拉回来
+  assert.equal(browseCatalogInput.safeParse({ limit: 201 }).success, false);
+  assert.equal(browseCatalogInput.safeParse({ offset: -1 }).success, false);
+  assert.equal(browseCatalogInput.safeParse({ assetType: "column" }).success, false);
+});
+
+await test("参数校验失败返回 invalid_input，而不是抛异常", async () => {
+  const ctx = fakeContext();
+  const { result } = await runTool(getToolDef("get_table_detail")!, { datasourceId: "x" }, ctx);
+  assert.equal(result.ok, false);
+  if (!result.ok) assert.equal(result.error.code, "invalid_input");
+});
+
+await test("未知工具名返回 undefined（MCP 层转 -32602）", () => {
+  assert.equal(getToolDef("does_not_exist"), undefined);
+});
+
+await test("审计回调在成功与失败时都被调用一次", async () => {
+  const entries: string[] = [];
+  const ctx = fakeContext((e) => entries.push(`${e.tool}:${e.status}`));
+  await runTool(getToolDef("list_datasources")!, {}, ctx);
+  await runTool(getToolDef("get_table_detail")!, {}, ctx);
+  assert.equal(entries.length, 2);
+  assert.ok(entries.some((e) => e.endsWith(":error")), "校验失败也要留审计");
+});
+
+/* ================================================================== 前置安全 */
+
+console.log("\n[execute_sql 前置管线]");
+
+await test("中文别名按方言加引号（S2 修复）", () => {
+  assert.equal(fixChineseIdentifiers("SELECT a AS 时点 FROM t", "mysql").sql, "SELECT a AS `时点` FROM t");
+  assert.equal(fixChineseIdentifiers("SELECT a AS 时点 FROM t", "postgres").sql, 'SELECT a AS "时点" FROM t');
+});
+
+await test("闸门拒绝 DDL / 多语句 / 系统库", () => {
+  const allowed = [{ schema: "main", name: "t" }];
+  assert.equal(guardSql("DROP TABLE t", "sqlite", { allowedTables: allowed }).ok, false);
+  assert.equal(guardSql("SELECT 1 FROM t; DELETE FROM t", "sqlite", { allowedTables: allowed }).ok, false);
+  assert.equal(guardSql("SELECT * FROM pg_catalog.pg_tables", "postgres", { allowedTables: allowed }).ok, false);
+});
+
+await test("闸门自动补 LIMIT（探针 = maxRows + 1）且尊重已有 LIMIT", () => {
+  const allowed = [{ schema: "main", name: "t" }];
+  const r1 = guardSql("SELECT * FROM t", "sqlite", { allowedTables: allowed }, 200);
+  assert.equal(r1.ok, true);
+  // 补的是 maxRows + 1：多取的一行让 execute_sql 能判定「原库还有更多」（见 guard.ts 注释）
+  if (r1.ok) assert.match(r1.sql, /LIMIT 201$/);
+  const r2 = guardSql("SELECT * FROM t LIMIT 7", "sqlite", { allowedTables: allowed }, 200);
+  assert.equal(r2.ok, true);
+  if (r2.ok) assert.doesNotMatch(r2.sql, /LIMIT 200/);
+});
+
+await test("入参上限被 schema 收紧（maxRows 最大 1000：中间结果要物化成 PG 表）", () => {
+  assert.equal(executeSqlInput.safeParse({ datasourceId: "d", sql: "SELECT 1", maxRows: 1001 }).success, false);
+  assert.equal(executeSqlInput.safeParse({ datasourceId: "d", sql: "SELECT 1", maxRows: 1000 }).success, true);
+});
+
+await test("多余入参被 .strict() 拒绝（模型写错参数名要立刻报错）", () => {
+  assert.equal(executeSqlInput.safeParse({ datasourceId: "d", sql: "SELECT 1", saveAs: "step1" }).success, false);
+});
+
+await test("label 是纯展示字段，可传可不传", () => {
+  assert.equal(executeSqlInput.safeParse({ datasourceId: "d", sql: "SELECT 1", label: "华东区VIP客户订单" }).success, true);
+  assert.equal(executeSqlInput.safeParse({ datasourceId: "d", sql: "SELECT 1", label: "x".repeat(129) }).success, false);
+});
+
+console.log("\n[驱动 maxRows 硬上界（roadmap X1）]");
+
+const mkRows = (n: number) => Array.from({ length: n }, (_, i) => ({ i }));
+
+test("truncateRows：超过 maxRows 时截断并标记 truncated", () => {
+  const r = truncateRows([], mkRows(101), Date.now(), 100);
+  assert.equal(r.rows.length, 100);
+  assert.equal(r.truncated, true);
+});
+
+test("truncateRows：恰好等于 maxRows 不算截断", () => {
+  const r = truncateRows([], mkRows(100), Date.now(), 100);
+  assert.equal(r.rows.length, 100);
+  assert.equal(r.truncated, undefined);
+});
+
+test("truncateRows：未传 maxRows 时全量返回、不标截断", () => {
+  const r = truncateRows([], mkRows(5000), Date.now(), undefined);
+  assert.equal(r.rows.length, 5000);
+  assert.equal(r.truncated, undefined);
+});
+
+test("truncateRows：maxRows<=0 视作不限", () => {
+  const r = truncateRows([], mkRows(10), Date.now(), 0);
+  assert.equal(r.rows.length, 10);
+  assert.equal(r.truncated, undefined);
+});
+
+console.log("\n[结果表台账：runId 归属与过期]");
+
+await test("别人的 runId 一律当「不存在」（不泄露存在性）", async () => {
+  const r = await resolveRunMeta("run_notmine123", "u_no_such_user");
+  assert.equal(r.ok, false);
+  if (!r.ok) assert.equal(r.reason, "not_found");
+});
+
+await test("未知 runId 返回 not_found", async () => {
+  const r = await resolveRunMeta("run_missing0001", "u1");
+  assert.equal(r.ok, false);
+});
+
+/* ================================================================== 真实数据（可选） */
+
+console.log("\n[真实数据：search_assets recall / get_table_detail 完整性]");
+
+const ds = (await db.select().from(datasources).limit(1))[0];
+const admin = (await db.select().from(users).where(eq(users.isAdmin, 1)).limit(1))[0];
+const objectCount = ds ? (await db.select({ id: objects.id }).from(objects).where(eq(objects.datasourceId, ds.id)).limit(1)).length : 0;
+
+if (!ds || !admin || objectCount === 0) {
+  skip("search_assets recall", "库里没有数据源 / 管理员 / 表");
+  skip("get_table_detail 完整性", "库里没有数据源 / 管理员 / 表");
+} else {
+  const user: SessionUser = { id: admin.id, email: admin.email, name: admin.name, isAdmin: true, roleIds: [], permissions: [] };
+  const ctx = await buildToolContext(user, { origin: "eval", enableAudit: false });
+
+  /** 取一张真实表，用它的中文名/表名做 query，检查它能否被自己召回（self-recall 基线） */
+  const sample = (await db.select().from(objects).where(eq(objects.datasourceId, ds.id)).limit(20)).find((o) => o.name);
+  if (!sample) {
+    skip("search_assets recall", "没有可用的样本表");
+  } else {
+    await test("search_assets：用表名检索时该表出现在 TopK（self-recall）", async () => {
+      const { result } = await runTool(getToolDef("search_assets")!, { query: sample.name, datasourceId: ds.id, topK: 10 }, ctx);
+      assert.equal(result.ok, true, !result.ok ? result.error.message : "");
+      if (result.ok) {
+        const names = (result.data as { tables: { name: string }[] }).tables.map((t) => t.name);
+        assert.ok(names.includes(sample.name), `TopK=${names.join(",")} 里没有 ${sample.name}`);
+      }
+    });
+
+    /**
+     * 回归：标签命中必须留下 matchReasons。
+     *
+     * 旧实现里 `if (kind === "tag") { tagBonus += w; continue; }` 只加分不记原因，
+     * 于是「边界信息」这类靠标签召回的列：列分 0.4 是真的，`matchReasons` 却是空数组。
+     * 模型看到「有分数、没理由」的列，就说不清这些列为什么相关 —— 结果是它只拉了表名字面更像的联络线，
+     * 漏掉同样是边界的「新能源出力预测」。
+     */
+    await test("search_assets：标签命中的列必须在 matchReasons 里给出理由（不能只加分不留证据）", async () => {
+      // 找一列挂了启用标签的字段，用它的标签名当查询词
+      const tagRows = await db.select().from(fieldTags).where(eq(fieldTags.enabled, 1));
+      const tagged = await db
+        .select({ objectId: columns.objectId, name: columns.name, tags: columns.tags })
+        .from(columns)
+        .where(eq(columns.enabled, 1));
+      const withTag = tagged.find((c) => tagRows.some((t) => JSON.parse(c.tags || "[]").includes(t.key)));
+      if (!withTag) {
+        skip("标签命中留理由", "库里没有挂标签的启用列");
+        return;
+      }
+      const tag = tagRows.find((t) => JSON.parse(withTag.tags || "[]").includes(t.key))!;
+
+      const { result } = await runTool(getToolDef("search_assets")!, { query: tag.name, datasourceId: ds.id, topK: 50 }, ctx);
+      assert.equal(result.ok, true, !result.ok ? result.error.message : "");
+      if (!result.ok) return;
+
+      type Out = {
+        tables: {
+          name: string;
+          matchedColumns: { name: string; matchReasons: { kind: string; text: string }[] }[];
+        }[];
+      };
+      const out = result.data as Out;
+      const col = out.tables
+        .flatMap((t) => t.matchedColumns)
+        .find((c) => c.name === withTag.name);
+      assert.ok(col, `挂标签的列 ${withTag.name} 没有被召回`);
+      assert.ok(
+        col.matchReasons.length > 0,
+        `列 ${withTag.name} 有分数却没有 matchReasons —— 标签命中被计分规则吞掉了`,
+      );
+      assert.ok(
+        col.matchReasons.some((r) => r.kind === "tag"),
+        `列 ${withTag.name} 的 matchReasons 里没有 tag 命中：${JSON.stringify(col.matchReasons)}`,
+      );
+    });
+
+    await test("search_assets：score 是相对分（第一名=1），rawScore 才是绝对分", async () => {
+      const { result } = await runTool(getToolDef("search_assets")!, { query: sample.displayName || sample.name, datasourceId: ds.id, topK: 10 }, ctx);
+      assert.equal(result.ok, true, !result.ok ? result.error.message : "");
+      if (!result.ok) return;
+      const out = result.data as { tables: { score: number; rawScore: number }[] };
+      if (out.tables.length === 0) {
+        skip("score / rawScore 语义", "没有召回任何表");
+        return;
+      }
+      const top = out.tables[0];
+      assert.equal(top.score, 1, `第一名必须是相对分 1（实际 ${top.score}）`);
+      assert.equal(
+        top.rawScore,
+        Math.max(...out.tables.map((t) => t.rawScore)),
+        "rawScore 第一名应是本次最大绝对分",
+      );
+      // 相对分永远 <= 1；绝对分可以大于 1（权重累加），两者不是同一个量
+      for (const t of out.tables) assert.ok(t.score <= 1 && t.score >= 0, `相对分越界：${t.score}`);
+    });
+
+    await test("get_table_detail：列完整、带方言提示、默认筛选与业务粒度字段", async () => {
+      const { result } = await runTool(getToolDef("get_table_detail")!, { datasourceId: ds.id, tableId: sample.id }, ctx);
+      assert.equal(result.ok, true, !result.ok ? result.error.message : "");
+      if (result.ok) {
+        const d = result.data as {
+          columns: unknown[];
+          dialect: string;
+          dialectHints: string;
+          defaultFilter: unknown[];
+          grainKeys: string[];
+          grain: string;
+        };
+        assert.ok(d.columns.length > 0, "没有返回任何列");
+        assert.ok(d.dialectHints.length > 10, "缺少方言提示");
+        assert.ok(Array.isArray(d.defaultFilter));
+        // 业务粒度：未配置时 grainKeys 是空数组、grain 是空串（不能是 undefined，否则模型看到的是缺失字段）
+        assert.ok(Array.isArray(d.grainKeys), "grainKeys 缺失");
+        assert.equal(typeof d.grain, "string", "grain 字段缺失");
+      }
+    });
+
+    await test("execute_sql：真实执行 count 查询并写回 runId", async () => {
+      const { result } = await runTool(getToolDef("execute_sql")!, { datasourceId: ds.id, sql: `SELECT count() AS n FROM ${sample.name}`, maxRows: 10 }, ctx);
+      assert.equal(result.ok, true, !result.ok ? result.error.message : "");
+      if (result.ok) {
+        const d = result.data as { status: string; runId: string; executedSql: string };
+        assert.ok(d.runId);
+        assert.match(d.executedSql, /LIMIT \d+/);
+      }
+    });
+  }
+}
+
+/* ================================================================== browse_catalog（浏览模态） */
+
+console.log("\n[browse_catalog：无关键词冷启动 / 全景浏览]");
+
+if (!ds || !admin || objectCount === 0) {
+  skip("browse_catalog 数据地图与分页", "库里没有数据源 / 管理员 / 表");
+} else {
+  const user: SessionUser = { id: admin.id, email: admin.email, name: admin.name, isAdmin: true, roleIds: [], permissions: [] };
+  const ctx = await buildToolContext(user, { origin: "eval", enableAudit: false });
+  const call = async (args: Record<string, unknown>) => {
+    const { result } = await runTool(getToolDef("browse_catalog")!, args, ctx);
+    assert.equal(result.ok, true, !result.ok ? result.error.message : "");
+    return (result as { data: BrowseOut }).data;
+  };
+
+  const all = await call({ datasourceId: ds.id, limit: 5 });
+
+  await test("不给任何条件也能拿到「这个库里有什么」（search_assets 做不到的冷启动）", () => {
+    assert.ok(all.page.total > 0, "数据源里有表，但计数为 0");
+    assert.ok(all.hint.length > 0, "缺少给 Agent 的一句话结论");
+    assert.deepEqual(Object.keys(all.totals).sort(), ["metrics", "tables"]);
+    // 每条只给轻量索引：有 objectId 可以接着调 get_table_detail，但不该夹带字段/默认筛选
+    for (const it of all.items) {
+      assert.ok(it.objectId && it.name, "缺少 objectId / name");
+      assert.equal(typeof it.certified, "boolean");
+      assert.equal(it.columns, undefined, "浏览结果不应夹带字段明细");
+      assert.equal(it.defaultFilter, undefined, "浏览结果不应夹带默认筛选");
+    }
+  });
+
+  await test("分页：offset/limit 生效，同一页不重复、hasMore 与总数一致", async () => {
+    const p1 = await call({ datasourceId: ds.id, limit: 5, offset: 0 });
+    const p2 = await call({ datasourceId: ds.id, limit: 5, offset: 5 });
+    assert.equal(p1.page.hasMore, p1.page.total > 5);
+    assert.equal(p2.page.total, p1.page.total, "总数不应随 offset 变化");
+    const ids1 = p1.items.map((i) => i.objectId);
+    const ids2 = p2.items.map((i) => i.objectId);
+    assert.equal(ids1.length, Math.min(5, p1.page.total));
+    assert.equal(new Set(ids1).size, ids1.length, "同一页出现重复项");
+    const overlap = ids1.filter((x) => ids2.includes(x));
+    assert.deepEqual(overlap, [], `翻页重叠：${overlap.join(",")}`);
+  });
+
+  await test("数据地图：各业务域计数之和 = 表总数（多域表逐域计入）", () => {
+    assert.ok(Array.isArray(all.domains), "缺少 domains 数据地图");
+    const sum = (all.domains ?? []).reduce((n, d) => n + d.count, 0);
+    // 一张表可属于多个域，各域各计一次，因此 sum >= total；等价条件：每个域计数 <= total
+    assert.ok(sum >= all.page.total, `域计数之和 ${sum} 小于表总数 ${all.page.total}`);
+    for (const d of all.domains ?? []) {
+      assert.ok(d.count <= all.page.total, `业务域 ${d.domain} 的计数超过总数`);
+      assert.ok(d.certifiedCount <= d.count, `业务域 ${d.domain} 的认证数超过总数`);
+    }
+    assert.ok(
+      (all.domains ?? []).some((d) => d.domain === UNCLASSIFIED_DOMAIN),
+      "没有标签的库应以 (未分类) 呈现，而不是隐藏这些表",
+    );
+  });
+
+  await test("只返回轻量索引：结果体积与表数量无关（一页 50 条仍很小）", async () => {
+    const page = await call({ datasourceId: ds.id, limit: 50 });
+    const bytes = JSON.stringify(page).length;
+    assert.ok(bytes < 40_000, `一页结果 ${bytes} 字节，超出轻量索引的预期`);
+  });
+
+  /**
+   * 业务域只有**一个**来源：启用列的标签。
+   *
+   * 历史上表级还有个 `objects.domain`（扫描期自动归类），search_assets / get_table_detail
+   * 直读它、browse_catalog 用标签推导，于是同一张表会出现「能源能耗」与「公有数据」两个答案，
+   * 模型据此判断该查哪张表时被误导。该列已删除（见 db/migrate.ts 的 dropObjectsDomain），
+   * 下面三条断言把这个「唯一来源」钉住。
+   */
+  await test("业务域唯一来源：objects 表已没有 domain 列（防止有人再加回来）", async () => {
+    const info = await client.execute("PRAGMA table_info(objects)");
+    const has = (info.rows as unknown as { name: string }[]).some((r) => String(r.name) === "domain");
+    assert.equal(has, false, "objects.domain 又被加回来了：表级业务域必须只由列标签推导");
+  });
+
+  await test("三个工具的 domain 口径一致（search_assets / browse_catalog / get_table_detail）", async () => {
+    const sampleObj = (await db.select().from(objects).where(eq(objects.datasourceId, ds.id)).limit(40)).find(Boolean);
+    if (!sampleObj) {
+      skip("domain 口径一致", "库里没有可用的样本表");
+      return;
+    }
+    // 用表的中文名/表名检索，保证这张表一定出现在 topK 里
+    const q = sampleObj.displayName || sampleObj.name;
+    const { result: sr } = await runTool(getToolDef("search_assets")!, { query: q, datasourceId: ds.id, topK: 50 }, ctx);
+    assert.equal(sr.ok, true, !sr.ok ? sr.error.message : "");
+    if (!sr.ok) return;
+    const fromSearch = (sr.data as { tables: { name: string; domain: string }[] }).tables.find((t) => t.name === sampleObj.name);
+    assert.ok(fromSearch, `样本表 ${sampleObj.name} 没被检索召回`);
+
+    const { result: dr } = await runTool(getToolDef("get_table_detail")!, { datasourceId: ds.id, tableId: sampleObj.id }, ctx);
+    assert.equal(dr.ok, true, !dr.ok ? dr.error.message : "");
+    if (!dr.ok) return;
+    const detail = dr.data as { domains: string[]; tags: { key: string; columns: string[] }[] };
+
+    // browse_catalog 的口径：该表在第 0 个业务域上的取值（未分类单独处理）
+    const list = await call({ datasourceId: ds.id, limit: 200, includeDomains: false });
+    const fromBrowse = list.items.find((i) => i.name === sampleObj.name) as { domain?: string } | undefined;
+
+    // search_assets 的 domain 是推导结果的**首个**域；get_table_detail 给全部域
+    assert.equal(
+      fromSearch!.domain,
+      detail.domains[0] ?? "",
+      `search_assets 的 domain「${fromSearch!.domain}」与 get_table_detail 的 domains[0]「${detail.domains[0] ?? ""}」不一致`,
+    );
+    if (fromBrowse && "domain" in fromBrowse) {
+      assert.equal(
+        fromBrowse.domain ?? "",
+        detail.domains[0] ?? "",
+        `browse_catalog 的 domain「${fromBrowse.domain ?? ""}」与 get_table_detail 不一致`,
+      );
+    }
+    // 标签随详情下发：挂了标签就必须能看见
+    for (const t of detail.tags) {
+      assert.ok(t.columns.length > 0, `标签 ${t.key} 没有关联到任何列`);
+    }
+  });
+
+  await test("certifiedOnly 与 assetType 可组合；术语 / 指标取不到时有明确 nextStep", async () => {
+    const cert = await call({ datasourceId: ds.id, certifiedOnly: true });
+    assert.ok(cert.nextStep || cert.items.every((i) => i.certified), "certifiedOnly 返回了未认证资产");
+    const metrics = await call({ assetType: "metric", datasourceId: ds.id });
+    assert.equal(metrics.assetType, "metric");
+    if (metrics.page.total === 0) assert.ok(metrics.nextStep, "指标为空时应告诉 Agent 换什么方式");
+  });
+
+  await test("授权收窄：非管理员不会看到未授权的表（本库非管理员通常无 grant，结果应为空集）", async () => {
+    const plain = (await db.select().from(users).where(eq(users.isAdmin, 0)))[0];
+    if (!plain) {
+      skip("授权收窄", "库里没有非管理员账号");
+      return;
+    }
+    const roleIds = (await db.select().from(userRoles).where(eq(userRoles.userId, plain.id))).map((r) => r.roleId);
+    const restricted: SessionUser = { id: plain.id, email: plain.email, name: plain.name, isAdmin: false, roleIds, permissions: [] };
+    const restrictedCtx = await buildToolContext(restricted, { origin: "eval", enableAudit: false });
+    const { result } = await runTool(getToolDef("browse_catalog")!, { datasourceId: ds.id, limit: 200 }, restrictedCtx);
+    assert.equal(result.ok, true, !result.ok ? result.error.message : "");
+    const mine = (result as { data: BrowseOut }).data;
+    // 授权只会收窄：看到的每一张表都必须也在管理员的可见集合里
+    const adminIds = new Set(all.items.map((i) => i.objectId));
+    const shown = new Set(mine.items.map((i) => i.objectId));
+    for (const id of shown) assert.ok(adminIds.has(id), "非管理员看到了管理员看不到的表");
+    // 「部分授权」的精确断言（真子集 + 不可见表名不泄露）由临时库用例覆盖
+  });
+
+}
+
+/* ================================================================== browse_catalog · 临时库（标签 / 指标 / 部分授权） */
+
+console.log("\n[browse_catalog：临时库里的业务域、指标与部分授权]");
+
+/**
+ * 真实库里常常没有派生字段、也没有打过标签的列，这几条路径无法覆盖。
+ * 这里在临时 SQLite 里造一份最小数据集，由**独立进程**消费
+ * （`ABI_DB_FILE` 指向临时文件，结束后删除），不碰 data/abi.db：
+ *   - 业务域由**列标签**推导（objects.domain 只作历史值，停用标签不产生域）
+ *   - 指标（派生字段）按**它涉及的表**归属业务域，涉及的表不可见则指标不可见
+ *   - 部分授权时，不可见的表只给数量，不出现表名
+ */
+const tempDir = mkdtempSync(join(tmpdir(), "abi-browse-"));
+// .cts：CommonJS，便于用 require(绝对路径) 加载项目的 TS 模块（由 tsx 注册）
+const tempScript = join(tempDir, "browse-catalog-tempdb.cts");
+writeFileSync(tempScript, TEMP_DB_SCRIPT(join(import.meta.dirname, "..")));
+try {
+  const out = execFileSync(process.execPath, [join(import.meta.dirname, "../node_modules/tsx/dist/cli.mjs"), tempScript], {
+    stdio: "pipe",
+    env: { ...process.env, ABI_DB_FILE: join(tempDir, "abi.db") },
+    cwd: join(import.meta.dirname, ".."),
+    encoding: "utf8",
+  });
+  passed++;
+  console.log(`  ✓ 临时库：业务域由列标签推导 / 指标按涉及的表归属 / 部分授权只给数量`);
+  if (out.trim()) console.log(out.trim());
+} catch (e) {
+  failed++;
+  const err = e as { stderr?: string | Buffer; message?: string };
+  console.error(
+    `  ✗ 临时库：业务域由列标签推导 / 指标按涉及的表归属 / 部分授权只给数量\n    ${String(err.stderr ?? "").trim() || err.message || ""}`.slice(0, 2000),
+  );
+} finally {
+  rmSync(tempDir, { recursive: true, force: true });
+}
+
+console.log(`\n${failed === 0 ? "全部通过" : "存在失败"}：${passed} passed, ${failed} failed, ${skipped} skipped`);
+if (failed > 0) process.exit(1);
+
+/* ------------------------------------------------------------------ 辅助 */
+
+/** 不碰数据库的最小上下文：只给审计回调 */
+function fakeContext(audit?: (e: { tool: string; status: string }) => void) {
+  return {
+    user: { id: "u", email: "u@x", name: "u", isAdmin: true, roleIds: [], permissions: [] } as SessionUser,
+    origin: "eval" as const,
+    accessPlan: async () => {
+      throw new Error("本用例不应访问数据库");
+    },
+    driver: async () => {
+      throw new Error("本用例不应访问数据库");
+    },
+    audit: (e: { tool: string; status: string }) => audit?.(e),
+  };
+}
+
+// 让 list_datasources 的 schema 至少被引用一次（避免未使用告警，同时验证可解析）
+void listDatasourcesInput.safeParse({});

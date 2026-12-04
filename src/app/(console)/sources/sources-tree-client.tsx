@@ -60,12 +60,14 @@ type Source = {
   database: string;
   tables: number;
   columns: number;
+  /** 被数据授权过滤掉的表数（用于区分"真的没表"与"无权查看"两种空态） */
+  hiddenTables: number;
   tree: Library[];
 };
 
 /**
  * 数据源 → 库(Schema) → 表 的树形浏览。
- * 层级全部收敛在这一页展开，点表名直接进入表详情维护元数据。
+ * 层级全部收敛在这一页展开，点表名直接进入元数据配置维护。
  */
 export function SourcesPage({
   sources,
@@ -212,8 +214,8 @@ export function SourcesPage({
   return (
     <div>
       <PageHeader
-        title="数据源与元数据"
-        description="展开数据源查看库(Schema)与表，点击任意表即可维护字段、时间维度、质量规则与业务术语。"
+        title="数据源"
+        description="登记与连接业务库、扫描元数据。表与字段的治理配置请到「元数据配置」。"
         actions={
           canWrite && (
             <button type="button" className="btn-primary" onClick={() => setFormOpen(true)}>
@@ -234,7 +236,7 @@ export function SourcesPage({
           onKeyDown={(e) => {
             // 回车直接跳到第一条命中
             if (e.key === "Enter" && hits.length > 0) {
-              router.push(`/sources/${hits[0].source.id}/tables/${hits[0].table.id}`);
+              router.push(`/metadata/${hits[0].source.id}?table=${hits[0].table.id}`);
             }
             if (e.key === "Escape") setQ("");
           }}
@@ -270,7 +272,7 @@ export function SourcesPage({
               {hits.slice(0, 200).map(({ source, lib, table }) => (
                 <li key={`${source.id}:${table.id}`}>
                   <Link
-                    href={`/sources/${source.id}/tables/${table.id}`}
+                    href={`/metadata/${source.id}?table=${table.id}`}
                     className="flex items-start gap-2 px-4 py-2 hover:bg-brand-50/60"
                   >
                     <Table2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400" />
@@ -445,7 +447,13 @@ export function SourcesPage({
                     <ul className="border-t border-slate-100 bg-slate-50/40 pb-1">
                       {s.tree.length === 0 && (
                         <li className="py-3 pl-14 text-[12px] text-slate-400">
-                          还没有扫描到表{canScan && "，点击上方的扫描按钮"}
+                          {s.hiddenTables > 0 ? (
+                            <span className="text-amber-700">
+                              该数据源下 {s.hiddenTables} 张表因数据授权不可见，联系管理员在「权限中心 → 数据集授权」中为你授权
+                            </span>
+                          ) : (
+                            <>还没有扫描到表{canScan && "，点击上方的扫描按钮"}</>
+                          )}
                         </li>
                       )}
                       {s.tree.map((lib) => {
@@ -474,7 +482,7 @@ export function SourcesPage({
                                   .map((t) => (
                                     <li key={t.id}>
                                       <Link
-                                        href={`/sources/${s.id}/tables/${t.id}`}
+                                        href={`/metadata/${s.id}?table=${t.id}`}
                                         className="flex items-start gap-1.5 py-[5px] pl-[52px] pr-2 hover:bg-brand-50/60"
                                       >
                                         <Table2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400" />

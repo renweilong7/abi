@@ -1,0 +1,81 @@
+/**
+ * 回答 Agent 的提问，并**继续跑同一轮**（SSE）
+ *
+ *   POST /api/conversations/turn/answer
+ *   { conversationId, turnId, questionId, answer }
+ *
+ * 为什么不是一个普通 JSON 接口：
+ *   用户答完之后模型会接着往下查（可能好几十秒），这些进度必须继续推给同一个界面。
+ *   所以这里把答复交给等待中的 `ask_user`，然后立刻返回一轮「继续执行」的 SSE 流
+ *   （不带 `turn_start`：对用户来说这仍是同一轮的中间过程，不是新的一轮）。
+ *
+ * 错误语义：
+ *   - 404 会话 / 轮次不存在
+ *   - 409 该问题已失效（超时、已被别的标签页答掉、或者这一轮已经结束）
+ *   - 410 问题还在等，但这一轮的进程已经不在了（服务重启）—— 前端应提示操作者
+ */
+import { NextRequest } from "next/server";
+import { requirePermission } from "@/server/auth";
+import { fail } from "@/server/http";
+import { z } from "zod";
+import { submitAnswer } from "@/server/agent/ask-user";
+import { getRunningTurn } from "@/server/agent/turn-registry";
+import { getConversation, getTurn } from "@/server/agent/turns";
+import { resumeTurnStream } from "@/server/agent/turn-runner";
+
+export const maxDuration = 300;
+export const dynamic = "force-dynamic";
+
+const input = z.object({
+  conversationId: z.string().min(1, "缺少 conversationId"),
+  turnId: z.string().min(1, "缺少 turnId"),
+  questionId: z.string().min(1, "缺少 questionId"),
+  answer: z.string().trim().min(1, "请输入回答").max(2000, "回答太长"),
+});
+
+export async function POST(req: NextRequest) {
+  const user = await requirePermission("ask:use").catch((e) => e as Error);
+  if (user instanceof Error) return Response.json({ error: user.message }, { status: 401 });
+
+  const parsed = input.safeParse(await req.json().catch(() => ({})));
+  if (!parsed.success) return fail(400, parsed.error.issues[0]?.message ?? "参数不合法");
+  const { conversationId, turnId, questionId, answer } = parsed.data;
+
+  const conv = await getConversation(conversationId, user.id);
+  if (!conv) return fail(404, "会话不存在");
+  const turn = await getTurn(turnId, user.id);
+  if (!turn || turn.conversationId !== conversationId) return fail(404, "轮次不存在");
+
+  const running = getRunningTurn(conversationId);
+  if (!running || running.turnId !== turnId) {
+    /**
+     * 本进程里找不到这一轮 —— 只会在服务重启后出现：内存里的等待随进程消失，
+     * 用户看到的问题卡片是旧页面留下的。**先判断再交答复**：
+     * 交出去若没人接，这次答复就白答了，调用方还会以为成功。
+     */
+    return fail(410, "这一轮的执行已经中断（服务可能重启过），请重新提问");
+  }
+
+  /**
+   * 顺序要紧：**先交答复、再接管流**。
+   *
+   * `submitAnswer` 让等待中的 `ask_user` 立刻返回，模型随即继续往下跑；
+   * 这里拿到的 SSE 只是「继续把后面的进度推给界面」。反过来先建流，
+   * 就等于在一个必然 404/409 的请求上开了一条长连接。
+   */
+  const accepted = submitAnswer(conversationId, questionId, answer, turnId);
+  if (!accepted) {
+    // 已经不在等这个答案：可能超时了、被另一个标签页答掉了，或者这一轮已经结束
+    return fail(409, "这个问题已经失效（可能已超时、已回答，或本轮已结束）");
+  }
+
+  const stream = await resumeTurnStream({
+    userId: user.id,
+    turnId,
+    conversationId,
+    user,
+    signal: req.signal,
+  });
+  if (!stream) return fail(404, "轮次不存在");
+  return stream;
+}

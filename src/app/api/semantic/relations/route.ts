@@ -4,7 +4,7 @@ import { semanticRelations, objects, semanticTables, columns } from "@/server/db
 import { and, eq, or, inArray } from "drizzle-orm";
 import { requireUser, requirePermission, can } from "@/server/auth";
 import { handle, json, fail } from "@/server/http";
-import { newId, nowSeconds } from "@/lib/utils";
+import { newId, nowSeconds, parseJson } from "@/lib/utils";
 import { logAudit } from "@/server/audit";
 import { dismissForeignKey, syncForeignKeys } from "@/server/govern/relations";
 import { parseCols, serializeCols, validatePairs, sameEdge, formatCols } from "@/server/govern/relation-cols";
@@ -27,7 +27,11 @@ import { getDriver } from "@/server/connectors/pool";
  * 约定：左表是「多」端。同一条关系在两端的表详情里都会出现，但只有左表可编辑。
  */
 type RelBody = {
-  action: "create" | "update" | "delete" | "toggle" | "discover" | "sync_fk";
+  action: "create" | "update" | "delete" | "toggle" | "discover" | "sync_fk"
+    /** 声明一条关联为「维度退化」——必须由用户显式操作，不存在任何隐式来源 */
+    | "declare_lookup"
+    /** 撤销维度退化声明（关联关系本身保留） */
+    | "revoke_lookup";
   id?: string;
   leftTableId?: string;
   /** 按下标配对的列数组，支持复合键 */
@@ -38,10 +42,12 @@ type RelBody = {
   conditions?: RelationCondition[];
   joinType?: "left" | "inner";
   cardinality?: "many_to_one" | "one_to_one" | "one_to_many" | "many_to_many";
+  /** declare_lookup：自动带出的展示列（必须是右表上真实存在且启用的列） */
+  displayColumns?: string[];
   enabled?: boolean;
   description?: string;
   datasourceId?: string;
-  /** discover：要发现的表 */
+  /** discover：要发现的表；declare_lookup：当前正在操作的是哪张表（用于方向校验） */
   tableId?: string;
 };
 
@@ -62,6 +68,9 @@ function shape(r: typeof semanticRelations.$inferSelect) {
     source: r.source,
     constraintName: r.constraintName,
     conditions: parseConditions(r.conditions),
+    /** 维度退化：role=lookup 表示已被显式声明（引擎据此自动展开） */
+    role: r.role === "lookup" ? "lookup" : "join",
+    displayColumns: parseJson<string[]>(r.displayColumns, []),
     description: r.description.startsWith("dismissed:") ? "" : r.description,
     createdBy: r.createdBy,
     updatedAt: r.updatedAt,
@@ -202,6 +211,8 @@ export async function POST(req: NextRequest) {
         rightColumn: serializeCols(rightCols),
         joinType: body.joinType === "inner" ? "inner" : "left",
         cardinality: body.cardinality && CARDINALITY.has(body.cardinality) ? body.cardinality : "many_to_one",
+        // 关联关系本身永远是纯连接；维度退化是**独立**的声明（见 declare_lookup / revoke_lookup）
+        role: "join",
         enabled: 1,
         source: "manual",
         constraintName: "",
@@ -220,6 +231,95 @@ export async function POST(req: NextRequest) {
         detail: `${leftLabel} → ${rightLabel}`,
       });
       return Response.json({ id }, { status: 201 });
+    }
+
+    /* ----------------------------------------------------- 维度退化：声明 */
+    /**
+     * 把一条已有的关联关系**显式声明**为维度退化。
+     *
+     * 为什么是独立操作而不是 create 的一个选项：
+     *   退化会让引擎在用户没声明的情况下**自动改变执行的 SQL**（多 JOIN 一张表、
+     *   多带出列）。这是一种强承诺，必须由治理人员有意识地做出，
+     *   不能混在「建关联」里被顺手勾上。
+     */
+    if (body.action === "declare_lookup") {
+      const user = await requirePermission("catalog:write");
+      if (!body.id) return fail(400, "缺少 id");
+      const [cur] = await db.select().from(semanticRelations).where(eq(semanticRelations.id, body.id)).limit(1);
+      if (!cur) return fail(404, "关联关系不存在");
+      if (cur.enabled === 0) return fail(400, "请先启用这条关联关系，再声明维度退化");
+
+      /**
+       * 只允许从「多」端表发起声明。
+       *
+       * 退化永远是「多端表.连接列 → 一端表」，displayColumns 取自**右表**（多端表）。
+       * 若从一端的表详情页发起，前端会把「一」端当成多端、取另一侧的列去存，
+       * 引擎随后按右表(一端)的列集合校验必然失败，整条问数直接报 column_not_found。
+       * 前端已隐藏入口，这里再兜一道，防止直接调 API 写坏配置。
+       */
+      if (body.tableId && cur.leftTableId !== body.tableId) {
+        return fail(
+          400,
+          "只能在「多」端表上声明维度退化。请到关联左侧那张表的详情页操作。",
+        );
+      }
+
+      // 方向必须「多→一」，否则 JOIN 会放大行数、影响聚合结果
+      if (cur.cardinality !== "many_to_one" && cur.cardinality !== "one_to_one") {
+        return fail(
+          400,
+          `只有「多→一 / 一对一」方向的关联才能声明为维度退化（当前是 ${cur.cardinality}）。` +
+            `请先调整方向，否则查询行数会被放大。`,
+        );
+      }
+
+      const displayColumns = Array.from(new Set(body.displayColumns ?? [])).map((c) => String(c).trim()).filter(Boolean);
+      if (displayColumns.length === 0) return fail(400, "请至少选择一个要自动带出的展示列");
+
+      // 展示列必须真实存在**且已启用**（引擎会把它们直接拼进宽表）
+      const rightCols = await db
+        .select({ name: columns.name, enabled: columns.enabled })
+        .from(columns)
+        .where(eq(columns.objectId, cur.rightTableId));
+      const enabled = new Set(rightCols.filter((c) => c.enabled === 1).map((c) => c.name));
+      const missing = displayColumns.filter((c) => !enabled.has(c));
+      if (missing.length) return fail(400, `右表没有这些可用列：${missing.join("、")}`);
+
+      await db
+        .update(semanticRelations)
+        .set({ role: "lookup", displayColumns: JSON.stringify(displayColumns), updatedAt: nowSeconds() })
+        .where(eq(semanticRelations.id, cur.id));
+      await logAudit({
+        userId: user.id,
+        actorName: user.name,
+        action: "relation.declare_lookup",
+        targetType: "relation",
+        targetId: cur.id,
+        detail: `${edgeLabel(cur)} 带出 ${displayColumns.join("、")}`,
+      });
+      return Response.json({ ok: true, id: cur.id, displayColumns });
+    }
+
+    /* ----------------------------------------------------- 维度退化：撤销 */
+    if (body.action === "revoke_lookup") {
+      const user = await requirePermission("catalog:write");
+      if (!body.id) return fail(400, "缺少 id");
+      const [cur] = await db.select().from(semanticRelations).where(eq(semanticRelations.id, body.id)).limit(1);
+      if (!cur) return fail(404, "关联关系不存在");
+      // 只撤声明，关联关系本身保留
+      await db
+        .update(semanticRelations)
+        .set({ role: "join", displayColumns: "[]", updatedAt: nowSeconds() })
+        .where(eq(semanticRelations.id, cur.id));
+      await logAudit({
+        userId: user.id,
+        actorName: user.name,
+        action: "relation.revoke_lookup",
+        targetType: "relation",
+        targetId: cur.id,
+        detail: edgeLabel(cur),
+      });
+      return Response.json({ ok: true, id: cur.id });
     }
 
     /* --------------------------------------------------------------- 更新 */

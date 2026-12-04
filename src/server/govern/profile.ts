@@ -29,10 +29,10 @@ export const SEMANTIC_TYPE_LABEL: Record<SemanticType, string> = {
  *   dimension 维度：用于分组、筛选、下钻
  *   none     未归类：不参与指标计算也不作为分组维度
  */
-export type ColumnRole = "metric" | "dimension" | "none";
+export type ColumnRole = "measure" | "dimension" | "none";
 
 export const COLUMN_ROLE_LABEL: Record<ColumnRole, string> = {
-  metric: "指标",
+  measure: "度量",
   dimension: "维度",
   none: "未归类",
 };
@@ -81,7 +81,7 @@ export function guessSemanticType(name: string, dataType: string, isPk = false):
  *   时间/标识/文本/布尔 → 维度
  */
 export function guessColumnRole(semanticType: SemanticType): ColumnRole {
-  return semanticType === "measure" ? "metric" : semanticType === "unknown" ? "none" : "dimension";
+  return semanticType === "measure" ? "measure" : semanticType === "unknown" ? "none" : "dimension";
 }
 
 function isKeyLike(name: string): boolean {

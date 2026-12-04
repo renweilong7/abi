@@ -1,7 +1,9 @@
 /**
  * 扫描入库：表 / 字段 → 数据目录。
  *
- * - 首次扫描写入，再次扫描增量更新（保留人工填写的 displayName / description / domain / owner）
+ * - 首次扫描写入，再次扫描增量更新（保留人工填写的 displayName / description / owner）
+ * - **不做业务域推断**：业务域已改为由字段标签单向推导（列 → 表），
+ *   `objects.domain` 关闭写入口，仅保留历史值供只读展示。
  * - 源端已删除的表标记 missing=1，不物理删除，避免治理资产（指标、术语绑定）丢失
  * - 可选开启画像（profile），对每张表做 LIMIT 采样，补充空值率、基数、样例值
  */
@@ -9,9 +11,10 @@ import { db } from "@/server/db";
 import { objects, columns, scanRuns, datasources } from "@/server/db/schema";
 import { and, eq, inArray } from "drizzle-orm";
 import { newId, nowSeconds, parseJson, toJson } from "@/lib/utils";
+import { upsertNativeField, deleteNativeFieldOfColumn } from "@/server/fields/sync";
 import { isNoiseTable, qualify, type Dialect, type TableMeta } from "@/server/connectors";
 import { getDriver } from "@/server/connectors/pool";
-import { classifyColumn, guessColumnRole, guessDomain, guessSemanticType, nameFromComment, type SemanticType } from "./profile";
+import { classifyColumn, guessColumnRole, guessSemanticType, nameFromComment, type SemanticType } from "./profile";
 import { syncForeignKeys, tableIdMap } from "./relations";
 
 export type ScanOptions = {
@@ -68,7 +71,6 @@ export async function scanDatasource(datasourceId: string, opts: ScanOptions = {
     for (const t of tables.slice(0, 500)) {
       const key = `${t.schema}.${t.name}`;
       const prev = existingKey.get(key);
-      const domain = guessDomain(t.name, t.comment);
       const sensitivity = deriveTableSensitivity(t);
       let objectId = prev?.id;
       const base = {
@@ -92,7 +94,6 @@ export async function scanDatasource(datasourceId: string, opts: ScanOptions = {
             ...base,
             // 显示名只来自人工填写，或引擎注释里的业务名；绝不对表名做「机翻」
             displayName: prev.displayName || nameFromComment(base.comment),
-            domain: prev.domain || domain,
             sensitivity: prev.sensitivity === "internal" ? sensitivity : prev.sensitivity,
           })
           .where(eq(objects.id, prev.id));
@@ -105,7 +106,6 @@ export async function scanDatasource(datasourceId: string, opts: ScanOptions = {
           ...base,
           // 首次扫描：优先使用引擎注释中的业务名，没有则留空（表名原样展示）
           displayName: nameFromComment(base.comment),
-          domain,
           sensitivity,
           description: "",
           popularity: 0,
@@ -134,17 +134,24 @@ export async function scanDatasource(datasourceId: string, opts: ScanOptions = {
           isPk: c.isPk ? 1 : 0,
           isNullable: c.nullable ? 1 : 0,
         };
+        let colId = prevCol?.id;
         if (prevCol) {
           await db.update(columns).set(values).where(eq(columns.id, prevCol.id));
         } else {
-          await db.insert(columns).values({ id: newId("col"), objectId: objectId!, stats: "{}", ...values });
+          colId = newId("col");
+          await db.insert(columns).values({ id: colId, objectId: objectId!, stats: "{}", ...values });
         }
+        // 同步到统一字段实体（fields + native_fields）：派生字段依赖它存在
+        if (colId) await upsertNativeField(objectId!, colId, values);
         colCount++;
       }
       // 源端已删除的字段
       const currentNames = new Set(t.columns.map((c) => c.name));
       for (const pc of prevCols) {
-        if (!currentNames.has(pc.name)) await db.delete(columns).where(eq(columns.id, pc.id));
+        if (!currentNames.has(pc.name)) {
+          await db.delete(columns).where(eq(columns.id, pc.id));
+          await deleteNativeFieldOfColumn(pc.id);
+        }
       }
     }
 

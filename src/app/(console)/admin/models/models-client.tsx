@@ -231,7 +231,7 @@ export function ModelsPage({ items, env }: { items: Model[]; env: { baseUrl: str
 
 function ModelModal({ open, model, onClose, onSaved }: { open: boolean; model: Model | null; onClose: () => void; onSaved: () => void }) {
   const toast = useToast();
-  const [form, setForm] = useState({ name: "", baseUrl: PRESETS[0].baseUrl, model: PRESETS[0].model, apiKey: "", temperature: 0, maxTokens: 2048, isDefault: true });
+  const [form, setForm] = useState({ name: "", baseUrl: PRESETS[0].baseUrl, model: PRESETS[0].model, apiKey: "", temperature: 0, maxTokens: 0, isDefault: true });
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -239,7 +239,7 @@ function ModelModal({ open, model, onClose, onSaved }: { open: boolean; model: M
     setForm(
       model
         ? { name: model.name, baseUrl: model.baseUrl, model: model.model, apiKey: "", temperature: model.temperature, maxTokens: model.maxTokens, isDefault: model.isDefault }
-        : { name: "DeepSeek", baseUrl: PRESETS[0].baseUrl, model: PRESETS[0].model, apiKey: "", temperature: 0, maxTokens: 2048, isDefault: true },
+        : { name: "DeepSeek", baseUrl: PRESETS[0].baseUrl, model: PRESETS[0].model, apiKey: "", temperature: 0, maxTokens: 0, isDefault: true },
     );
   }, [open, model]);
 
@@ -304,8 +304,8 @@ function ModelModal({ open, model, onClose, onSaved }: { open: boolean; model: M
         <Field label="温度" hint="问数建议 0，保证稳定">
           <input className="input num" type="number" min={0} max={2} step={0.1} value={form.temperature} onChange={(e) => setForm({ ...form, temperature: Number(e.target.value) })} />
         </Field>
-        <Field label="最大输出 tokens">
-          <input className="input num" type="number" min={256} max={32000} step={256} value={form.maxTokens} onChange={(e) => setForm({ ...form, maxTokens: Number(e.target.value) })} />
+        <Field label="最大输出 tokens" hint="0 = 不限制，交给模型服务端决定（推荐）">
+          <input className="input num" type="number" min={0} max={32000} step={256} value={form.maxTokens} onChange={(e) => setForm({ ...form, maxTokens: Number(e.target.value) })} />
         </Field>
         <div className="sm:col-span-2">
           <Switch checked={form.isDefault} onChange={(v) => setForm({ ...form, isDefault: v })} label="设为默认模型" />

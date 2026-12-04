@@ -1,13 +1,13 @@
 "use client";
 
-import { useEffect, useCallback, useState } from "react";
+import { useEffect, useCallback, useState, useMemo } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import Link from "next/link";
 import {
   LayoutDashboard,
   Database,
-  Table2,
-  BookMarked,
+  Layers,
+  Tags,
   Ruler,
   ShieldCheck,
   Sparkles,
@@ -15,6 +15,7 @@ import {
   Cpu,
   History,
   Settings2,
+  KeyRound,
   LogOut,
   X,
   Menu,
@@ -32,20 +33,23 @@ const NAV: NavGroup[] = [
     title: "工作台",
     items: [
       { href: "/", label: "总览", icon: LayoutDashboard },
-      { href: "/ask", label: "智能问数", icon: Sparkles, perm: "ask:use" },
+      { href: "/chat", label: "智能问数", icon: Sparkles, perm: "ask:use" },
       { href: "/history", label: "问数记录", icon: History, perm: "audit:read" },
     ],
   },
   {
     title: "数据资产",
     items: [
-      { href: "/sources", label: "数据源与元数据", icon: Database, perm: "source:read" },
+      // 拆分职责：数据源管接入/连接/扫描；元数据配置管表与字段的治理
+      { href: "/sources", label: "数据源", icon: Database, perm: "source:read" },
+      { href: "/metadata", label: "元数据配置", icon: Layers, perm: "catalog:read" },
+      { href: "/metadata/recall", label: "检索召回调试", icon: Sparkles, perm: "catalog:read" },
     ],
   },
   {
     title: "数据治理",
     items: [
-      { href: "/glossary", label: "业务术语", icon: BookMarked, perm: "glossary:read" },
+      { href: "/tags", label: "标签管理", icon: Tags, perm: "catalog:read" },
       { href: "/metrics", label: "指标中心", icon: Ruler, perm: "metric:read" },
       { href: "/quality", label: "数据质量", icon: ShieldCheck, perm: "quality:read" },
     ],
@@ -56,6 +60,8 @@ const NAV: NavGroup[] = [
       { href: "/admin/users", label: "用户与角色", icon: Users, perm: "user:read" },
       { href: "/admin/models", label: "模型管理", icon: Cpu, perm: "model:write" },
       { href: "/admin/settings", label: "审计与系统", icon: Settings2, perm: "audit:read" },
+      // 个人设置：与「系统管理」区分开 —— 这是每个用户自己的凭证，不需要管理员权限
+      { href: "/settings/tokens", label: "访问令牌", icon: KeyRound },
     ],
   },
 ];
@@ -75,6 +81,20 @@ export function AppShell({ user, children }: { user: NavUser; children: React.Re
   const [mobileOpen, setMobileOpen] = useState(false);
 
   useEffect(() => setMobileOpen(false), [pathname]);
+
+  /**
+   * 当前高亮的菜单项：取**最长前缀匹配**的那一个。
+   *
+   * 直接用 `pathname.startsWith(href)` 会让父子路径同时高亮
+   * （访问 `/metadata/recall` 时，`/metadata` 与 `/metadata/recall` 都命中）；
+   * 换成「只认最长匹配」后，子页面只高亮自己，父级页面（如 `/metadata/ds_xxx`）仍高亮父项。
+   */
+  const activeHref = useMemo(() => {
+    if (pathname === "/") return "/";
+    const hrefs = NAV.flatMap((g) => g.items.map((i) => i.href)).filter((h) => h !== "/" && pathname.startsWith(h));
+    if (hrefs.length === 0) return "";
+    return hrefs.reduce((a, b) => (b.length > a.length ? b : a));
+  }, [pathname]);
 
   const nav = (
     <nav className="flex h-full flex-col" aria-label="主导航">
@@ -102,7 +122,7 @@ export function AppShell({ user, children }: { user: NavUser; children: React.Re
               </p>
               <ul className="space-y-0.5">
                 {items.map((item) => {
-                  const active = item.href === "/" ? pathname === "/" : pathname.startsWith(item.href);
+                  const active = item.href === activeHref;
                   const Icon = item.icon;
                   return (
                     <li key={item.href}>

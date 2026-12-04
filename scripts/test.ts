@@ -5,11 +5,10 @@
  * 覆盖：SQL 闸门、行级过滤注入、列级遮蔽、授权匹配、检索排序。
  */
 import assert from "node:assert/strict";
-import { guardSql } from "../src/server/semantic/guard";
+import { guardSql } from "../src/server/sql/guard";
 import { applyRowRules, injectWhere, findAlias } from "../src/server/policy/scope";
 import { buildAccessPlan, tableAllowed } from "../src/server/policy/access";
-import { pickOutputColumns } from "../src/server/semantic/ask";
-import { tokenize, significant } from "../src/server/semantic/retrieve";
+import { buildLexicon, matchLexicon, splitQuestion, significantTokens } from "../src/server/search/lexicon";
 import { matchTablePattern } from "../src/lib/utils";
 import {
   parseCols,
@@ -26,12 +25,6 @@ import {
   conditionSql,
 } from "../src/server/govern/relation-conditions";
 import type { RelationCondition } from "../src/server/govern/relation-conditions";
-import { deriveBase, planJoins, type RelationEdge, type TableRef } from "../src/server/semantic/wide-plan";
-import { resolvePlan } from "../src/server/semantic/wide-plan-resolve";
-import { buildWideSql } from "../src/server/semantic/wide-sql";
-import { checkStage2Sql, composeFinalSql } from "../src/server/semantic/stage2";
-import { fixChineseIdentifiers, fixAsAliases } from "../src/server/semantic/sql-fixup";
-import { looksLikePureGreeting, normalizeIntent } from "../src/server/semantic/intent";
 
 let passed = 0;
 let failed = 0;
@@ -68,7 +61,7 @@ test("拒绝系统库", () => {
   const r = guardSql("SELECT * FROM system.tables", "clickhouse", { allowedTables: allowed });
   assert.equal(r.ok, false);
 });
-test("允许 WITH 子句并自动补 LIMIT", () => {
+test("允许 WITH 子句并自动补探针 LIMIT（= maxRows + 1）", () => {
   const r = guardSql(
     "WITH t AS (SELECT customer_id, amount FROM fact_orders) SELECT customer_id, SUM(amount) FROM t GROUP BY customer_id",
     "sqlite",
@@ -76,7 +69,8 @@ test("允许 WITH 子句并自动补 LIMIT", () => {
     50,
   );
   assert.equal(r.ok, true);
-  if (r.ok) assert.match(r.sql, /LIMIT 50$/);
+  // 补 maxRows + 1：多取的一行让 execute_sql 能判定「原库还有更多」（见 guard.ts 注释）
+  if (r.ok) assert.match(r.sql, /LIMIT 51$/);
 });
 test("已有 LIMIT 时不重复追加", () => {
   const r = guardSql("SELECT order_id FROM fact_orders LIMIT 5", "sqlite", { allowedTables: allowed });
@@ -86,6 +80,35 @@ test("已有 LIMIT 时不重复追加", () => {
 test("CTE 名称不被误判为未授权表", () => {
   const r = guardSql("WITH orders AS (SELECT * FROM fact_orders) SELECT * FROM orders", "sqlite", { allowedTables: allowed });
   assert.equal(r.ok, true);
+});
+test("blockedColumns 按「表.列」二元组匹配，不误杀他表同名列（S3）", () => {
+  const tables = [...allowed, { schema: "main", name: "dim_status" }];
+  // orders 上的 status 被禁用：dim_status.status 不该被连坐
+  const ok = guardSql("SELECT s.status FROM dim_status s", "sqlite", {
+    allowedTables: tables,
+    blockedColumns: ["fact_orders.status"],
+  });
+  assert.equal(ok.ok, true, !ok.ok ? ok.reason : "");
+  // 同样被禁用的 fact_orders.status 必须挡住
+  const bad = guardSql("SELECT o.status FROM fact_orders o", "sqlite", {
+    allowedTables: tables,
+    blockedColumns: ["fact_orders.status"],
+  });
+  assert.equal(bad.ok, false);
+});
+test("没有任何可访问表时拒绝查询（空白名单不得放行）", () => {
+  // 回归：曾经 allowed.size === 0 时跳过表级校验，等于「没有授权 = 不校验」
+  const r = guardSql("SELECT * FROM fact_orders", "sqlite", { allowedTables: [] });
+  assert.equal(r.ok, false);
+  if (!r.ok) assert.match(r.reason, /没有任何可访问的表/);
+});
+test("没有可访问表时纯常量查询仍然放行", () => {
+  const r = guardSql("SELECT 1 AS n", "sqlite", { allowedTables: [] });
+  assert.equal(r.ok, true);
+});
+test("blockedColumns 裸列名（无表限定）按任意表处理", () => {
+  const r = guardSql("SELECT phone FROM dim_customer", "sqlite", { allowedTables: allowed, blockedColumns: ["phone"] });
+  assert.equal(r.ok, false);
 });
 
 console.log("\n[行级过滤 / 列级遮蔽]");
@@ -125,12 +148,39 @@ test("已有 WHERE 且无 GROUP BY 时包裹整个条件", () => {
   const out = injectWhere("SELECT 1 FROM t WHERE a = 1 OR b = 2 ORDER BY 1", "c IN (1)");
   assert.equal(out, "SELECT 1 FROM t WHERE (a = 1 OR b = 2) AND c IN (1)\nORDER BY 1");
 });
-test("行级规则注入并使用表别名", () => {
+test("行级规则下推到源表（不再拼在最外层 WHERE）", () => {
+  // S1：`SELECT COUNT(*) … WHERE 业务条件` 先算错再过滤；且子查询里的表根本过滤不到
   const sql = "SELECT c.customer_name, SUM(o.amount) AS s FROM fact_orders o JOIN dim_customer c ON o.customer_id = c.customer_id GROUP BY c.customer_name";
   const r = applyRowRules("sqlite", sql, scopeWith, "d1");
-  assert.match(r.sql, /WHERE o\.customer_id IN \('1', '2'\)/);
-  assert.equal(r.filters.length, 1);
-  assert.equal(r.filters[0].column, "o.customer_id");
+  // 替身子查询沿用原别名 o / c（曾经被换成表名，导致外层 o.customer_id 悬空）
+  assert.match(r.sql, /FROM \(SELECT \* FROM "?fact_orders"? WHERE "?customer_id"? IN \('1', '2'\)\)\s+(?:AS\s+)?"?o"?/i);
+  // 条件在子查询里（聚合之前生效），外层不再有任何 WHERE
+  assert.doesNotMatch(r.sql, /GROUP BY[\s\S]*WHERE/);
+  // 两张表都引用了 customer_id，所以两处都被注入（这正是旧实现漏掉的）
+  assert.equal(r.filters.length, 2);
+  assert.match(r.sql, /JOIN \(SELECT \* FROM "?dim_customer"? WHERE "?customer_id"? IN \('1', '2'\)\)\s+(?:AS\s+)?"?c"?/i);
+  assert.deepEqual(
+    r.filters.map((f) => f.table).sort(),
+    ["dim_customer（c）", "fact_orders（o）"],
+  );
+  assert.ok(r.filters.every((f) => f.column === "customer_id"));
+});
+test("行级规则覆盖只在子查询里出现的表", () => {
+  // 旧实现只在最外层 WHERE 注入：子查询里的 fact_orders 完全没有被过滤
+  const sql = "SELECT * FROM dim_customer WHERE customer_id IN (SELECT customer_id FROM fact_orders WHERE amount > 100)";
+  const r = applyRowRules("sqlite", sql, scopeWith, "d1");
+  assert.match(r.sql, /SELECT \* FROM "?fact_orders"? WHERE \("?amount"? > 100\) AND "?customer_id"? IN \('1', '2'\)/i);
+});
+test("行级规则幂等：已带条件时不重复包裹", () => {
+  const sql = 'SELECT * FROM fact_orders WHERE "customer_id" IN (\'1\', \'2\')';
+  const r = applyRowRules("sqlite", sql, scopeWith, "d1");
+  assert.equal(r.sql, sql);
+  assert.equal(r.filters.length, 0);
+});
+test("行级规则不误伤无关表", () => {
+  // 规则挂在 fact_orders.customer_id 上，不涉及 customer_id 的查询不该被改
+  const r = applyRowRules("sqlite", "SELECT COUNT(*) FROM fact_orders", scopeWith, "d1");
+  assert.equal(r.sql, "SELECT COUNT(*) FROM fact_orders");
 });
 test("列级遮蔽替换为占位符", () => {
   const sql = "SELECT email, customer_name FROM dim_customer";
@@ -199,24 +249,65 @@ test("表模式通配", () => {
   assert.equal(matchTablePattern("fact_*", "main.dim_customer", "dim_customer"), false);
 });
 
-console.log("\n[结果列解析 / 检索分词]");
-test("解析 SELECT 列别名", () => {
-  const cols = pickOutputColumns("SELECT toStartOfMonth(order_date) AS 月份, SUM(amount) AS 销售额, COUNT(*) AS 订单数 FROM fact_orders GROUP BY 1");
-  assert.deepEqual(cols, ["月份", "销售额", "订单数"]);
+console.log("\n[实体提取：词典匹配（Gazetteer）]");
+test("同名列跨表互不消耗（S4）", () => {
+  // 旧实现用一条全局 consumed：第一张表把「金额」消费掉，第二张表就再也命中不到
+  const lex = buildLexicon([
+    { term: "金额", kind: "name", targetId: "col_a", targetType: "column", weight: 1 },
+    { term: "金额", kind: "name", targetId: "col_b", targetType: "column", weight: 1 },
+  ]);
+  const hits = matchLexicon("本月金额", lex);
+  const targets = new Set(hits.map((h) => h.entry.targetId));
+  assert.deepEqual([...targets].sort(), ["col_a", "col_b"]);
 });
-test("解析带反引号的别名", () => {
-  const cols = pickOutputColumns("select `channel`, sum(amount) as total from fact_orders");
-  assert.deepEqual(cols, ["channel", "total"]);
+test("同一目标内、同一段文本只消费一次", () => {
+  // 两个词都指向同一列：长词命中后，短词不该在同一段位置上再刷一次分
+  const lex = buildLexicon([
+    { term: "订单金额", kind: "displayName", targetId: "col_x", targetType: "column", weight: 1 },
+    { term: "金额", kind: "alias", targetId: "col_x", targetType: "column", weight: 1 },
+  ]);
+  const exact = matchLexicon("订单金额", lex).filter((h) => h.entry.targetId === "col_x" && h.match === "exact");
+  assert.equal(exact.length, 1);
+  assert.equal(exact[0].entry.term, "订单金额");
+  // 「金额」只剩部分命中（覆盖率衰减），强度明显低于整词，排序天然落后
+  const partial = matchLexicon("订单金额", lex).filter((h) => h.entry.targetId === "col_x" && h.match === "partial");
+  assert.ok(partial.every((h) => h.strength < 1));
 });
-test("中文分词包含二元组", () => {
-  const t = tokenize("近半年销售额趋势");
-  assert.ok(t.includes("销售"));
-  assert.ok(t.includes("销售额"));
+
+const testLexicon = buildLexicon([
+  { term: "出清价格", kind: "displayName", targetId: "col_1", targetType: "column", weight: 0.9 },
+  { term: "出清价", kind: "alias", targetId: "col_1", targetType: "column", weight: 0.85 },
+  { term: "节点出清价均值", kind: "keyword", targetId: "col_2", targetType: "column", weight: 0.5 },
+  { term: "电价", kind: "tag", targetId: "col_3", targetType: "column", weight: 0.4, domain: "电价" },
+]);
+
+test("整词命中强度最高", () => {
+  const hits = matchLexicon("出清价最贵的时段", testLexicon);
+  const exact = hits.find((h) => h.entry.term === "出清价");
+  assert.ok(exact);
+  assert.equal(exact!.match, "exact");
+  assert.equal(exact!.strength, 1);
 });
+
+test("用户说法与词表不完整一致时仍能识别（出清均价 → 出清价）", () => {
+  const hits = matchLexicon("昨天的出清均价是多少", testLexicon);
+  assert.ok(hits.some((h) => h.entry.term === "出清价"));
+});
+
+test("长词表项不会被短命中排除（节点出清价均值）", () => {
+  const hits = matchLexicon("最近一周节点出清价的平均值", testLexicon);
+  assert.ok(hits.some((h) => h.entry.term === "节点出清价均值"));
+});
+
+test("问题里没有的实体不会命中", () => {
+  const hits = matchLexicon("帮我订个会议室", testLexicon);
+  assert.equal(hits.length, 0);
+});
+
 test("停用词被过滤", () => {
-  const sig = significant(tokenize("帮我看看有多少订单"));
-  assert.ok(!sig.includes("帮我"));
-  assert.ok(sig.includes("订单"));
+  const frags = significantTokens(splitQuestion("帮我看看有多少订单"));
+  assert.ok(!frags.includes("帮我"));
+  assert.ok(frags.includes("订单"));
 });
 
 console.log("\n[关联关系：列配对 / 复合键]");
@@ -311,149 +402,6 @@ test("条件序列化往返", () => {
   assert.deepEqual(parseConditions(serializeConditions(list)), list);
   assert.deepEqual(parseConditions("脏数据"), []);
   assert.deepEqual(parseConditions('{"not":"array"}'), []);
-});
-
-console.log("\n[两阶段宽表：base 推导 / 拉宽 / 第二阶段闸门]");
-const T = (id: string, name: string): TableRef => ({ id, name, schema: "main" });
-const E = (l: string, lc: string, r: string, rc: string, cond = "[]"): RelationEdge => ({
-  leftTableId: l, leftColumn: JSON.stringify([lc]), rightTableId: r, rightColumn: JSON.stringify([rc]), conditions: cond, joinType: "left",
-});
-
-test("base 推导：唯一的多端表", () => {
-  const edges = [E("o", "customer_id", "c", "id"), E("o", "product_id", "p", "id")];
-  assert.equal(deriveBase(["o", "c", "p"], edges).baseId, "o");
-});
-test("base 推导：链式关联取最上游的多端", () => {
-  // lines → orders → customers
-  const edges = [E("l", "order_id", "o", "id"), E("o", "customer_id", "c", "id")];
-  assert.equal(deriveBase(["l", "o", "c"], edges).baseId, "l");
-});
-test("base 推导：没有关联关系时返回空", () => {
-  assert.equal(deriveBase(["a", "b"], []).baseId, null);
-});
-test("JOIN 顺序：支持链式逐级接入", () => {
-  const edges = [E("l", "order_id", "o", "id"), E("o", "customer_id", "c", "id")];
-  const { steps, unreachable } = planJoins("l", ["o", "c"], edges);
-  assert.equal(unreachable.length, 0);
-  assert.deepEqual(steps.map((s) => s.toId), ["o", "c"]);
-});
-test("JOIN 顺序：连不通的表被识别出来", () => {
-  const edges = [E("o", "customer_id", "c", "id")];
-  const { unreachable } = planJoins("o", ["c", "zzz"], edges);
-  assert.deepEqual(unreachable, ["zzz"]);
-});
-test("计划校验：拒绝候选表外的表", () => {
-  const cands = [{ table: T("o", "fact_orders"), columns: new Set(["id"]) }];
-  const r = resolvePlan({ joins: [{ table: "evil" }] }, cands, [], "o");
-  assert.equal(r.ok, false);
-});
-test("计划校验：拒绝不存在的字段", () => {
-  const cands = [
-    { table: T("o", "fact_orders"), columns: new Set(["id"]) },
-    { table: T("c", "dim_customer"), columns: new Set(["name"]) },
-  ];
-  const r = resolvePlan({ joins: [{ table: "dim_customer" }], keepColumns: ["dim_customer.nope"] }, cands, [E("o", "c_id", "c", "id")], "o");
-  assert.equal(r.ok, false);
-});
-test("拉宽 SQL：以多端为基底并带出 ON 条件", () => {
-  const tables = [T("o", "fact_orders"), T("c", "dim_customer")];
-  const edges = [E("o", "customer_id", "c", "id")];
-  const r = buildWideSql(
-    { baseTableId: "o", joins: [{ tableId: "c", columns: [] }], keepColumns: [{ tableId: "o", column: "id", alias: "订单号" }] },
-    tables, edges, "sqlite",
-  );
-  assert.equal(r.ok, true);
-  if (!r.ok) return;
-  assert.ok(r.sql.startsWith("WITH w AS ("));
-  assert.ok(r.sql.includes('FROM "fact_orders"'));
-  assert.ok(r.sql.includes("LEFT JOIN"));
-});
-test("拉宽 SQL：连不通时报错而不是生成错的 JOIN", () => {
-  const tables = [T("o", "fact_orders"), T("x", "other")];
-  const r = buildWideSql(
-    { baseTableId: "o", joins: [{ tableId: "x", columns: [] }], keepColumns: [{ tableId: "o", column: "id", alias: "a" }] },
-    tables, [], "sqlite",
-  );
-  assert.equal(r.ok, false);
-});
-test("第二阶段放行：窗口函数 / 子查询 / CTE", () => {
-  for (const sql of [
-    `SELECT name, RANK() OVER (ORDER BY cnt DESC) FROM w`,
-    `SELECT * FROM (SELECT COUNT(*) AS n FROM w) t WHERE t.n > (SELECT 1)`,
-    `WITH a AS (SELECT * FROM w), b AS (SELECT * FROM a) SELECT * FROM b`,
-  ]) {
-    assert.equal(checkStage2Sql(sql).ok, true, sql);
-  }
-});
-test("第二阶段拦截：引用原始表", () => {
-  for (const sql of [
-    `SELECT * FROM fact_orders`,
-    `SELECT (SELECT COUNT(*) FROM dim_customer) FROM w`,
-    `WITH w AS (SELECT * FROM fact_orders) SELECT * FROM w`,
-    `WITH a AS (SELECT * FROM fact_orders) SELECT * FROM a`,
-  ]) {
-    assert.equal(checkStage2Sql(sql).ok, false, sql);
-  }
-});
-test("最终 SQL：宽表 CTE 与第二阶段查询正确拼接", () => {
-  const out = composeFinalSql(`WITH w AS (\n  SELECT 1\n)`, `SELECT * FROM w;`);
-  assert.ok(out.startsWith("WITH w AS ("));
-  assert.ok(out.trim().endsWith("SELECT * FROM w"));
-});
-
-console.log("\n[标识符修复：中文别名加引号]");
-test("裸中文别名被加反引号", () => {
-  const r = fixChineseIdentifiers("SELECT info_time AS 时点, avg(w) AS 平均风速 FROM t");
-  assert.equal(r.sql, "SELECT info_time AS `时点`, avg(w) AS `平均风速` FROM t");
-  assert.deepEqual(r.fixed, ["时点", "平均风速"]);
-});
-test("已加引号的别名不再重复处理", () => {
-  const sql = "SELECT a AS `中文`, b AS \"双引号\" FROM t";
-  const r = fixChineseIdentifiers(sql);
-  assert.equal(r.sql, sql);
-  assert.deepEqual(r.fixed, []);
-});
-test("字符串字面量里的中文不受影响", () => {
-  const r = fixChineseIdentifiers("SELECT count() AS 数量 FROM t WHERE note = '中文值'");
-  assert.equal(r.sql, "SELECT count() AS `数量` FROM t WHERE note = '中文值'");
-});
-test("注释里的中文不受影响", () => {
-  const r = fixChineseIdentifiers("SELECT a AS b FROM t -- 中文注释");
-  assert.ok(r.sql.endsWith("-- 中文注释"));
-  assert.deepEqual(r.fixed, []);
-});
-test("纯 ASCII 的 SQL 原样返回", () => {
-  const sql = "SELECT count(*) AS n FROM t WHERE x = 1";
-  assert.equal(fixChineseIdentifiers(sql).sql, sql);
-});
-test("fixAsAliases 只处理 AS 后的中文", () => {
-  const r = fixAsAliases("SELECT t.中文列 AS 别名 FROM t");
-  assert.ok(r.sql.includes("AS `别名`"));
-  assert.ok(r.sql.includes("t.中文列"));
-});
-
-console.log("\n[提问分流：闲聊 / 平台问题 / 数据问题]");
-test("纯寒暄被识别为闲聊", () => {
-  for (const q of ["你好", "您好！", "hello", "谢谢", "在吗？", "ok"]) {
-    assert.equal(looksLikePureGreeting(q), true, q);
-  }
-});
-test("带业务内容的问候不算闲聊（会交给模型判定，兜底走问数）", () => {
-  for (const q of ["你好，上个月销售额多少", "hi 帮我看看订单数", "最近销量怎么样"]) {
-    assert.equal(looksLikePureGreeting(q), false, q);
-  }
-});
-test("模型输出标签归一化", () => {
-  assert.equal(normalizeIntent("data"), "data");
-  assert.equal(normalizeIntent("ChitChat"), "chitchat");
-  assert.equal(normalizeIntent("闲聊"), "chitchat");
-  assert.equal(normalizeIntent("平台"), "meta");
-  assert.equal(normalizeIntent("meta "), "meta");
-});
-test("无法识别的标签返回 null（调用方按数据问题兜底）", () => {
-  assert.equal(normalizeIntent("whatever"), null);
-  assert.equal(normalizeIntent(undefined), null);
-  assert.equal(normalizeIntent(""), null);
 });
 
 console.log(`\n${failed === 0 ? "全部通过" : "存在失败"}：${passed} passed, ${failed} failed\n`);

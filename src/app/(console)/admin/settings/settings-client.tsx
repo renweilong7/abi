@@ -11,8 +11,11 @@ import {
   KeyRound,
   Database,
   Search,
+  SlidersHorizontal,
 } from "lucide-react";
 import { PageHeader, EmptyState, Tabs } from "@/components/ui/primitives";
+import { RecallSettingsPanel } from "./recall-settings-panel";
+import { WorkspaceSettingsPanel } from "./workspace-settings-panel";
 import { formatDateTime } from "@/lib/utils";
 import { cn } from "@/components/ui/cn";
 
@@ -24,9 +27,6 @@ const ACTION_LABEL: Record<string, string> = {
   "datasource.update": "修改数据源",
   "datasource.delete": "删除数据源",
   "scan.run": "执行扫描",
-  "glossary.create": "新增术语",
-  "glossary.update": "修改术语",
-  "glossary.delete": "删除术语",
   "metric.create": "新增指标",
   "metric.update": "修改指标",
   "metric.delete": "删除指标",
@@ -59,6 +59,7 @@ export function SettingsPage({
   system,
   isAdmin,
   currentUserId,
+  canEditSettings,
 }: {
   logs: Log[];
   system: {
@@ -73,6 +74,8 @@ export function SettingsPage({
   };
   isAdmin: boolean;
   currentUserId: string;
+  /** 是否有「维护系统设置」权限 */
+  canEditSettings: boolean;
 }) {
   const [tab, setTab] = useState("audit");
   const [q, setQ] = useState("");
@@ -138,12 +141,19 @@ export function SettingsPage({
         value={tab}
         onChange={setTab}
         items={[
+          { value: "settings", label: "检索设置", icon: <SlidersHorizontal className="h-3.5 w-3.5" /> },
           { value: "audit", label: "审计日志", count: logs.length, icon: <ScrollText className="h-3.5 w-3.5" /> },
           { value: "about", label: "架构说明", icon: <Settings2 className="h-3.5 w-3.5" /> },
         ]}
       />
 
       <div className="mt-3">
+        {tab === "settings" && (
+          <div className="space-y-4">
+            <RecallSettingsPanel canEdit={canEditSettings} />
+            <WorkspaceSettingsPanel canEdit={canEditSettings} />
+          </div>
+        )}
         {tab === "audit" &&
           (isAdmin ? (
             <>

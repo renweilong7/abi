@@ -7,23 +7,23 @@
  *   或 `1=1 OR EXISTS(...)` 之类的东西，把数据授权绕过去。这里只接受
  *   「列 op 字面量」的结构化条件，生成出来的 SQL 必然是一个简单谓词。
  *
- * 表达式支持：= != > >= < <= IN NOT IN IS NULL IS NOT NULL
+ * 表达式支持：= != > >= < <= IN NOT IN IS NULL IS NOT NULL（见 predicate.ts）
  */
+import {
+  CONDITION_OPS,
+  checkPredicates,
+  identSql,
+  isMultiValueOp,
+  isNoValueOp,
+  literalSql,
+  normalizeOp,
+  predicateSql,
+  type ConditionOp,
+  type Predicate,
+} from "./predicate";
 
-export const CONDITION_OPS = [
-  "=",
-  "!=",
-  ">",
-  ">=",
-  "<",
-  "<=",
-  "IN",
-  "NOT IN",
-  "IS NULL",
-  "IS NOT NULL",
-] as const;
-
-export type ConditionOp = (typeof CONDITION_OPS)[number];
+export { CONDITION_OPS, isMultiValueOp, isNoValueOp, literalSql, predicateSql };
+export type { ConditionOp };
 
 /** 条件作用在哪一端：LEFT = 多端，RIGHT = 一端 */
 export type ConditionSide = "LEFT" | "RIGHT";
@@ -35,18 +35,6 @@ export type RelationCondition = {
   /** 字面量值；IS NULL / IS NOT NULL 时为空数组；IN / NOT IN 为多个 */
   values: string[];
 };
-
-const NUMERIC_OPS = new Set<string>([">", ">=", "<", "<="]);
-const NO_VALUE_OPS = new Set<string>(["IS NULL", "IS NOT NULL"]);
-const MULTI_VALUE_OPS = new Set<string>(["IN", "NOT IN"]);
-
-export function isNoValueOp(op: string): boolean {
-  return NO_VALUE_OPS.has(op);
-}
-
-export function isMultiValueOp(op: string): boolean {
-  return MULTI_VALUE_OPS.has(op);
-}
 
 /** 解析存储的条件 JSON，容忍脏数据 */
 export function parseConditions(raw: string | null | undefined): RelationCondition[] {
@@ -87,34 +75,17 @@ export function validateConditions(
     if (!(CONDITION_OPS as readonly string[]).includes(c.op)) {
       return `${label}：不支持的操作符 ${c.op}`;
     }
-    if (NO_VALUE_OPS.has(c.op)) {
-      if (c.values.length > 0) return `${label}：${c.op} 不需要值`;
-      continue;
-    }
-    const vals = c.values.map((v) => String(v));
-    if (MULTI_VALUE_OPS.has(c.op)) {
-      if (vals.length === 0) return `${label}：${c.op} 至少需要一个值`;
-      if (vals.some((v) => v === "")) return `${label}：值不能为空`;
-    } else {
-      if (vals.length !== 1 || vals[0] === "") return `${label}：需要且只能填一个值`;
-      if (vals[0].length > 200) return `${label}：值过长`;
-    }
+    // 值形态与表级默认筛选共用同一套规则（ON 上不放 BETWEEN：跨库布尔求值口径不一）
+    if (c.op === "BETWEEN") return `${label}：关联附加条件不支持 BETWEEN`;
+    const err = checkPredicates([{ column: c.column, op: c.op, values: c.values }], available[c.side]);
+    if (err) return `${label}：${err.replace(/^条件 1：/, "")}`;
   }
   return null;
 }
 
-/** 字面量转义：单引号翻倍；数字直接输出 */
-function literal(v: string): string {
-  const s = String(v).trim();
-  if (/^-?\d+(\.\d+)?$/.test(s)) return s;
-  // true / false 视作布尔字面量
-  if (/^(true|false)$/i.test(s)) return s.toLowerCase();
-  return `'${s.replace(/'/g, "''")}'`;
-}
-
 /** 标识符加引号，避免列名是保留字或含特殊字符 */
 function ident(name: string): string {
-  return `"${name.replace(/"/g, '""')}"`;
+  return identSql(name);
 }
 
 /**
@@ -123,12 +94,8 @@ function ident(name: string): string {
  * @param aliasColumn 是否给列加双引号
  */
 export function conditionSql(c: RelationCondition, alias = "", aliasColumn = true): string {
-  const col = `${alias ? alias + "." : ""}${aliasColumn ? ident(c.column) : c.column}`;
-  if (c.op === "IS NULL" || c.op === "IS NOT NULL") return `${col} ${c.op}`;
-  if (c.op === "IN" || c.op === "NOT IN") {
-    return `${col} ${c.op} (${c.values.map(literal).join(", ")})`;
-  }
-  return `${col} ${c.op} ${literal(c.values[0] ?? "")}`;
+  const p: Predicate = { column: c.column, op: normalizeOp(c.op) ?? "=", values: c.values };
+  return predicateSql(p, alias, aliasColumn);
 }
 
 /**

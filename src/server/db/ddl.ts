@@ -86,13 +86,15 @@ export const DDL: string[] = [
     row_count REAL,
     size_bytes REAL,
     sensitivity TEXT NOT NULL DEFAULT 'internal',
-    domain TEXT NOT NULL DEFAULT '',
     owner TEXT NOT NULL DEFAULT '',
     certified INTEGER NOT NULL DEFAULT 0,
     popularity INTEGER NOT NULL DEFAULT 0,
     last_synced_at INTEGER NOT NULL DEFAULT (unixepoch()),
     synced_comment TEXT NOT NULL DEFAULT '',
     time_dimension TEXT NOT NULL DEFAULT '',
+    default_filter TEXT NOT NULL DEFAULT '[]',
+    grain TEXT NOT NULL DEFAULT '[]',
+    grain_note TEXT NOT NULL DEFAULT '',
     missing INTEGER NOT NULL DEFAULT 0
   )`,
   `CREATE UNIQUE INDEX IF NOT EXISTS objects_uq ON objects(datasource_id, schema_name, name)`,
@@ -110,9 +112,55 @@ export const DDL: string[] = [
     classification TEXT NOT NULL DEFAULT 'none',
     is_pk INTEGER NOT NULL DEFAULT 0,
     is_nullable INTEGER NOT NULL DEFAULT 1,
-    stats TEXT NOT NULL DEFAULT '{}'
+    stats TEXT NOT NULL DEFAULT '{}',
+    aliases TEXT NOT NULL DEFAULT '[]',
+    keywords TEXT NOT NULL DEFAULT '[]',
+    tags TEXT NOT NULL DEFAULT '[]'
   )`,
   `CREATE UNIQUE INDEX IF NOT EXISTS columns_uq ON columns(object_id, name)`,
+  /* ---- 统一字段实体（见 docs/field-entity-design.md）—— 原生列与指标的共同父实体 ---- */
+  `CREATE TABLE IF NOT EXISTS fields (
+    id TEXT PRIMARY KEY,
+    object_id TEXT,
+    key TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'native',
+    display_name TEXT NOT NULL DEFAULT '',
+    comment TEXT NOT NULL DEFAULT '',
+    position INTEGER NOT NULL DEFAULT 0,
+    data_type TEXT NOT NULL DEFAULT '',
+    semantic_type TEXT NOT NULL DEFAULT 'unknown',
+    role TEXT NOT NULL DEFAULT 'none',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    classification TEXT NOT NULL DEFAULT 'none',
+    aliases TEXT NOT NULL DEFAULT '[]',
+    keywords TEXT NOT NULL DEFAULT '[]',
+    tags TEXT NOT NULL DEFAULT '[]',
+    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+  )`,
+  // 原生字段在同表内 key 唯一；派生字段不归属表，不参与该约束
+  `CREATE UNIQUE INDEX IF NOT EXISTS fields_uq ON fields(object_id, key) WHERE object_id IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS fields_kind_idx ON fields(kind)`,
+  `CREATE TABLE IF NOT EXISTS native_fields (
+    field_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    is_pk INTEGER NOT NULL DEFAULT 0,
+    is_nullable INTEGER NOT NULL DEFAULT 1,
+    stats TEXT NOT NULL DEFAULT '{}',
+    synced_comment TEXT NOT NULL DEFAULT ''
+  )`,
+  `CREATE INDEX IF NOT EXISTS native_fields_name_idx ON native_fields(name)`,
+  `CREATE TABLE IF NOT EXISTS derived_fields (
+    field_id TEXT PRIMARY KEY,
+    inputs TEXT NOT NULL DEFAULT '[]',
+    formula TEXT NOT NULL DEFAULT '{}',
+    description TEXT NOT NULL DEFAULT '',
+    format_override TEXT NOT NULL DEFAULT '',
+    unit TEXT NOT NULL DEFAULT '',
+    code TEXT NOT NULL DEFAULT '',
+    folder TEXT NOT NULL DEFAULT '',
+    owner TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'draft'
+  )`,
   `CREATE TABLE IF NOT EXISTS glossary (
     id TEXT PRIMARY KEY,
     term TEXT NOT NULL UNIQUE,
@@ -193,6 +241,8 @@ export const DDL: string[] = [
     source TEXT NOT NULL DEFAULT 'manual',
     constraint_name TEXT NOT NULL DEFAULT '',
     conditions TEXT NOT NULL DEFAULT '[]',
+    role TEXT NOT NULL DEFAULT 'join',
+    display_columns TEXT NOT NULL DEFAULT '[]',
     description TEXT NOT NULL DEFAULT '',
     created_by TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL DEFAULT (unixepoch()),
@@ -209,6 +259,17 @@ export const DDL: string[] = [
     weight REAL NOT NULL DEFAULT 1
   )`,
   `CREATE INDEX IF NOT EXISTS st_term_idx ON semantic_terms(term)`,
+  `CREATE TABLE IF NOT EXISTS field_tags (
+    id TEXT PRIMARY KEY,
+    key TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    domain TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+  )`,
+  `CREATE INDEX IF NOT EXISTS field_tags_domain_idx ON field_tags(domain)`,
   `CREATE TABLE IF NOT EXISTS model_configs (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -230,6 +291,7 @@ export const DDL: string[] = [
     title TEXT NOT NULL DEFAULT '新的问数',
     datasource_id TEXT,
     context TEXT NOT NULL DEFAULT '{}',
+    clarify_checkpoint TEXT NOT NULL DEFAULT '',
     pinned INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL DEFAULT (unixepoch()),
     updated_at INTEGER NOT NULL DEFAULT (unixepoch())
@@ -241,9 +303,10 @@ export const DDL: string[] = [
     role TEXT NOT NULL,
     content TEXT NOT NULL,
     payload TEXT NOT NULL DEFAULT '{}',
-    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    seq INTEGER NOT NULL DEFAULT 0
   )`,
-  `CREATE INDEX IF NOT EXISTS msg_conv_idx ON messages(conversation_id, created_at)`,
+  `CREATE INDEX IF NOT EXISTS msg_conv_idx ON messages(conversation_id, seq, created_at)`,
   `CREATE TABLE IF NOT EXISTS query_runs (
     id TEXT PRIMARY KEY,
     conversation_id TEXT,
@@ -258,9 +321,21 @@ export const DDL: string[] = [
     tokens INTEGER NOT NULL DEFAULT 0,
     context_used TEXT NOT NULL DEFAULT '{}',
     error_message TEXT NOT NULL DEFAULT '',
-    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    -- 多步分析：结果表台账（见 docs/multi-step-analysis-landing.md §2.1）
+    source_run_ids TEXT NOT NULL DEFAULT '[]',
+    label TEXT NOT NULL DEFAULT '',
+    columns_json TEXT NOT NULL DEFAULT '[]',
+    masked_columns TEXT NOT NULL DEFAULT '[]',
+    is_complete INTEGER NOT NULL DEFAULT 1,
+    error_code TEXT NOT NULL DEFAULT '',
+    cache_active INTEGER NOT NULL DEFAULT 0,
+    expires_at INTEGER NOT NULL DEFAULT 0,
+    scope_key TEXT NOT NULL DEFAULT ''
   )`,
   `CREATE INDEX IF NOT EXISTS run_user_idx ON query_runs(user_id, created_at)`,
+  `CREATE INDEX IF NOT EXISTS run_user_list_idx ON query_runs(user_id, datasource_id, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS run_gc_idx ON query_runs(expires_at) WHERE cache_active = 1`,
   `CREATE TABLE IF NOT EXISTS audit_logs (
     id TEXT PRIMARY KEY,
     user_id TEXT,
@@ -273,6 +348,46 @@ export const DDL: string[] = [
     created_at INTEGER NOT NULL DEFAULT (unixepoch())
   )`,
   `CREATE INDEX IF NOT EXISTS audit_time_idx ON audit_logs(created_at)`,
+  `CREATE TABLE IF NOT EXISTS turns (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    seq INTEGER NOT NULL DEFAULT 0,
+    question TEXT NOT NULL,
+    datasource_id TEXT NOT NULL,
+    datasource_name TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'running',
+    summary TEXT NOT NULL DEFAULT '',
+    explanation TEXT NOT NULL DEFAULT '',
+    steps TEXT NOT NULL DEFAULT '[]',
+    phases TEXT NOT NULL DEFAULT '[]',
+    outcome TEXT NOT NULL DEFAULT '',
+    trace TEXT NOT NULL DEFAULT '[]',
+    error TEXT NOT NULL DEFAULT '',
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+  )`,
+  `CREATE INDEX IF NOT EXISTS turns_conv_idx ON turns(conversation_id, seq)`,
+  `CREATE INDEX IF NOT EXISTS turns_user_idx ON turns(user_id, created_at)`,
+  `CREATE TABLE IF NOT EXISTS personal_tokens (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    last4 TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    last_used_at INTEGER,
+    expires_at INTEGER,
+    revoked_at INTEGER
+  )`,
+  `CREATE INDEX IF NOT EXISTS pat_user_idx ON personal_tokens(user_id, created_at)`,
+  `CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL DEFAULT '{}',
+    updated_by TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+  )`,
 ];
 
 export async function ensureSchema(run: (sql: string) => Promise<unknown>) {

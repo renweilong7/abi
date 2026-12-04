@@ -1,0 +1,51 @@
+# 文档索引
+
+`docs/` 里的文档分三类。**读之前先看状态**：有些是「现状说明」（可以照着改代码），
+有些是「方案稿」（只是当时的思考过程，不代表现在的实现），还有些已被后续文档取代。
+
+> ⚠️ 判据是「是否被 `src/` 代码引用」+ 文首自述状态。标注为「历史稿」的文档，
+> 里面的文件路径、模块名可能已经不存在，**不要照着改代码**。
+
+---
+
+## 1. 现行说明（项目文档，随 README 一起维护）
+
+| 文档 | 内容 |
+| --- | --- |
+| [../README.md](../README.md) | 项目定位、立场与取舍、5 分钟上手 |
+| [overview.md](overview.md) | 功能地图（治理 / 问数 / 权限）、安全设计、后续规划 |
+| [architecture.md](architecture.md) | 技术选型、目录结构、API 一览 |
+| [usage.md](usage.md) | 数据持久化、结果工作区、导出、MCP 接入、验证与已知限制 |
+
+## 2. Roadmap（未完成的工作方向）
+
+| 文档 | 状态 | 被代码引用 |
+| --- | --- | --- |
+| [metric-roadmap.md](metric-roadmap.md) | 规划中，未实施 | 0 处 |
+| [mcp-branch-roadmap.md](mcp-branch-roadmap.md) | 方案稿，待确认后实施 | 1 处（评测集 `tests.json` 的说明） |
+
+## 3. 实现说明（描述**当前**代码，可照着改）
+
+| 文档 | 状态 | 被代码引用 |
+| --- | --- | --- |
+| [mcp-tools-design.md](mcp-tools-design.md) | Phase 0–5 已实现 | 2 处（`tools/context.ts` 等） |
+| [multi-step-analysis-landing.md](multi-step-analysis-landing.md) | 已实施（2026-12-02，步骤 0–10 全部落地） | **10 处**（`workspace/*`、`execute-sql.ts`、`schema.ts`…） |
+| [field-entity-design.md](field-entity-design.md) | 文首写「方案稿」，**实际已实现**（`fields/formula.ts` 等 7 处引用） | 7 处 |
+| [semantic-assets-concept.md](semantic-assets-concept.md) | 概念定稿，部分落地 | 4 处 |
+
+## 4. 历史稿（中间设计方案，保留备查）
+
+这些文档记录了当时的思考过程。**不代表现在的实现**，多数模块已重构或删除。
+
+| 文档 | 说明 |
+| --- | --- |
+| [recall-design.md](recall-design.md) | 召回阶段设计；其中的「宽表拉取 / 澄清确认」管线已重构 |
+| [field-recall-assets.md](field-recall-assets.md) | 字段级召回 v1 方案；文首自述「本文档是方案，不是现状描述」 |
+| [field-recall-assets-v2-concept.md](field-recall-assets-v2-concept.md) | v1 的修订版；v1 中「标签词表枚举」部分已作废 |
+| [multi-step-analysis-design.md](multi-step-analysis-design.md) | 多步分析的**原方案**；其 §3/§4/§5/§7 已被 `multi-step-analysis-landing.md` 明确替代，以 landing 为准 |
+| [wide-plan-ir-design.md](wide-plan-ir-design.md) | 「拉宽引擎（Wide Plan IR）」设计。代码 `src/server/graph/` 实现了它（`ir.ts` / `graph.ts`），但**该模块目前没有任何生产调用方**（工具层走的是 `get_table_relations` + 模型自主写 JOIN），实质等于退役；2 处引用都是该模块自身注释 |
+
+## 5. 已归档（不在仓库内）
+
+`docs/archive/` 下的文档描述的是**已被删除的旧问数管线**（`src/server/semantic/ask.ts` 等），
+保留在本地仅作历史参考，**不随仓库公开**（见 `.gitignore`）。

@@ -19,7 +19,7 @@ type Item = {
   createdAt: number;
   userName: string;
   datasourceName: string;
-  context: { metrics?: { name: string }[]; tables?: { name: string }[]; notes?: string[] };
+  context: { tables?: { name: string }[]; confidence?: "high" | "medium" | "low"; notes?: string[] };
 };
 
 const STATUS: Record<string, { label: string; tone: "green" | "amber" | "red" }> = {
@@ -104,11 +104,6 @@ export function HistoryPage({
                       <td className="max-w-[380px]">
                         <p className="truncate font-medium text-slate-900">{i.question}</p>
                         <div className="mt-0.5 flex flex-wrap gap-1">
-                          {i.context.metrics?.slice(0, 3).map((m) => (
-                            <span key={m.name} className="badge-amber">
-                              {m.name}
-                            </span>
-                          ))}
                           {i.context.tables?.slice(0, 3).map((t) => (
                             <span key={t.name} className="badge-slate">
                               {t.name}

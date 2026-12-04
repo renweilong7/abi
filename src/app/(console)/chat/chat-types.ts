@@ -1,0 +1,334 @@
+/**
+ * 会话式问数前端契约
+ *
+ * 与 `src/server/agent/run-stream.ts` / `turns.ts` 的形状一致，但**不 import 服务端模块**：
+ * 前端包不该把 drizzle / Pi SDK 拖进来。两边改字段必须在同一提交里同步。
+ *
+ * 组织方式：**会话是最外层**，一个会话里有多轮（turn），每轮是一问一答。
+ */
+
+export type StepPhase = "env" | "discover" | "inspect" | "execute" | "deliver";
+
+export type TaskStep = {
+  id: string;
+  /** 主工具名；空串表示该阶段还没有主步骤，是聚合行 */
+  tool: string;
+  phase: StepPhase;
+  status: "running" | "ok" | "error";
+  summary: string;
+  sideCalls?: number;
+  durationMs?: number;
+};
+
+export type TaskPhase = {
+  phase: StepPhase;
+  title: string;
+  note: string;
+};
+
+export type TaskDataset = {
+  columns: { name: string; type: string }[];
+  rows: Record<string, unknown>[];
+  totalRows: number;
+  hasMore: boolean;
+  durationMs?: number;
+  /** 结果集在 run_cache 里的 id（资产身份）：有它才能翻页 / 被 abi:// 引用 */
+  runId?: string;
+  /** 是否已落盘；false 时只是一份死快照 */
+  cached?: boolean;
+  /** 是否未被 maxRows 截断 */
+  isComplete?: boolean;
+  /** 结果表到期时间（ISO）；过期后应标注「历史快照，结果表已过期」 */
+  expiresAt?: string;
+  /** 模型给这次查询写的备注（探查 / 明细 / 核对…） */
+  label?: string;
+};
+
+/**
+ * 一轮里一次 `execute_sql` 的产出。
+ *
+ * 一轮追问会跑很多次查询，`dataset` 只留最后一份；清单把**全部**都留下，
+ * 由用户在右栏切换查看（哪一份是「我要的」由用户自己认，不靠规则猜）。
+ */
+export type TurnResult = {
+  runId?: string;
+  /** 模型给的备注；没给时是「第 N 次查询」 */
+  label: string;
+  columns: { name: string; type: string }[];
+  rows: Record<string, unknown>[];
+  totalRows: number;
+  hasMore: boolean;
+  durationMs?: number;
+  cached?: boolean;
+  isComplete?: boolean;
+  expiresAt?: string;
+  /** 在本轮成功查询里的序号（从 1 开始） */
+  index: number;
+};
+
+/**
+ * 一份已就绪的导出文件（服务端 `TaskExport` 的前端镜像）。
+ *
+ * 它来自 `export_data` 的工具返回，但**不是**从轨迹里解析出来的：
+ * `TaskFolder` 在 `absorb` 时把它折叠进 `outcome.exports`，前端直接渲染成下载链接。
+ * 让用户为了找一个 downloadUrl 去展开轨迹 JSON，是把工具的内部结构当成 UI 了。
+ */
+export type TaskExport = {
+  /** 本轮里 export_data 的序号（从 1 开始） */
+  index: number;
+  runId: string;
+  downloadUrl: string;
+  filename: string;
+  format: "csv";
+  /** 台账已知行数（下限，配合 truncatedByProbe 解释） */
+  knownRows: number;
+  truncatedByProbe: boolean;
+  aggregated: boolean;
+  maxRows?: number;
+  maskedColumns: string[];
+  warnings: string[];
+  /** 模型给这次导出起的名字 */
+  label?: string;
+};
+
+export type TaskQuery = {
+  sql: string;
+  executedSql: string;
+  rowFilters: { column: string; operator: string; values: string[]; scopeName: string; table?: string }[];
+  columnMasks: { column: string; action: string; scopeName: string }[];
+  defaultFilters: { table: string; sql: string }[];
+  limitAppended: boolean;
+  warnings: string[];
+};
+
+export type TaskEvidence = {
+  tables: {
+    objectId?: string;
+    datasourceId?: string;
+    name: string;
+    displayName?: string;
+    schemaName?: string;
+    certified?: boolean;
+    why?: string;
+  }[];
+  metrics: { id?: string; code?: string; name: string; agg?: string; expression?: string }[];
+  unmatchedTokens: string[];
+};
+
+export type TaskChart = {
+  type: "line" | "bar" | "pie" | "table" | "kpi";
+  xField?: string;
+  yFields?: string[];
+};
+
+export type TaskOutcome = {
+  summary: string;
+  explanation: string;
+  chart: TaskChart;
+  /** 主结果集（最终答复所依据的那一次） */
+  dataset?: TaskDataset;
+  /** 本轮所有成功查询的结果集，按执行顺序（含 dataset 那一个） */
+  results?: TurnResult[];
+  /** 本轮通过 export_data 交付的文件（按调用顺序，同一 runId 只留最新一条） */
+  exports?: TaskExport[];
+  query?: TaskQuery;
+  evidence?: TaskEvidence;
+  warnings: string[];
+};
+
+/**
+ * 一轮的状态。
+ *
+ * `waiting` 不是独立的终态：它是「这一轮还没完，但正卡在等用户回答」——
+ * 前端据此把输入框切成作答态、把「执行中」显示成「等你回答」。
+ */
+export type TaskStatus = "running" | "waiting" | "success" | "error" | "aborted";
+
+/**
+ * `GET /api/conversations/turn?conversationId=` 的返回：
+ * 这个会话里有没有还在跑的轮次、是不是在等用户回答（刷新后重新接上用）。
+ */
+export type TurnStreamInfo = {
+  running: boolean;
+  turnId: string | null;
+  input: { question: string; datasourceId: string; datasourceName: string; datasourceType: string } | null;
+  awaitingAnswer: boolean;
+  question: Omit<TurnQuestion, "answer" | "closedReason"> | null;
+};
+
+/** Agent 通过 ask_user 提出的问题（本轮暂停等用户） */
+export type TurnQuestion = {
+  id: string;
+  turnId: string | null;
+  question: string;
+  options?: string[];
+  allowCustom: boolean;
+  kind: "clarify" | "confirm";
+  context?: string;
+  /** 用户已答的内容；有它就不再接受作答 */
+  answer?: string;
+  /** 问题已失效（超时 / 本轮结束 / 用户停止） */
+  closedReason?: "timeout" | "aborted" | "run_ended" | "unavailable";
+};
+
+export type TaskInput = {
+  question: string;
+  datasourceId: string;
+  datasourceName: string;
+  datasourceType: string;
+};
+
+/* ------------------------------------------------------------------ 会话 / 轮次 */
+
+export type Conversation = {
+  id: string;
+  title: string;
+  datasourceId: string | null;
+  datasourceName: string | null;
+  turnCount: number;
+  lastSummary: string;
+  createdAt: number;
+  updatedAt: number;
+};
+
+/** 服务端持久化的轮次（回放用） */
+export type TurnRecord = {
+  id: string;
+  conversationId: string;
+  seq: number;
+  question: string;
+  datasourceId: string;
+  datasourceName: string;
+  status: TaskStatus;
+  summary: string;
+  explanation: string;
+  steps: TaskStep[];
+  phases: TaskPhase[];
+  outcome: TaskOutcome | null;
+  error: string;
+  durationMs: number;
+  createdAt: number;
+};
+
+/** 轨迹项（与 server/agent/run-stream.ts 的 TraceItem 对齐） */
+export type TraceItem = {
+  id: string;
+  kind: "model" | "tool" | "assistant" | "thought" | "error";
+  title: string;
+  status: "running" | "ok" | "error";
+  startMs: number;
+  durationMs?: number;
+  summary?: string;
+  input?: unknown;
+  output?: unknown;
+  meta?: { model?: string; tokens?: { input?: number; output?: number } };
+};
+
+/** 对话流里的一条（user 提问 + assistant 回答） */
+export type TurnItem = {
+  turnId: string;
+  seq: number;
+  question: string;
+  status: TaskStatus;
+  phases: TaskPhase[];
+  steps: TaskStep[];
+  outcome: Partial<TaskOutcome>;
+  /** 模型与工具调用的完整轨迹 */
+  trace: TraceItem[];
+  streamText: string;
+  error?: string;
+  durationMs: number;
+  /** 本轮开始时刻（ms），用于计算「已运行多久」 */
+  startedAt: number;
+  /** 模型提出的问题（可能多次，按提出顺序） */
+  questions?: TurnQuestion[];
+};
+
+/* ------------------------------------------------------------------ 事件 */
+
+export type TurnStreamEvent =
+  | {
+      type: "turn_start";
+      conversationId: string;
+      turnId: string;
+      seq: number;
+      question: string;
+      input: TaskInput;
+      startedAt: number;
+    }
+  | { type: "step"; step: TaskStep; elapsedMs: number }
+  | { type: "phase"; phase: TaskPhase; elapsedMs: number }
+  | { type: "trace"; items: TraceItem[] }
+  | { type: "text"; delta: string }
+  | { type: "outcome"; outcome: Partial<TaskOutcome> }
+  /**
+   * 模型提问：本轮**暂停**等用户回答，不是新的一轮。
+   *
+   * 答复走后端 `/api/conversations/turn/answer`，它返回的是继续执行这个同一轮的另一条 SSE 流。
+   */
+  | {
+      type: "question";
+      id: string;
+      turnId: string | null;
+      question: string;
+      options?: string[];
+      allowCustom: boolean;
+      kind: "clarify" | "confirm";
+      context?: string;
+      elapsedMs: number;
+    }
+  | {
+      type: "question_closed";
+      id: string;
+      answer?: string;
+      reason?: "timeout" | "aborted" | "run_ended" | "unavailable";
+      elapsedMs: number;
+    }
+  | { type: "done"; status: TaskStatus; taskId: string; durationMs: number; error?: string }
+  | { type: "failed"; taskId: string; message: string; durationMs: number };
+
+/* ------------------------------------------------------------------ 展示元数据 */
+
+/** 工具 → 展示名 */
+export const TOOL_LABEL: Record<string, string> = {
+  list_datasources: "列出数据源",
+  search_assets: "检索治理资产",
+  browse_catalog: "浏览资产目录",
+  get_table_detail: "读取表结构",
+  get_table_relations: "分析关联子图",
+  // 已取消注册（软删除）；保留映射是为了历史对话回放时仍显示当时的工具名
+  check_join_path: "验证关联路径",
+  probe_column_values: "探测字段取值",
+  execute_sql: "执行查询",
+  list_query_runs: "查看历史结果",
+  export_data: "导出文件",
+  ask_user: "向用户提问",
+};
+
+export function stepLabel(step: TaskStep): string {
+  if (step.tool) return TOOL_LABEL[step.tool] ?? step.tool;
+  const phaseName: Record<StepPhase, string> = {
+    env: "核对环境",
+    discover: "定位资产",
+    inspect: "查资料",
+    execute: "执行查询",
+    deliver: "交付文件",
+  };
+  return phaseName[step.phase];
+}
+
+/** 轮次的一句话状态 */
+export function turnStatusLabel(status: TaskStatus, running: boolean): string {
+  if (status === "waiting") return "等你回答";
+  if (running) return "执行中";
+  switch (status) {
+    case "success":
+      return "已完成";
+    case "error":
+      return "失败";
+    case "aborted":
+      return "已停止";
+    default:
+      return "执行中";
+  }
+}
