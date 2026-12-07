@@ -6,6 +6,8 @@
 > **定位**：本文是 `docs/mcp-tools-design.md` 的**续篇**——那份文档定义「工具长什么样」，
 > 本文定义「接下来按什么顺序把它做干净、做强」。
 > **约束**：本方案**不改动** `feat/ask-pipeline-simplify` 已合入的内容，所有改动都发生在当前分支。
+> **分工**：本文只处理**正确性 / 安全 / 协议**；「工具输出的信噪比」「检索、上下文、记忆、AI 治理」
+> 在 [agent-intelligence-roadmap.md](agent-intelligence-roadmap.md)，两者并行不冲突。
 
 ---
 

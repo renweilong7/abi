@@ -21,6 +21,7 @@
 
 | 文档 | 状态 | 被代码引用 |
 | --- | --- | --- |
+| [agent-intelligence-roadmap.md](agent-intelligence-roadmap.md) | 规划中，未实施（工具 / 语义检索 / 上下文 / 记忆 / AI 治理） | 0 处 |
 | [metric-roadmap.md](metric-roadmap.md) | 规划中，未实施 | 0 处 |
 | [mcp-branch-roadmap.md](mcp-branch-roadmap.md) | 方案稿，待确认后实施 | 1 处（评测集 `tests.json` 的说明） |
 

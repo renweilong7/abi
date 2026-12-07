@@ -49,3 +49,6 @@ public/scene-proto/
 
 # ---- 历史归档的设计文档（描述已删除的旧管线，不随仓库公开） ----
 docs/archive/
+
+# ---- 工程复盘博客（含讨论原话，本地撰写，不入库） ----
+docs/blog-abi-engineering.md
