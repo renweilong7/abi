@@ -31,6 +31,9 @@ const COLUMNS: { table: string; column: string; ddl: string }[] = [
   // 表级召回开关：默认纳入问数，治理人员显式取消才置 0。
   // 与 fields.enabled 对称；原先由 semantic_tables.enabled（有记录=召回，fail-closed）承担。
   { table: "objects", column: "enabled", ddl: "ALTER TABLE objects ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1" },
+  // 结果血统：这条 run 实际读过哪些物理表（JSON SourceTableRef[]）。
+  // 工作区里的 JOIN 只能看到 run_cache.<runId>，靠它翻译回物理表名才能做治理校验。
+  { table: "query_runs", column: "source_tables", ddl: "ALTER TABLE query_runs ADD COLUMN source_tables TEXT NOT NULL DEFAULT '[]'" },
   { table: "messages", column: "seq", ddl: "ALTER TABLE messages ADD COLUMN seq INTEGER NOT NULL DEFAULT 0" },
   // 澄清 checkpoint：独立于 conversations.context，避免被成功轮的 bumpConversation 覆盖
   { table: "conversations", column: "clarify_checkpoint", ddl: "ALTER TABLE conversations ADD COLUMN clarify_checkpoint TEXT NOT NULL DEFAULT ''" },

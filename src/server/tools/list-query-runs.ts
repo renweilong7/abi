@@ -34,6 +34,13 @@ export type QueryRunSummary = {
   datasourceId: string;
   /** 该次计算引用的上游结果 */
   sourceRunIds: string[];
+  /**
+   * 这条结果最终读到的**物理源表**（血统）。
+   *
+   * 对 workspace 查询尤其有用：它的 SQL 里只有 `abi://run_xxx`，
+   * 光看 SQL 不知道数据到底来自哪几张表。
+   */
+  sourceTables: { datasourceId: string; schema: string; name: string }[];
   columns: { name: string; dataType: string; role?: string }[];
   maskedColumns: string[];
   totalRows: number;
@@ -90,6 +97,7 @@ export async function listQueryRuns(input: ListQueryRunsInput, ctx: ToolContext)
       label: r.label || "",
       datasourceId: r.datasourceId ?? "",
       sourceRunIds: safeJson<string[]>(r.sourceRunIds, []),
+      sourceTables: safeJson<QueryRunSummary["sourceTables"]>(r.sourceTables, []),
       columns: safeJson<QueryRunSummary["columns"]>(r.columnsJson, []),
       maskedColumns: safeJson<string[]>(r.maskedColumns, []),
       totalRows: r.rowCount,

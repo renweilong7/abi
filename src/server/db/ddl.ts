@@ -231,6 +231,7 @@ export const DDL: string[] = [
     created_at INTEGER NOT NULL DEFAULT (unixepoch()),
     -- 多步分析：结果表台账（见 docs/multi-step-analysis-landing.md §2.1）
     source_run_ids TEXT NOT NULL DEFAULT '[]',
+    source_tables TEXT NOT NULL DEFAULT '[]',
     label TEXT NOT NULL DEFAULT '',
     columns_json TEXT NOT NULL DEFAULT '[]',
     masked_columns TEXT NOT NULL DEFAULT '[]',

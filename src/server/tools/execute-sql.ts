@@ -64,7 +64,7 @@ import {
 } from "@/server/workspace/store";
 import { workspaceStatus } from "@/server/workspace/pool";
 import { typeNameFromCode } from "@/server/workspace/types";
-import { RESULT_TTL_SECONDS, registerRunRow } from "./result-runs";
+import { RESULT_TTL_SECONDS, registerRunRow, type SourceTableRef } from "./result-runs";
 import { EXPORT_MAX_ROWS, buildExportSql, looksAggregated } from "@/server/export/sql";
 
 export const executeSqlInput = z.object({
@@ -367,6 +367,14 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
     rewrites.resolvedRefs = [...new Set(resolved)];
   }
 
+  /**
+   * 血统：本次查询最终读到的物理源表。
+   *
+   * 必须在这里算（`resolvedRefs` 已就绪、且早于写台账的每一条路径），
+   * 成功与失败都记——失败的查询也消耗了这些表，排查时同样需要。
+   */
+  const sourceTables = await resolveSourceTables(isWorkspace, sql, ctx, visible, rewrites.resolvedRefs ?? []);
+
   /* ================================================================ ②.6 JOIN 治理校验
    *
    * 「这条 SQL 的 JOIN 是否落在治理关系内」。放在闸门之前、用改写后的 SQL（表名已限定、派生字段已展开），
@@ -636,6 +644,7 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
       errorMessage: "",
       durationMs,
       sourceRunIds: rewrites.resolvedRefs ?? [],
+      sourceTables,
       contextUsed: { origin: ctx.origin, rewrites },
       exportSql: exportSqlText,
       exportReady,
@@ -726,6 +735,7 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
       errorMessage: ranked.message.slice(0, 2000),
       durationMs,
       sourceRunIds: rewrites.resolvedRefs ?? [],
+      sourceTables,
       contextUsed: { origin: ctx.origin, rewrites },
     }).catch(() => {});
 
@@ -941,6 +951,47 @@ function buildFixHints(ranked: RankedError): string[] {
     "若提示字段不存在，检查是否把中文别名当成了字段名",
     ranked.hint,
   ].filter(Boolean);
+}
+
+/**
+ * 计算本次查询的**血统**：它最终读到了哪些物理源表。
+ *
+ * 两种模式：
+ *   - 物理数据源：从 SQL 里抽出的 FROM 表 ∩ 本次可见清单（只记真实存在的物理表；
+ *     CTE、派生表、`run_cache` 之类都不算）。
+ *   - 工作区：**继承**每个上游 run 的 sourceTables 取并集。必须传递下去而不是只记
+ *     直接来源，否则多层合并（run_3 = run_1 + run_2 的汇总）会丢失最初的物理表，
+ *     而 JOIN 治理校验恰恰需要的是最初的那张表。
+ *
+ * 落库后供 `checkSqlJoins` 在 workspace 模式下把 `run_cache.<runId>` 翻译回物理表名。
+ */
+async function resolveSourceTables(
+  isWorkspace: boolean,
+  inputSql: string,
+  ctx: ToolContext,
+  visible: (typeof objects.$inferSelect)[],
+  upstreamRunIds: string[],
+): Promise<SourceTableRef[]> {
+  if (isWorkspace) {
+    const upstream = await Promise.all(upstreamRunIds.map((id) => resolveRunMeta(id, ctx.user.id)));
+    const out = new Map<string, SourceTableRef>();
+    for (const u of upstream) {
+      if (!u.ok || u.expired) continue;
+      for (const t of u.run.sourceTables) out.set(`${t.datasourceId}.${t.schema}.${t.name}`, t);
+    }
+    return [...out.values()];
+  }
+
+  /** 物理模式：SQL 里真实引用到的、且在可见清单里的表 */
+  const byBare = new Map(visible.map((o) => [o.name.toLowerCase(), o]));
+  const seen = new Map<string, SourceTableRef>();
+  for (const ref of scanFromTables(inputSql)) {
+    const bare = ref.raw.replace(/["`\[\]]/g, "").split(".").pop()?.toLowerCase() ?? "";
+    const o = byBare.get(bare);
+    if (!o) continue; // CTE / 派生字段别名 / 不可见表：不算血统
+    seen.set(o.id, { datasourceId: o.datasourceId, schema: o.schemaName, name: o.name });
+  }
+  return [...seen.values()];
 }
 
 /**

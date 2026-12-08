@@ -540,6 +540,20 @@ export const queryRuns = sqliteTable(
     /* ---- 多步分析：结果表台账（docs/multi-step-analysis-landing.md §2.1） ---- */
     /** workspace 查询时记录上游 runId 列表（JSON string[]） */
     sourceRunIds: text("source_run_ids").notNull().default("[]"),
+    /**
+     * 本次查询**实际读取的物理源表**，即这条结果的「血统」（JSON，见 `SourceTableRef`）。
+     *
+     * 与 `sourceRunIds` 的关系：后者记的是「算这个结果用了哪些中间结果」，
+     * 前者记的是「这些中间结果最终来自哪些物理表」——一次 workspace 查询会把上游
+     * 各 run 的 sourceTables **取并集传下去**（传递闭包），于是无论合并几层，
+     * 都能追到最初的物理表。
+     *
+     * 为什么必须要它：`execute_sql('workspace', ...)` 里的 SQL 只出现 `run_cache.<runId>`，
+     * 而 JOIN 治理校验（`govern/join-check.ts`）是按**物理表名**查关联图的。
+     * 没有这层映射，工作区里的 JOIN 就是治理盲区——模型把 `order_no` 连到 `order_id`
+     * 这种语义错误既不会被发现，也不会报警，只会得到一份「看起来合理」的错误答案。
+     */
+    sourceTables: text("source_tables").notNull().default("[]"),
     /** 查询意图备注，纯展示 */
     label: text("label").notNull().default(""),
     /** [{ name, dataType, role? }]：与 run_cache 表里的列名 100% 一致 */
