@@ -35,7 +35,7 @@ import { expandDerivedFields } from "@/server/fields/expand";
 import { fixChineseIdentifiers } from "@/server/sql/fixup";
 import { buildSchemaIndex, qualifyTableRefs } from "@/server/sql/qualify";
 import { loadDefaultFilters } from "@/server/govern/default-filter";
-import { checkJoins, loadJoinGovernance, type JoinCheck } from "@/server/govern/join-check";
+import { checkJoins, loadJoinGovernance, loadWorkspaceJoinGovernance, type JoinCheck } from "@/server/govern/join-check";
 import { logAudit } from "@/server/audit";
 import { shouldRetryExecution } from "@/server/sql/retry";
 import { withTimeout, type Dialect, type Driver } from "@/server/connectors";
@@ -381,8 +381,27 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
    * 此时 `scanFromTables` 拿到的引用最干净。
    *
    * only 出 warning、不拦截：治理覆盖率不可能是 100%，硬拦会把正常查询打死。
+   *
+   * 工作区模式额外需要「runId → 物理表」的逐个映射（`sourceTables` 是合并去重后的集合，
+   * 丢了「哪个 run 来自哪些表」这层关系），所以这里按上游 run 单独查一次。
    */
-  const joinCheck = await checkSqlJoins(input.datasourceId, sql);
+  const joinCheck = isWorkspace
+    ? await (async () => {
+        const upstreamIds = rewrites.resolvedRefs ?? [];
+        const upstream = await Promise.all(upstreamIds.map((id) => resolveRunMeta(id, ctx.user.id)));
+        const runIdToTables = new Map<string, string[]>();
+        const dsIds = new Set<string>();
+        for (const u of upstream) {
+          if (!u.ok || u.expired) continue;
+          runIdToTables.set(u.run.runId, u.run.sourceTables.map((t) => t.name));
+          for (const t of u.run.sourceTables) dsIds.add(t.datasourceId);
+        }
+        return checkSqlJoins(input.datasourceId, sql, {
+          datasourceIds: [...dsIds],
+          runIdToTables,
+        });
+      })()
+    : await checkSqlJoins(input.datasourceId, sql);
 
   /* ================================================================ ③ 安全闸门 */
 
@@ -1001,10 +1020,23 @@ async function resolveSourceTables(
  * 所以除了下发给模型，还要落一条审计（action=`join_rule_deviation`），供治理侧反哺。
  * 审计是 fire-and-forget：绝不能因为写日志失败影响查询结果。
  */
-async function checkSqlJoins(datasourceId: string, sql: string): Promise<{ checks: JoinCheck[]; warnings: string[] }> {
+async function checkSqlJoins(
+  datasourceId: string,
+  sql: string,
+  /**
+   * 工作区模式专用：runId → 该结果读过的物理表名（来自血统 `source_tables`）。
+   *
+   * 工作区的 SQL 里只有 `run_cache.<runId>`，而关联图是按物理表名建的。
+   * 没有这层映射，工作区里的 JOIN 既不报警也不记录——是「静默跳过」而非「校验通过」，
+   * 模型看到空 warnings 会误以为安全，而跨库/多步 JOIN 恰恰只能在工作区里做。
+   */
+  workspace?: { datasourceIds: string[]; runIdToTables: Map<string, string[]> },
+): Promise<{ checks: JoinCheck[]; warnings: string[] }> {
   let result: { checks: JoinCheck[]; warnings: string[] };
   try {
-    const gov = await loadJoinGovernance(datasourceId);
+    const gov = workspace
+      ? await loadWorkspaceJoinGovernance(workspace.datasourceIds, workspace.runIdToTables)
+      : await loadJoinGovernance(datasourceId);
     result = checkJoins(sql, gov);
   } catch {
     // 关联图读不到（库异常 / 表结构问题）时静默跳过：这是辅助校验，不能拖垮主流程

@@ -23,7 +23,7 @@
  */
 import { db } from "@/server/db";
 import { objects, semanticRelations } from "@/server/db/schema";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { parseCols } from "@/server/govern/relation-cols";
 import { scanFromTables, cteNames } from "@/server/policy/scope";
 import { parseSql } from "@/server/sql/ast";
@@ -57,6 +57,20 @@ export type JoinCheckResult = {
   /** 去重后的 warning 文案（这一条 SQL 的偏离逐条列在这里） */
   warnings: string[];
 };
+
+/**
+ * 工作区里有中间结果翻译不出物理表时的提示。
+ *
+ * 必须明说「没有校验」而不是静默返回空 warnings——空 warnings 会被理解成通过。
+ * 触发场景：中间结果为老数据（升级前产生，没有 source_tables），或结果表已过期。
+ */
+function unresolvedWarning(raws: string[]): string {
+  const names = [...new Set(raws)].slice(0, 3).join("、");
+  return (
+    `有 ${raws.length} 个中间结果（${names}${raws.length > 3 ? " 等" : ""}）查不到来源表，` +
+    `它们参与的 JOIN **未做治理校验**。若要校验，请重新从物理数据源执行一次以生成带血统的结果。`
+  );
+}
 
 /** 规范化「表.列」：去引号、小写 */
 function norm(name: string): string {
@@ -166,13 +180,56 @@ export type JoinGovernance = {
   /** 表名（小写）→ 是否存在（用于判断 SQL 里的引用是不是一张真表） */
   byName: Map<string, true>;
   adj: Map<string, { edge: GovEdge; otherId: string }[]>;
+  /**
+   * 可选的**表名预解析**：把 SQL 里的原始引用翻译成一个或多个治理表名。
+   *
+   * 用于工作区模式：那里的 SQL 只出现 `run_cache.<runId>`，而 `byName` / `adj` 里
+   * 只有物理表名。没有这层映射，工作区里的 JOIN 既不会报警也不会被记录——
+   * 是「静默跳过」而不是「校验通过」，模型会误以为安全。
+   *
+   * 返回数组是因为一个中间结果可能由多张表算出来（血统是集合）；
+   * 这种情况下该引用与其余表**逐一**成立候选对，交给上层按治理边过滤。
+   * 返回空数组 = 这个引用不参与治理校验（例如它来自一个没有血统的老结果）。
+   */
+  resolve?: (raw: string) => string[];
 };
 
 /** 载入某数据源的全部启用关联（只含未删除的表） */
 export async function loadJoinGovernance(datasourceId: string): Promise<JoinGovernance> {
+  return loadGovernanceForDatasources([datasourceId]);
+}
+
+/**
+ * 载入**一组**数据源的关联图，并提供一个把「工作区中间结果」翻译成物理表的 `resolve`。
+ *
+ * 用于工作区模式：那里的 SQL 只出现 `run_cache.<runId>`。`runIdToTables` 由调用方
+ * 从 `query_runs.source_tables`（血统）构造——血统是集合，所以一个 runId 可能对应多张表。
+ *
+ * 关联边仍然按数据源只取**该数据源内部**的（`semantic_relations.datasource_id`）；
+ * 跨库关联尚未建模，等第 1 层（跨库关联配置）落地后这里再扩展。
+ */
+export async function loadWorkspaceJoinGovernance(
+  datasourceIds: string[],
+  runIdToTables: Map<string, string[]>,
+): Promise<JoinGovernance> {
+  const gov = await loadGovernanceForDatasources(datasourceIds);
+  gov.resolve = (raw: string) => {
+    /** SQL 里可能写成 `run_x` 或 `run_cache."run_x"`，统一取最后一段 */
+    const bare = norm(raw).split(".").pop() ?? "";
+    return runIdToTables.get(bare) ?? [];
+  };
+  return gov;
+}
+
+/** 按一组数据源建关联图（`loadJoinGovernance` 与工作区版本共用） */
+async function loadGovernanceForDatasources(datasourceIds: string[]): Promise<JoinGovernance> {
+  if (datasourceIds.length === 0) return { byName: new Map(), adj: new Map() };
   const [objs, rels] = await Promise.all([
-    db.select().from(objects).where(and(eq(objects.datasourceId, datasourceId), eq(objects.missing, 0))),
-    db.select().from(semanticRelations).where(and(eq(semanticRelations.datasourceId, datasourceId), eq(semanticRelations.enabled, 1))),
+    db.select().from(objects).where(and(inArray(objects.datasourceId, datasourceIds), eq(objects.missing, 0))),
+    db
+      .select()
+      .from(semanticRelations)
+      .where(and(inArray(semanticRelations.datasourceId, datasourceIds), eq(semanticRelations.enabled, 1))),
   ]);
   const idToName = new Map(objs.map((o) => [o.id, o.name.toLowerCase()]));
   const byName = new Map(objs.map((o) => [o.name.toLowerCase(), true as const]));
@@ -263,17 +320,45 @@ export function checkJoins(sql: string, gov: JoinGovernance, dialect: Dialect = 
   const aliasToTable = new Map<string, string>();
   /** 本 SQL 里出现的物理表（去重，保持出现顺序） */
   const present: string[] = [];
+  /** 有引用但翻译不出治理表的（工作区里血统缺失的中间结果），用于给出诚实提示 */
+  const unresolved: string[] = [];
   for (const r of refs) {
     const alias = norm(r.alias);
     if (ctes.has(alias)) continue;
-    const table = resolveTable(r.raw, gov.byName);
-    if (!table) continue;
-    aliasToTable.set(alias, table);
+
+    /**
+     * 一个引用可能对应**多张**治理表（工作区里一个中间结果由多张表算出）。
+     *
+     * 键提取靠「别名 → 表名」的单值映射（见 `keysBetween` 用 `${a}.` 前缀匹配），
+     * 所以只能给别名绑一个代表——取血统里的第一张。其余表仍然进 `present`：
+     * 它们确实参与了这次计算，不能因为映射是单值就把它们从校验里漏掉。
+     *
+     * 代表绑错了会怎样：该对的 `sqlKeys` 可能取不到（→ 按「未写键」处理，不误报），
+     * 不至于伪造出一个「键一致」的结论。这是保守方向，符合「宁可少报不可谎报」。
+     */
+    const tables = gov.resolve ? gov.resolve(r.raw) : [];
+    const resolved = tables.length > 0 ? tables : (() => {
+      const t = resolveTable(r.raw, gov.byName);
+      return t ? [t] : [];
+    })();
+
+    if (resolved.length === 0) {
+      // 工作区模式下这里的 raw 是 runId：记下来，最后给一条「未参与校验」的提示
+      if (gov.resolve) unresolved.push(r.raw);
+      continue;
+    }
+    const [primary, ...rest] = resolved;
+    aliasToTable.set(alias, primary);
     // 没写别名时，表名本身也是可用的引用名
-    if (!aliasToTable.has(norm(r.raw))) aliasToTable.set(norm(r.raw), table);
-    if (!present.includes(table)) present.push(table);
+    if (!aliasToTable.has(norm(r.raw))) aliasToTable.set(norm(r.raw), primary);
+    for (const t of [primary, ...rest]) if (!present.includes(t)) present.push(t);
   }
-  if (present.length < 2) return { checks: [], warnings: [] };
+  if (present.length < 2) {
+    return {
+      checks: [],
+      warnings: unresolved.length > 0 ? [unresolvedWarning(unresolved)] : [],
+    };
+  }
 
   const onKeys = extractOnKeys(sql, aliasToTable);
   const checks: JoinCheck[] = [];
