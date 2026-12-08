@@ -8,7 +8,7 @@ import { eq } from "drizzle-orm";
 import { SourcesPage } from "./sources-tree-client";
 import { parseJson } from "@/lib/utils";
 import { buildAccessPlan, loadGrantsFor, loadScopeRows, tableAllowed, type AccessPlan } from "@/server/policy/access";
-import { domainSummaryForMany } from "@/server/govern/field-assets";
+import { domainOfMany } from "@/server/govern/field-assets";
 
 export const dynamic = "force-dynamic";
 
@@ -35,7 +35,7 @@ export default async function Page() {
   const allObjs = await db.select().from(objects).where(eq(objects.missing, 0));
   const objs = allObjs.filter(canSeeObject);
   /** 业务域：由列标签单向推导（与 browse_catalog / search_assets 同口径） */
-  const domainsOf = await domainSummaryForMany(objs.map((o) => o.id));
+  const domainsOf = await domainOfMany(objs.map((o) => o.id));
   // 授权过滤掉的表数：只用于区分「真的没表」与「无权查看」两种空态
   const hiddenByDs = new Map<string, number>();
   for (const o of allObjs) {
@@ -98,7 +98,7 @@ export default async function Page() {
       sensitive: colInfo.get(o.id)?.sensitive ?? 0,
       metrics: metricByObject.get(o.id) ?? 0,
       inSemantic: o.enabled === 1,
-      domain: (domainsOf.get(o.id) ?? [])[0] ?? "",
+      domain: domainsOf.get(o.id)?.name ?? "",
     });
   }
   for (const arr of treeByDs.values()) {

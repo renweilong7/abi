@@ -5,21 +5,24 @@
  *
  *   别名 alias    — 字段的另一个**名字**，保义（与字段名可互换）。提准。
  *   关键词 keyword — 字段的**检索线索**，不保义（"金额"未必是"单价"）。提召回，绝不进 prompt。
- *   标签 tag      — 字段的**业务域归属**，取值来自受控词表 `field_tags`。
+ *   标签 tag      — 字段的**业务含义**（「边界信息」「精度信息」这类），取值来自 `field_tags` 词表。
  *
- * 继承方向（硬约束）：**只能 列 → 表，不能 表 → 列。**
- *   - 列标签只由人工维护，不做任何回填、不自动生成；
- *   - 表级业务域 = 该表**启用列**的标签 domain 并集，运行时推导、只读；
- *   - 表级不另存业务域：历史字段 `objects.domain` 已删除（见 db/migrate.ts 的 dropObjectsDomain），
- *     所有读取方统一走本文件的 `tableDomains()`。
+ * **「业务域」不在这里**。域是表级的，存在 `domains` 表 + `objects.domainId`。
+ *
+ * 历史（两代都错了，记录下来避免再犯）：
+ *   ① `objects.domain` 存字符串 → 写入入口关闭后只剩残留，多个工具直读它导致
+ *      「召回工具说能源能耗、浏览工具说公有数据」的自相矛盾，被删。
+ *   ② 改成「字段标签的 domain 并集」推导 → 域寄生在标签上，无法承载描述/边界/核心实体；
+ *      且一张表能同时落在多个域里，域地图里同一张表被数多次。
+ *   现在：域独立成实体，表级**直接指定**（一张表一个域），单一来源。
  */
 import { db } from "@/server/db";
-import { fieldTags } from "@/server/db/schema";
+import { domains, fieldTags, objects } from "@/server/db/schema";
 import { loadColumnsOfObjects } from "@/server/fields/read";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { parseJson } from "@/lib/utils";
 
-export type FieldTag = { id: string; key: string; name: string; domain: string; enabled: boolean };
+export type FieldTag = { id: string; key: string; name: string; description: string; enabled: boolean };
 
 /** 别名上限：别名是"等价叫法"，多了就说明有歧义，该拆成关键词 */
 export const MAX_ALIASES = 5;
@@ -31,23 +34,81 @@ export async function loadFieldTags(includeDisabled = false): Promise<FieldTag[]
   const rows = await db.select().from(fieldTags).orderBy(fieldTags.sortOrder, fieldTags.name);
   return rows
     .filter((t) => includeDisabled || t.enabled === 1)
-    .map((t) => ({ id: t.id, key: t.key, name: t.name, domain: t.domain, enabled: t.enabled === 1 }));
+    .map((t) => ({ id: t.id, key: t.key, name: t.name, description: t.description, enabled: t.enabled === 1 }));
+}
+
+/* ------------------------------------------------------------------ 业务域 */
+
+export type Domain = {
+  id: string;
+  key: string;
+  name: string;
+  description: string;
+  coreEntities: string[];
+  enabled: boolean;
+  sortOrder: number;
+};
+
+/** 读取全部业务域（按 sort_order → name 排；默认只给启用的） */
+export async function loadDomains(includeDisabled = false): Promise<Domain[]> {
+  const rows = await db.select().from(domains).orderBy(domains.sortOrder, domains.name);
+  return rows
+    .filter((d) => includeDisabled || d.enabled === 1)
+    .map((d) => ({
+      id: d.id,
+      key: d.key,
+      name: d.name,
+      description: d.description,
+      coreEntities: parseJson<string[]>(d.coreEntities, []),
+      enabled: d.enabled === 1,
+      sortOrder: d.sortOrder,
+    }));
+}
+
+/** 一次读出「域 id → 域」的映射（列表场景避免 N+1） */
+export async function loadDomainMap(includeDisabled = false): Promise<Map<string, Domain>> {
+  const list = await loadDomains(includeDisabled);
+  return new Map(list.map((d) => [d.id, d]));
 }
 
 /**
- * 表级业务域 = 启用列标签的 domain 并集（**单向推导，不写回任何地方**）。
- * 停用列不参与推导——停用即"不参与任何下游流程"。
+ * 一次读出「对象 id → 所属域」。
+ *
+ * 表级**直接指定**（`objects.domainId`），一张表至多一个域。
+ * 这就是「这个域下有哪些表」与「这张表属于哪个域」的唯一真相——
+ * 不要再从字段标签反推（见本文件头部两代历史的说明）。
  */
-export function tableDomains(cols: { enabled: boolean; tags: string[] }[], tagMap: Map<string, FieldTag>): string[] {
-  const out = new Set<string>();
-  for (const c of cols) {
-    if (!c.enabled) continue;
-    for (const key of c.tags) {
-      const t = tagMap.get(key);
-      if (t && t.enabled && t.domain) out.add(t.domain);
-    }
+export async function domainByObject(
+  objectIds: string[],
+): Promise<Map<string, Domain>> {
+  if (objectIds.length === 0) return new Map();
+  const rows = await db
+    .select({ objectId: objects.id, domainId: objects.domainId })
+    .from(objects)
+    .where(inArray(objects.id, objectIds));
+  const ids = [...new Set(rows.map((r) => r.domainId).filter(Boolean))];
+  if (ids.length === 0) return new Map();
+  const domRows = await db.select().from(domains).where(inArray(domains.id, ids));
+  const byId = new Map(
+    domRows.map((d) => [
+      d.id,
+      {
+        id: d.id,
+        key: d.key,
+        name: d.name,
+        description: d.description,
+        coreEntities: parseJson<string[]>(d.coreEntities, []),
+        enabled: d.enabled === 1,
+        sortOrder: d.sortOrder,
+      } satisfies Domain,
+    ]),
+  );
+  const out = new Map<string, Domain>();
+  for (const r of rows) {
+    const d = r.domainId ? byId.get(r.domainId) : undefined;
+    if (d && d.enabled) out.set(r.objectId, d);
   }
-  return Array.from(out);
+  return out;
 }
 
 /** 清洗一组词：去首尾空白、去空、去重（忽略大小写）、限长 */
@@ -126,31 +187,18 @@ export async function loadTableFieldAssets(objectId: string) {
 }
 
 /**
- * 派生某张表的业务域摘要（列表页 / 详情页共用）。
- * 注意：这是**只读派生**（列 → 表单向），任何写操作都不得反向修改列标签。
+ * 某张表所属的业务域（列表页 / 详情页共用）。
+ *
+ * 返回值是**单值或空**：表级直接指定，一张表至多一个域。
+ * 历史上这里返回 `string[]`（多个域的并集），让「这个域有哪些表」无法回答，
+ * 也让域地图里同一张表被数多次。
  */
-export async function domainSummaryFor(objectId: string): Promise<{ domains: string[] }> {
-  const cols = await loadTableFieldAssets(objectId);
-  const list = await loadFieldTags();
-  const tagMap = new Map(list.map((t) => [t.key, t]));
-  return { domains: tableDomains(cols, tagMap) };
+export async function domainOf(objectId: string): Promise<Domain | null> {
+  const map = await domainByObject([objectId]);
+  return map.get(objectId) ?? null;
 }
 
-/** 批量派生多张表的业务域（列表页用，避免 N+1 查询） */
-export async function domainSummaryForMany(objectIds: string[]): Promise<Map<string, string[]>> {
-  const out = new Map<string, string[]>();
-  if (objectIds.length === 0) return out;
-  const list = await loadFieldTags();
-  const tagMap = new Map(list.map((t) => [t.key, t]));
-  for (const id of objectIds) {
-    const rows = (await loadColumnsOfObjects([id])).filter((c) => c.enabled === 1);
-    out.set(
-      id,
-      tableDomains(
-        rows.map((c) => ({ enabled: true, tags: parseJson<string[]>(c.tags, []) })),
-        tagMap,
-      ),
-    );
-  }
-  return out;
+/** 批量取多张表的业务域（列表页用，避免 N+1 查询）：对象 id → 域（未归类的对象不出现在结果里） */
+export async function domainOfMany(objectIds: string[]): Promise<Map<string, Domain>> {
+  return domainByObject(objectIds);
 }

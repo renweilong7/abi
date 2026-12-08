@@ -13,7 +13,7 @@ import { invalidateDatasource } from "@/server/connectors/pool";
 import { newId, nowSeconds, parseJson, toJson } from "@/lib/utils";
 import { logAudit } from "@/server/audit";
 import { loadFieldTags } from "@/server/govern/field-assets";
-import { domainsByObject } from "@/server/tools/access-scope";
+import { domainByObject } from "@/server/govern/field-assets";
 
 export async function GET() {
   return handle(async () => {
@@ -33,10 +33,8 @@ export async function GET() {
       if (c.classification !== "none") cur.sensitive++;
       colInfo.set(c.objectId, cur);
     }
-    // 业务域由列标签单向推导（与 browse_catalog / search_assets 同口径），不再有 objects.domain
-    const tagList = await loadFieldTags();
-    const tagMap = new Map(tagList.map((t) => [t.key, t]));
-    const domainsByTable = domainsByObject(cols, tagMap);
+    /** 表级业务域：`objects.domainId` 直接指定（与 browse_catalog / search_assets 同口径） */
+    const domainsByTable = await domainByObject(allObjects.map((o) => o.id));
 
     /** 每张表涉及多少个指标（按指标输入字段反推，跨表指标各计一次） */
     const metricByObject = await metricsCountByObject();
@@ -60,7 +58,7 @@ export async function GET() {
         metrics: metricByObject.get(o.id) ?? 0,
         inSemantic: o.enabled === 1,
         /** 推导出的首个业务域；空串 = 未分类 */
-        domain: (domainsByTable.get(o.id) ?? [])[0] ?? "",
+        domain: domainsByTable.get(o.id)?.name ?? "",
       });
     }
     for (const arr of treeByDs.values()) {

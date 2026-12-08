@@ -11,6 +11,7 @@ import { datasources, objects } from "@/server/db/schema";
 import { loadRecallEnabledIds } from "./access-scope";
 import { and, eq, inArray } from "drizzle-orm";
 import { tableAllowed } from "@/server/policy/access";
+import { loadDomains } from "@/server/govern/field-assets";
 import type { Dialect } from "@/server/connectors";
 import { ToolError, type ToolContext } from "./context";
 
@@ -79,6 +80,32 @@ export type ListDatasourcesOutput = {
      */
     askableTableCount: number;
   }[];
+  /**
+   * **业务域地图**：当前用户能问的表分别落在哪些业务域，以及每个域涉及哪几个数据源。
+   *
+   * 存在的理由：`datasources` 回答「有哪些库」，但没有回答「这些库跟我要问的业务
+   * 是什么关系」。≤30 个域时，把这层全景直接给模型，比让它拿关键词去撞检索准得多
+   * ——这是「先看地图再挑表」。域数量很大时才有必要改成按需检索。
+   *
+   * 只统计**当前能问**的表（有授权 ∩ 纳入问数），所以这里出现的域都能直接往下查。
+   * 未归类的表不计入任何域（见 `unclassifiedTableCount`）。
+   */
+  domains: {
+    domainId: string;
+    key: string;
+    name: string;
+    /**
+     * 域说明。**边界信息就在这句里**（「负责…；【不含】…」）。
+     * 模型判断一个问题是否落在本域时主要靠它——同名的域没有说明几乎不可用。
+     */
+    description: string;
+    /** 核心业务实体，如 ["退货单", "退款金额", "退货率"] */
+    coreEntities: string[];
+    /** 这个域的表分布在哪些数据源上（跨库时会有多条） */
+    datasources: { datasourceId: string; datasourceName: string; accessibleTableCount: number }[];
+  }[];
+  /** 能问、但没有归属任何域的表数量。非 0 说明治理还没做完，模型应把它当兜底检索范围 */
+  unclassifiedTableCount: number;
 };
 
 export async function listDatasources(
@@ -96,7 +123,7 @@ export async function listDatasources(
         }
       })
     : rows;
-  if (wanted.length === 0) return { datasources: [] };
+  if (wanted.length === 0) return { datasources: [], domains: [], unclassifiedTableCount: 0 };
 
   /**
    * 一次取回全部数据源的 objects，再在内存里按 `datasourceId` 分组。
@@ -108,7 +135,13 @@ export async function listDatasources(
   const wantedIds = wanted.map((d) => d.id);
   const [allObjects, recallIds] = await Promise.all([
     db
-      .select({ id: objects.id, datasourceId: objects.datasourceId, schema: objects.schemaName, name: objects.name })
+      .select({
+        id: objects.id,
+        datasourceId: objects.datasourceId,
+        schema: objects.schemaName,
+        name: objects.name,
+        domainId: objects.domainId,
+      })
       .from(objects)
       .where(and(inArray(objects.datasourceId, wantedIds), eq(objects.missing, 0))),
     loadRecallEnabledIds(wantedIds),
@@ -122,12 +155,32 @@ export async function listDatasources(
   }
 
   const out: ListDatasourcesOutput["datasources"] = [];
+  /**
+   * 域聚合：domainId → datasourceId → 能问的表数。
+   *
+   * 在主循环里顺手收集，**不再单独跑一遍**：`ctx.accessPlan` 虽然有进程内缓存，
+   * 但重复过滤全部 objects 是实打实的浪费（表多时是 O(N) 的两次遍历）。
+   */
+  const domainAgg = new Map<string, Map<string, number>>();
+  let unclassified = 0;
+
   for (const ds of wanted) {
     // 访问计划仍按数据源算（grant 是数据源维度的），但不再伴随额外的表查询
     const plan = await ctx.accessPlan(ds.id);
     const objs = objectsByDs.get(ds.id) ?? [];
     const accessible = objs.filter((o) => tableAllowed(plan, `${o.schema}.${o.name}`, o.name));
     const askable = accessible.filter((o) => recallIds.has(o.id));
+
+    // 域归集：只算能问的表，口径与 askableTableCount 完全一致
+    for (const o of askable) {
+      if (!o.domainId) {
+        unclassified++;
+        continue;
+      }
+      const perDs = domainAgg.get(o.domainId) ?? new Map<string, number>();
+      perDs.set(ds.id, (perDs.get(ds.id) ?? 0) + 1);
+      domainAgg.set(o.domainId, perDs);
+    }
 
     /**
      * **列表里出现的库，必须真的能问。**
@@ -154,9 +207,42 @@ export async function listDatasources(
     });
   }
 
+  /**
+   * 域地图：只统计**能问**的表（有授权 ∩ 纳入问数）。
+   *
+   * 口径必须和 `datasources[].askableTableCount` 一致：地图里出现的域都应能直接往下查，
+   * 否则模型会按地图去找一个实际上查不到的域。所以这里复用上面已经算好的 `askable`。
+   */
+  const dsNameById = new Map(wanted.map((d) => [d.id, d.name]));
+  /** 只列有表可问的域：空域对模型没有导航价值，只会占上下文 */
+  const domainById = new Map((await loadDomains()).map((d) => [d.id, d]));
+  const domainsOut = [...domainAgg.entries()]
+    .map(([domainId, perDs]) => {
+      const d = domainById.get(domainId);
+      if (!d) return null; // 指向已删的域：当作未归类处理，不列出
+      return {
+        domainId: d.id,
+        key: d.key,
+        name: d.name,
+        description: d.description,
+        coreEntities: d.coreEntities,
+        datasources: [...perDs.entries()]
+          .map(([id, n]) => ({ datasourceId: id, datasourceName: dsNameById.get(id) ?? "", accessibleTableCount: n }))
+          .sort((a, b) => b.accessibleTableCount - a.accessibleTableCount),
+      };
+    })
+    .filter((x): x is NonNullable<typeof x> => Boolean(x))
+    // 表多的域排前面：Agent 通常从覆盖面大的域开始找
+    .sort((a, b) => {
+      const sum = (x: typeof a) => x.datasources.reduce((s, y) => s + y.accessibleTableCount, 0);
+      return sum(b) - sum(a);
+    });
+
   // 状态正常、表多的排在前面：Agent 通常优先问主数据源
   return {
     datasources: out.sort((a, b) => Number(b.status === "ok") - Number(a.status === "ok") || b.accessibleTableCount - a.accessibleTableCount),
+    domains: domainsOut,
+    unclassifiedTableCount: unclassified,
   };
 }
 

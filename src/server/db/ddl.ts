@@ -97,7 +97,8 @@ export const DDL: string[] = [
     grain TEXT NOT NULL DEFAULT '[]',
     grain_note TEXT NOT NULL DEFAULT '',
     missing INTEGER NOT NULL DEFAULT 0,
-    enabled INTEGER NOT NULL DEFAULT 1
+    enabled INTEGER NOT NULL DEFAULT 1,
+    domain_id TEXT NOT NULL DEFAULT ''
   )`,
   `CREATE UNIQUE INDEX IF NOT EXISTS objects_uq ON objects(datasource_id, schema_name, name)`,
 
@@ -167,17 +168,30 @@ export const DDL: string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS rel_left_idx ON semantic_relations(left_table_id)`,
   `CREATE INDEX IF NOT EXISTS rel_right_idx ON semantic_relations(right_table_id)`,
+  /**
+   * 业务域：表级归属的唯一来源（`objects.domain_id` 指向这里）。
+   * description 要写清边界（「做什么 / 【不含】什么」），那是模型判断是否落在本域的主要依据。
+   */
+  `CREATE TABLE IF NOT EXISTS domains (
+    id TEXT PRIMARY KEY,
+    key TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    core_entities TEXT NOT NULL DEFAULT '[]',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+  )`,
   `CREATE TABLE IF NOT EXISTS field_tags (
     id TEXT PRIMARY KEY,
     key TEXT NOT NULL UNIQUE,
     name TEXT NOT NULL,
-    domain TEXT NOT NULL DEFAULT '',
     description TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1,
     sort_order INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL DEFAULT (unixepoch())
   )`,
-  `CREATE INDEX IF NOT EXISTS field_tags_domain_idx ON field_tags(domain)`,
   `CREATE TABLE IF NOT EXISTS model_configs (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,

@@ -19,7 +19,7 @@ import { loadFieldsOfTables, type Field } from "@/server/fields/store";
 import { loadVisibleScope } from "./access-scope";
 import { buildLexicon, matchLexicon, significantTokens, splitQuestion, type LexiconEntry, type LexiconHit } from "@/server/search/lexicon";
 import { columnRuleAction } from "./policy";
-import { tableDomains } from "@/server/govern/field-assets";
+import { domainByObject } from "@/server/govern/field-assets";
 import type { ColumnRule } from "@/server/db/schema";
 import type { MatchReason, ToolContext } from "./context";
 
@@ -126,9 +126,9 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
   /** 字段 id → 字段（含原生），用于解析指标的输入来自哪张表 */
   const fieldById = new Map(allFieldList.map((f) => [f.id, f]));
 
-  /** 标签词表（FieldTag 形状，与 tableDomains / browse_catalog 共用）；下面按 raw 行取也用它 */
+  /** 标签词表：只承载「字段的业务含义」，不再带业务域（域已独立成 domains 表） */
   const tagList = await db.select().from(fieldTags).then((rows) =>
-    rows.map((t) => ({ id: t.id, key: t.key, name: t.name, domain: t.domain, enabled: t.enabled === 1 })),
+    rows.map((t) => ({ id: t.id, key: t.key, name: t.name, enabled: t.enabled === 1 })),
   );
   const tagMap = new Map(tagList.filter((t) => t.enabled).map((t) => [t.key, t]));
 
@@ -179,10 +179,7 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
     for (const key of parseJson<string[]>(c.tags, [])) {
       const t = tagMap.get(key);
       if (!t) continue;
-      entries.push({ term: t.name, kind: "tag", targetId: c.id, targetType: "column", weight: 0.4, domain: t.domain });
-      if (t.domain && t.domain !== t.name) {
-        entries.push({ term: t.domain, kind: "tag", targetId: c.id, targetType: "column", weight: 0.4, domain: t.domain });
-      }
+      entries.push({ term: t.name, kind: "tag", targetId: c.id, targetType: "column", weight: 0.4 });
     }
     if (c.comment) entries.push({ term: c.comment, kind: "comment", targetId: c.id, targetType: "column", weight: 0.35 });
   }
@@ -203,7 +200,7 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
     for (const key of f.tags) {
       const t = tagMap.get(key);
       if (!t) continue;
-      entries.push({ term: t.name, kind: "tag", targetId: f.id, targetType: "column", weight: 0.45, domain: t.domain });
+      entries.push({ term: t.name, kind: "tag", targetId: f.id, targetType: "column", weight: 0.45 });
     }
     if (d?.description) entries.push({ term: d.description, kind: "comment", targetId: f.id, targetType: "column", weight: 0.4 });
   }
@@ -340,6 +337,15 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
     }
   }
 
+  /**
+   * 表级业务域：读 `objects.domainId`（表级直接指定，一张表一个域）。
+   *
+   * 这里是**域的唯一来源**，与 `browse_catalog` 共用同一个读取函数。
+   * 历史上域先后寄生在 `objects.domain`（字符串，被删）与「字段标签的 domain 并集」
+   * （多值且冗余）上，两次都导致不同工具对同一张表说出不同的域。
+   */
+  const domainOf = await domainByObject([...visibleIds]);
+
   /* ---------------------------------------------------------------- 表级打分 */
 
   // 表级加分按「这张表下所有可打分字段」聚合：原生列 + 派生字段一并计入
@@ -371,40 +377,19 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
       reasons.push(...(columnReasons.get(x.col.id) ?? []));
     }
 
-    // 表级业务域 = 启用列标签 domain 的并集（列 → 表单向推导）
-    const domains = new Set<string>();
-    for (const c of objCols) {
-      for (const key of parseJson<string[]>(c.tags, [])) {
-        const t = tagMap.get(key);
-        if (t?.domain) domains.add(t.domain);
-      }
-    }
-    for (const d of domains) {
-      if (lowerQ.includes(d.toLowerCase())) {
-        score += TABLE_DOMAIN_BONUS;
-        reasons.push({ kind: "tag", text: d, token: d, strength: 1 });
-        break;
-      }
+    /**
+     * 表级业务域加分：用户的问题里直接提到了这张表所属的域（如「售后退货」），就该加分。
+     * 域是表级直接指定的（`objects.domainId`），一张表至多一个。
+     */
+    const dom = domainOf.get(o.id);
+    if (dom && lowerQ.includes(dom.name.toLowerCase())) {
+      score += TABLE_DOMAIN_BONUS;
+      reasons.push({ kind: "tag", text: dom.name, token: dom.name, strength: 1 });
     }
 
     if (o.certified) score += 0.5;
     return { o, score: Number(score.toFixed(3)), reasons, matched };
   });
-
-  /**
-   * 表级业务域（列 → 表单向推导），与 `browse_catalog` 共用 `tableDomains` 一份实现。
-   *
-   * 这里**不再读 objects.domain**（该列已删除）：它曾是扫描期的自动归类值，
-   * 与列标签推导出的域可能完全不同（同一张表召回工具说「能源能耗」、浏览工具说「公有数据」），
-   * 模型据此判断该查哪张表时会被误导。
-   */
-  const domainsOf = new Map<string, string[]>();
-  for (const o of visible) {
-    const cols = enabledCols
-      .filter((c) => c.objectId === o.id)
-      .map((c) => ({ enabled: true, tags: parseJson<string[]>(c.tags, []) }));
-    domainsOf.set(o.id, tableDomains(cols, tagMap));
-  }
 
   const maxTableScore = Math.max(0, ...tableScored.map((t) => t.score));
   const tables = tableScored
@@ -419,7 +404,8 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
       displayName: t.o.displayName || t.o.name,
       description: t.o.description || t.o.comment,
       /** 推导出的首个业务域；空串 = 未分类（与 browse_catalog 的 domain 字段同口径） */
-      domain: (domainsOf.get(t.o.id) ?? [])[0] ?? "",
+      // 表级直接指定：一张表至多一个域，未归类为空串
+      domain: domainOf.get(t.o.id)?.name ?? "",
       certified: t.o.certified === 1,
       matchReasons: dedupeReasons(t.reasons),
       matchedColumns: t.matched.slice(0, 5).map((x) => ({

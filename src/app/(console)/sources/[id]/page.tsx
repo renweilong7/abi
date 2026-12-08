@@ -7,7 +7,7 @@ import { and, eq, inArray } from "drizzle-orm";
 import { can, getSessionUser } from "@/server/auth";
 import { accessPlanFor, tableAllowed } from "@/server/policy/access";
 import { parseJson } from "@/lib/utils";
-import { domainSummaryForMany } from "@/server/govern/field-assets";
+import { domainOfMany } from "@/server/govern/field-assets";
 import { DatasourceDetail } from "./detail-client";
 
 export const dynamic = "force-dynamic";
@@ -28,7 +28,7 @@ export default async function Page({ params }: { params: Promise<{ id: string }>
   const visibleObjects = allObjects.filter((o) => seeAll || tableAllowed(plan, `${o.schemaName}.${o.name}`, o.name));
   const visibleIds = new Set(visibleObjects.map((o) => o.id));
   /** 业务域：由列标签单向推导（与 browse_catalog / search_assets 同口径） */
-  const domainsOf = await domainSummaryForMany(visibleObjects.map((o) => o.id));
+  const domainsOf = await domainOfMany(visibleObjects.map((o) => o.id));
 
   const cols = await loadColumnsOfObjects([...visibleIds]);
   const colCount = new Map<string, { n: number; sensitive: number }>();
@@ -71,7 +71,7 @@ export default async function Page({ params }: { params: Promise<{ id: string }>
         displayName: o.displayName,
         comment: o.comment,
         description: o.description,
-        domain: (domainsOf.get(o.id) ?? []).join("、"),
+        domain: domainsOf.get(o.id)?.name ?? "",
         certified: o.certified === 1,
         rowCount: o.rowCount,
         timeDimension: o.timeDimension,

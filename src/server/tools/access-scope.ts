@@ -15,7 +15,7 @@ import { datasources, objects } from "@/server/db/schema";
 import { loadColumnsOfObjects, type ColumnView } from "@/server/fields/read";
 import { parseJson } from "@/lib/utils";
 import { tableAllowed, type AccessPlan } from "@/server/policy/access";
-import { loadFieldTags, tableDomains, type FieldTag } from "@/server/govern/field-assets";
+import { loadFieldTags, type FieldTag } from "@/server/govern/field-assets";
 import { ToolError, type ToolContext } from "./context";
 
 export type VisibleObject = typeof objects.$inferSelect;
@@ -123,21 +123,13 @@ export async function loadRecallEnabledIds(datasourceIds: string[]): Promise<Set
   return new Set(rows.map((r) => r.objectId));
 }
 
-/**
- * 一次算好「对象 id → 业务域」的映射（列表用，避免 N+1）。
- * 只统计启用列：停用即「不参与任何下游流程」。
+/*
+ * （已删除）`domainsByObject`
+ *
+ * 它曾从「字段标签的 domain 并集」推出表级业务域。域现在是独立实体：
+ * `domains` 表 + `objects.domainId`（表级直接指定，一张表至多一个域）。
+ * 读取请用 `govern/field-assets.ts` 的 `domainByObject` / `loadDomainMap`。
+ *
+ * 不要在这里重新引入「从字段反推表级域」：那让同一张表能落在多个域里，
+ * 「这个域有哪些表」就答不出来，域地图里同一张表也会被数多次。
  */
-export function domainsByObject(
-  columnsOf: { objectId: string; enabled: number; tags: string }[],
-  tagMap: Map<string, FieldTag>,
-): Map<string, string[]> {
-  const byObject = new Map<string, { enabled: boolean; tags: string[] }[]>();
-  for (const c of columnsOf) {
-    const list = byObject.get(c.objectId) ?? [];
-    list.push({ enabled: c.enabled === 1, tags: parseJson<string[]>(c.tags, []) });
-    byObject.set(c.objectId, list);
-  }
-  const out = new Map<string, string[]>();
-  for (const [objectId, list] of byObject) out.set(objectId, tableDomains(list, tagMap));
-  return out;
-}

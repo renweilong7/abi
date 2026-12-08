@@ -6,7 +6,7 @@ import { eq, inArray } from "drizzle-orm";
 import { can, getSessionUser } from "@/server/auth";
 import { buildAccessPlan, loadGrantsFor, loadScopeRows, tableAllowed, type AccessPlan } from "@/server/policy/access";
 import { parseJson } from "@/lib/utils";
-import { loadFieldTags, tableDomains } from "@/server/govern/field-assets";
+import { loadFieldTags, domainOfMany } from "@/server/govern/field-assets";
 import { MetadataHome } from "./metadata-client";
 
 export const dynamic = "force-dynamic";
@@ -48,6 +48,9 @@ export default async function Page() {
   const tagList = await loadFieldTags();
   const tagMap = new Map(tagList.map((t) => [t.key, t]));
 
+  /** 表级业务域：一次读完，避免逐表 N+1 */
+  const domainMap = await domainOfMany(visibleIds);
+
   const colsByObject = new Map<string, typeof cols>();
   for (const c of cols) {
     const arr = colsByObject.get(c.objectId) ?? [];
@@ -88,10 +91,9 @@ export default async function Page() {
 
       for (const o of objs) {
         const objCols = colsByObject.get(o.id) ?? [];
-        const domains = tableDomains(
-          objCols.map((c) => ({ enabled: c.enabled === 1, tags: parseJson<string[]>(c.tags, []) })),
-          tagMap,
-        );
+        /** 表级业务域：objects.domainId 直接指定（一张表至多一个） */
+        const domSelf = domainMap.get(o.id);
+        const domains = domSelf ? [domSelf.name] : [];
         let pend = 0;
         let conf = 0;
         for (const c of objCols) {

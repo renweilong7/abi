@@ -21,7 +21,8 @@
  */
 import { z } from "zod";
 import { loadFieldsByIds, loadFieldsOfTables, type Field } from "@/server/fields/store";
-import { domainsByObject, loadVisibleScope, type VisibleScope } from "./access-scope";
+import { loadVisibleScope, type VisibleScope } from "./access-scope";
+import { domainByObject } from "@/server/govern/field-assets";
 import type { ToolContext } from "./context";
 
 /** `domain` 取这个值时表示「没有业务域」 */
@@ -92,7 +93,13 @@ export type BrowseCatalogOutput = {
   nextStep?: string;
 };
 
-/** 按类型收集出的候选资产：`domains` 是它的完整业务域集合（可能多个，也可能为空 = 未分类） */
+/**
+ * 按类型收集出的候选资产：`domains` 是它的业务域**单值**（空串 = 未分类）。
+ *
+ * 曾经是数组：域由字段标签推导，一张表可同时属于多个域。那让
+ * 「这个域有哪些表」无法回答，且域计数里同一张表被数多次。
+ * 现在域是表级直接指定的（`objects.domainId`），一张表至多一个。
+ */
 type AssetRow = { item: BrowseItem; domains: string[] };
 
 export async function browseCatalog(input: BrowseCatalogInput, ctx: ToolContext): Promise<BrowseCatalogOutput> {
@@ -106,7 +113,8 @@ export async function browseCatalog(input: BrowseCatalogInput, ctx: ToolContext)
   const scope = await loadVisibleScope(ctx, input.datasourceId);
 
   /** 指标与表共用同一份「表 → 业务域」，所以先算一次 */
-  const domains = domainsByObject(scope.visibleColumns, scope.tagMap);
+  /** 表级业务域：读 objects.domainId（唯一来源，与 search_assets 同口径） */
+  const domainOf = await domainByObject([...scope.visibleIds]);
 
   /**
    * 「本批可见表涉及的字段」只加载一次：它既是指标的来源，也是 totals.metrics 的来源。
@@ -117,8 +125,8 @@ export async function browseCatalog(input: BrowseCatalogInput, ctx: ToolContext)
 
   const collect =
     assetType === "table"
-      ? Promise.resolve(tableAssets(scope, domains, certifiedOnly))
-      : metricAssets(scope, domains, scopedFields, certifiedOnly);
+      ? Promise.resolve(tableAssets(scope, domainOf, certifiedOnly))
+      : metricAssets(scope, domainOf, scopedFields, certifiedOnly);
   const [all, totals] = await Promise.all([collect, assetTotals(scope, scopedFields)]);
 
   /* ---------------------------------------------------------------- 过滤 + 业务域计数 */
@@ -158,11 +166,12 @@ export async function browseCatalog(input: BrowseCatalogInput, ctx: ToolContext)
 
 /* ------------------------------------------------------------------ 表 */
 
-function tableAssets(scope: VisibleScope, domains: Map<string, string[]>, certifiedOnly: boolean): AssetRow[] {
+function tableAssets(scope: VisibleScope, domainOf: Map<string, { name: string }>, certifiedOnly: boolean): AssetRow[] {
   return scope.visible
     .filter((o) => !certifiedOnly || o.certified === 1)
     .map((o) => {
-      const list = domains.get(o.id) ?? [];
+      const d = domainOf.get(o.id);
+      const list = d ? [d.name] : [];
       return {
         item: {
           objectId: o.id,
@@ -197,7 +206,7 @@ function isBrowsableMetric(f: Field): boolean {
  */
 async function metricAssets(
   scope: VisibleScope,
-  domains: Map<string, string[]>,
+  domainOf: Map<string, { name: string }>,
   scopedFields: Field[],
   certifiedOnly: boolean,
 ): Promise<AssetRow[]> {
@@ -221,7 +230,8 @@ async function metricAssets(
     if (tableIds.size === 0) continue; // 涉及的表都不可见：这个指标对你不可见
 
     const tableNames = [...tableIds].map((id) => scope.visibleById.get(id)?.name).filter((n): n is string => Boolean(n));
-    const dom = dedupe([...tableIds].flatMap((id) => domains.get(id) ?? []));
+    /** 指标涉及的表可能分属不同域：取第一个（指标归属以它的主表为准），去重后仍是单值 */
+    const dom = dedupe([...tableIds].map((id) => domainOf.get(id)?.name ?? "").filter(Boolean));
 
     rows.push({
       item: {

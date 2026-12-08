@@ -1,6 +1,6 @@
 import { client } from "./index";
 import { CN_WORDS } from "../govern/profile";
-import { FIELD_TAG_SEEDS } from "./schema";
+import { DOMAIN_SEEDS } from "./schema";
 
 /**
  * 幂等迁移：老库补列、清理历史遗留的自动生成名。
@@ -31,6 +31,8 @@ const COLUMNS: { table: string; column: string; ddl: string }[] = [
   // 表级召回开关：默认纳入问数，治理人员显式取消才置 0。
   // 与 fields.enabled 对称；原先由 semantic_tables.enabled（有记录=召回，fail-closed）承担。
   { table: "objects", column: "enabled", ddl: "ALTER TABLE objects ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1" },
+  // 表级业务域归属（domains.id）。表级**直接指定**，一张表至多一个域——见 schema.ts 与 field-assets.ts。
+  { table: "objects", column: "domain_id", ddl: "ALTER TABLE objects ADD COLUMN domain_id TEXT NOT NULL DEFAULT ''" },
   // 结果血统：这条 run 实际读过哪些物理表（JSON SourceTableRef[]）。
   // 工作区里的 JOIN 只能看到 run_cache.<runId>，靠它翻译回物理表名才能做治理校验。
   { table: "query_runs", column: "source_tables", ddl: "ALTER TABLE query_runs ADD COLUMN source_tables TEXT NOT NULL DEFAULT '[]'" },
@@ -160,7 +162,6 @@ export async function migrate(): Promise<string[]> {
   for (const stmt of [
     "CREATE INDEX IF NOT EXISTS rel_left_idx ON semantic_relations(left_table_id)",
     "CREATE INDEX IF NOT EXISTS rel_right_idx ON semantic_relations(right_table_id)",
-    "CREATE INDEX IF NOT EXISTS field_tags_domain_idx ON field_tags(domain)",
     // 多步分析：按数据源列历史（list_query_runs）、按过期时间做 GC
     "CREATE INDEX IF NOT EXISTS run_user_list_idx ON query_runs(user_id, datasource_id, created_at DESC)",
     "CREATE INDEX IF NOT EXISTS run_gc_idx ON query_runs(expires_at) WHERE cache_active = 1",
@@ -174,8 +175,15 @@ export async function migrate(): Promise<string[]> {
     }
   }
 
-  const seededTags = await seedFieldTags();
-  if (seededTags > 0) applied.push(`field_tags(基线词表 ${seededTags} 条)`);
+  /**
+   * 拆掉「域寄生在字段标签上」的旧结构。必须在 seedDomains 之前——
+   * 那个索引建在 field_tags(domain) 上，列删掉后再建索引会报 no such column。
+   */
+  const droppedTagDomain = await dropFieldTagsDomain();
+  if (droppedTagDomain) applied.push("field_tags.domain(列已删除：业务域独立成 domains 表 + objects.domain_id)");
+
+  const seededDomains = await seedDomains();
+  if (seededDomains > 0) applied.push(`domains(基线 ${seededDomains} 个业务域，说明待补全)`);
 
   const freed = await makeFieldsObjectIdNullable();
   if (freed) applied.push("fields.object_id(改为可空：指标不再归属单张表)");
@@ -713,24 +721,45 @@ const OBJECTS_DDL_WITHOUT_DOMAIN = `CREATE TABLE objects (
 )`;
 
 /**
- * 字段标签词表的基线：只建**词表本身**，不往任何列回填。
+ * 删除 `field_tags.domain`：业务域不再寄生在字段标签上。
  *
- * 重要边界（见 docs/field-recall-assets-v2-concept.md §3.5）：
- *   - 列标签只能人工维护，不做继承、不做回填、不自动生成；
- *   - 这里的初始词表来自 objects.domain 的既有取值收敛，属于"分类法初始化"，不是数据回填。
- * 幂等：按 key 去重，已存在的跳过（不覆盖人工改过的 name/domain）。
+ * 为什么删：8/9 的标签 domain 就等于自己的名字（`domain:trade` / 销售交易 / 销售交易），
+ * 纯冗余；而且域需要承载描述、边界、核心实体这些对模型有价值的信息，
+ * 标签上的一个字符串装不下。域现在是 `domains` 表 + `objects.domain_id`。
+ *
+ * 数据不迁移（产品决定从空开始）：旧的 domain 值只是基线词表的回响，不是真实治理结论。
+ *
+ * 幂等：列不存在时返回 false。
  */
-async function seedFieldTags(): Promise<number> {
+async function dropFieldTagsDomain(): Promise<boolean> {
   const info = await client.execute("PRAGMA table_info(field_tags)");
+  if (info.rows.length === 0) return false;
+  if (!info.rows.some((r) => String(r.name) === "domain")) return false;
+  // 索引先删：SQLite 的 DROP COLUMN 遇到被索引的列会拒绝
+  await client.execute("DROP INDEX IF EXISTS field_tags_domain_idx");
+  await client.execute("ALTER TABLE field_tags DROP COLUMN domain");
+  return true;
+}
+
+/**
+ * 业务域基线：新建库时写入几个空的域，作为「域」概念的起点。
+ *
+ * `description` 是空的——需要治理人员按自己的业务补。空说明的域对模型价值很低
+ * （它只看到一个名字），所以界面上应把「没写说明的域」标出来。
+ *
+ * 幂等：按 key 去重，已存在的跳过（绝不覆盖人工填写的说明与核心实体）。
+ */
+async function seedDomains(): Promise<number> {
+  const info = await client.execute("PRAGMA table_info(domains)");
   if (info.rows.length === 0) return 0;
   let added = 0;
-  for (let i = 0; i < FIELD_TAG_SEEDS.length; i++) {
-    const t = FIELD_TAG_SEEDS[i];
-    const exists = await client.execute({ sql: "SELECT id FROM field_tags WHERE key = ?", args: [t.key] });
+  for (let i = 0; i < DOMAIN_SEEDS.length; i++) {
+    const d = DOMAIN_SEEDS[i];
+    const exists = await client.execute({ sql: "SELECT id FROM domains WHERE key = ?", args: [d.key] });
     if (exists.rows.length > 0) continue;
     await client.execute({
-      sql: "INSERT INTO field_tags (id, key, name, domain, description, enabled, sort_order, created_at) VALUES (?, ?, ?, ?, ?, 1, ?, unixepoch())",
-      args: [`ftag_${t.key.replace(/[^a-z0-9]/gi, "_")}`, t.key, t.name, t.domain, t.description, i],
+      sql: "INSERT INTO domains (id, key, name, description, core_entities, enabled, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, '[]', 1, ?, unixepoch(), unixepoch())",
+      args: [`dom_${d.key}`, d.key, d.name, d.description, i],
     });
     added++;
   }

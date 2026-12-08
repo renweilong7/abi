@@ -32,12 +32,16 @@ export async function GET(req: NextRequest) {
     if (!objectId) return Response.json({ tags });
 
     const cols = await loadTableFieldAssets(objectId);
-    const tagMap = new Map(tags.filter((t) => t.enabled).map((t) => [t.key, t]));
-    const { tableDomains } = await import("@/server/govern/field-assets");
+    /**
+     * 该表的业务域：`objects.domainId` 直接指定，一张表至多一个。
+     * 字段标签（tags）只承载「字段的业务含义」，不再参与域推导。
+     */
+    const { domainOf } = await import("@/server/govern/field-assets");
+    const dom = await domainOf(objectId);
     return Response.json({
       tags,
       columns: cols,
-      domains: tableDomains(cols, tagMap),
+      domains: dom ? [dom.name] : [],
     });
   });
 }
@@ -153,7 +157,6 @@ export async function POST(req: NextRequest) {
       const user = await requirePermission("catalog:write");
       const name = (body.name ?? "").trim();
       if (!name) return fail(400, "缺少标签名");
-      const domain = (body.domain ?? "").trim() || name;
       const key = (body.key ?? "").trim() || `tag:${name}`;
       const [dup] = await db.select().from(fieldTags).where(eq(fieldTags.key, key)).limit(1);
       if (dup) return fail(400, `标签 key 已存在：${key}`);
@@ -163,13 +166,12 @@ export async function POST(req: NextRequest) {
         id,
         key,
         name,
-        domain,
         description: (body.description ?? "").trim(),
         enabled: 1,
         sortOrder: maxSort.length,
         createdAt: nowSeconds(),
       });
-      await logAudit({ userId: user.id, actorName: user.name, action: "tag.create", targetType: "tag", targetId: id, detail: `${key} ${name}/${domain}` });
+      await logAudit({ userId: user.id, actorName: user.name, action: "tag.create", targetType: "tag", targetId: id, detail: `${key} ${name}` });
       return Response.json({ id }, { status: 201 });
     }
 

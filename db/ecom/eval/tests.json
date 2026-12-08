@@ -416,6 +416,18 @@
       ]
     },
     {
+      "id": "T25f",
+      "name": "list_datasources · 域地图口径与可问表一致",
+      "why": "域地图的作用是「先看地图再挑表」，所以地图里出现的域必须能直接往下查。若把「有授权但没纳入问数」的表算进去，模型会按地图去找一个实际查不到的域，白跑一轮。夹具里 3 张表可问、且都未归域，因此这里应是空列表 + unclassified=3。",
+      "call": { "tool": "list_datasources", "args": {} },
+      "as": "admin",
+      "expect": [
+        { "kind": "value", "path": "domains.length", "eq": 0 },
+        { "kind": "value", "path": "unclassifiedTableCount", "eq": 3 },
+        { "kind": "value", "path": "datasources[0].askableTableCount", "eq": 3 }
+      ]
+    },
+    {
       "id": "T25e",
       "name": "list_datasources · 新鲜度时间戳",
       "why": "status=ok 只说明最近一次连接/扫描成功过，不表示元数据是新的（一次连接测试成功就会把它写回 ok）。治理人员据此判断「表结构可能是旧的」，所以必须给出原始时间。ISO 8601 字符串让模型自己算差距；从未扫描时必须是 null 而不是 0 或空串，否则会被当成 1970 年。",

@@ -365,7 +365,10 @@ export function buildMetadataLexicon(
         targetId: cid,
         targetType: "column",
         weight: 0.8,
-        domain: opts.tagDomains?.get(tg),
+        /**
+         * 不再从标签反查业务域：域是表级的（objects.domain_id），
+         * 标签只描述字段的业务含义。这个字段只用于展示，不参与打分，去掉不影响召回。
+         */
       });
     }
   }

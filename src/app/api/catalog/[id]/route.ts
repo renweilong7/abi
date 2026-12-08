@@ -14,7 +14,7 @@ import { checkPredicates, conditionTreeSql, groupSize, parseConditionTree, type 
 import { logAudit } from "@/server/audit";
 import { classifyColumn, guessColumnRole, guessSemanticType } from "@/server/govern/profile";
 import { GRAIN_NOTE_MAX_LEN, formatGrainKeys, parseGrainKeys, serializeGrainKeys, validateGrainKeys } from "@/server/govern/grain";
-import { domainSummaryFor } from "@/server/govern/field-assets";
+import { domainOf } from "@/server/govern/field-assets";
 import { loadColumnsOfObjects } from "@/server/fields/read";
 import { fieldIdOfColumn } from "@/server/fields/sync";
 import { normalizeRole } from "@/server/fields/store";
@@ -41,6 +41,10 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
      */
     const colIdSet = new Set(cols.map((c) => c.id));
     const derivedAll = await loadAllDerivedFields();
+
+    /** 表级业务域：一张表至多一个，未归类为空数组 */
+    const domSelf = await domainOf(id);
+    const domainList = domSelf ? [domSelf.name] : [];
 
     const maskRules = plan.scope.scopes.flatMap((s) => s.columnRules.filter((r) => r.datasourceId === ds.id));
 
@@ -97,8 +101,8 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
         displayName: obj.displayName,
         comment: obj.comment,
         description: obj.description,
-        /** 业务域：由列标签单向推导（与 browse_catalog / 元数据页同口径） */
-        domains: (await domainSummaryFor(obj.id)).domains,
+        /** 业务域：`objects.domainId` 直接指定（与 browse_catalog / search_assets 同口径） */
+        domains: domainList,
         owner: obj.owner,
         certified: obj.certified === 1,
         rowCount: obj.rowCount,

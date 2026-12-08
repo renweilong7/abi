@@ -104,7 +104,7 @@ export function TagPicker({
   className,
 }: {
   value: string[];
-  options: { key: string; name: string; domain: string; enabled: boolean }[];
+  options: { key: string; name: string; description?: string; enabled: boolean }[];
   onChange: (next: string[]) => void;
   disabled?: boolean;
   placeholder?: string;
@@ -123,7 +123,7 @@ export function TagPicker({
         {value.map((k) => {
           const o = byKey.get(k);
           return (
-            <span key={k} className="inline-flex items-center gap-0.5 rounded bg-emerald-50 px-1.5 py-0.5 text-[11px] text-emerald-700" title={o ? `业务域：${o.domain}` : "标签已失效"}>
+            <span key={k} className="inline-flex items-center gap-0.5 rounded bg-emerald-50 px-1.5 py-0.5 text-[11px] text-emerald-700" title={o?.description || (o ? o.name : "标签已失效")}>
               {o?.name ?? k}
               {!disabled && (
                 <button type="button" className="opacity-50 hover:opacity-100" onClick={() => toggle(k)} aria-label={`移除 ${o?.name ?? k}`}>
@@ -159,7 +159,7 @@ export function TagPicker({
                     )}
                   >
                     <span className="min-w-0 truncate text-slate-800">{o.name}</span>
-                    <span className="shrink-0 text-[10.5px] text-slate-400">{o.domain}</span>
+                    <span className="shrink-0 text-[10.5px] text-slate-400">{o.description ?? ""}</span>
                   </button>
                 ))
             )}

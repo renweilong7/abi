@@ -6,7 +6,7 @@ import { and, eq, like, or, inArray } from "drizzle-orm";
 import { requireUser, requirePermission, can } from "@/server/auth";
 import { handle, json, fail } from "@/server/http";
 import { accessPlanFor, tableAllowed } from "@/server/policy/access";
-import { cleanWords, loadFieldTags, MAX_ALIASES, MAX_KEYWORDS, tableDomains } from "@/server/govern/field-assets";
+import { cleanWords, loadFieldTags, MAX_ALIASES, MAX_KEYWORDS, domainByObject, loadDomains } from "@/server/govern/field-assets";
 import { parseJson, toJson } from "@/lib/utils";
 
 /** 数据目录列表：支持按数据源 / 关键字 / 业务域 / 认证状态过滤，并遵守数据授权
@@ -48,13 +48,15 @@ export async function GET(req: NextRequest) {
     // 业务域改为**由字段标签单向推导**（列 → 表），不再读 objects.domain
     const tagList = await loadFieldTags();
     const tagMap = new Map(tagList.map((t) => [t.key, t]));
-    const tagsByObject = new Map<string, { enabled: boolean; tags: string[] }[]>();
-    for (const c of colRows) {
-      const list = tagsByObject.get(c.objectId) ?? [];
-      list.push({ enabled: c.enabled === 1, tags: parseJson<string[]>(c.tags, []) });
-      tagsByObject.set(c.objectId, list);
-    }
-    const deriveDomains = (objectId: string) => tableDomains(tagsByObject.get(objectId) ?? [], tagMap);
+    /**
+     * 表级业务域：`objects.domainId` 直接指定（一张表至多一个）。
+     * 不再从字段标签推导——那让同一张表落在多个域里，筛选与计数都不准。
+     */
+    const domOf = await domainByObject(rows.map((r) => r.id));
+    const deriveDomains = (objectId: string) => {
+      const d = domOf.get(objectId);
+      return d ? [d.name] : [];
+    };
 
     // 授权过滤
     const plans = new Map<string, Awaited<ReturnType<typeof accessPlanFor>>>();
@@ -75,8 +77,8 @@ export async function GET(req: NextRequest) {
     return Response.json({
       total: rows.length,
       visible: visible.length,
-      // 可选业务域 = 全量派生并集（用于筛选下拉）
-      domains: Array.from(new Set(withDomains.flatMap((x) => x.domains))).sort(),
+      /** 可选业务域：全部启用的域（用于筛选下拉；不再从表上取并集，避免只列出「有表的域」导致漏选） */
+      domains: (await loadDomains()).map((d) => d.name),
       items: visible.map(({ r, domains }) => ({
         id: r.id,
         datasourceId: r.datasourceId,

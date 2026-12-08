@@ -7,7 +7,7 @@
 import type { PredicateGroup } from "@/server/govern/predicate";
 import type { MetadataMatchReason } from "@/server/search/lexicon";
 
-export type TagOption = { id: string; key: string; name: string; domain: string; enabled: boolean };
+export type TagOption = { id: string; key: string; name: string; description: string; enabled: boolean };
 
 /** 表级默认筛选：直接复用服务端的条件树类型，避免两处结构漂移 */
 export type DefaultFilterTree = PredicateGroup;
