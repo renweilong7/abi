@@ -182,6 +182,10 @@ export async function migrate(): Promise<string[]> {
   const droppedTagDomain = await dropFieldTagsDomain();
   if (droppedTagDomain) applied.push("field_tags.domain(列已删除：业务域独立成 domains 表 + objects.domain_id)");
 
+  /** 删掉「域寄生在标签上」时代的遗留标签（domain:*），见函数据释 */
+  const droppedTags = await dropLegacyDomainTags();
+  if (droppedTags > 0) applied.push(`field_tags(删除遗留的 domain:* 标签 ${droppedTags} 条)`);
+
   const seededDomains = await seedDomains();
   if (seededDomains > 0) applied.push(`domains(基线 ${seededDomains} 个业务域，说明待补全)`);
 
@@ -739,6 +743,46 @@ async function dropFieldTagsDomain(): Promise<boolean> {
   await client.execute("DROP INDEX IF EXISTS field_tags_domain_idx");
   await client.execute("ALTER TABLE field_tags DROP COLUMN domain");
   return true;
+}
+
+/**
+ * 清理遗留的 `domain:*` 标签。
+ *
+ * 那 8 条（domain:trade / domain:customer / …）是「域寄生在标签上」时代的残留：
+ * 它们的 key 里写着 domain、name 就是域的名字。域独立成 `domains` 表之后，
+ * 它们既不是域、也不描述任何字段的业务含义，留着只会让后来的人以为二者还有关系。
+ *
+ * 只删 key 以 `domain:` 开头的**且没有任何字段在用**的标签：
+ * 万一有人真给字段挂过，宁可留着让人看见，也不要静默把字段的标签打掉。
+ *
+ * 幂等：没有可删的返回 0。从未强推基线词表——新库由使用者在「标签管理」里按需建。
+ */
+async function dropLegacyDomainTags(): Promise<number> {
+  const info = await client.execute("PRAGMA table_info(field_tags)");
+  if (info.rows.length === 0) return 0;
+
+  const rows = await client.execute("SELECT key FROM field_tags WHERE key LIKE 'domain:%'");
+  if (rows.rows.length === 0) return 0;
+
+  /** 有字段在用就跳过：删标签等于把那些字段的业务标注抹掉 */
+  const used = await client.execute("SELECT tags FROM fields WHERE tags != '[]'");
+  const inUse = new Set<string>();
+  for (const r of used.rows) {
+    try {
+      for (const k of JSON.parse(String(r.tags ?? "[]")) as string[]) inUse.add(k);
+    } catch {
+      // 坏数据忽略：不影响其余标签的清理
+    }
+  }
+
+  let removed = 0;
+  for (const r of rows.rows) {
+    const key = String(r.key);
+    if (inUse.has(key)) continue;
+    await client.execute({ sql: "DELETE FROM field_tags WHERE key = ?", args: [key] });
+    removed++;
+  }
+  return removed;
 }
 
 /**
