@@ -56,7 +56,17 @@ export type Relation = {
   createdBy: string;
 };
 
-type TableBrief = { id: string; name: string; displayName: string; schema: string; comment: string; missing: boolean };
+type TableBrief = {
+  id: string;
+  name: string;
+  displayName: string;
+  schema: string;
+  comment: string;
+  missing: boolean;
+  /** 所属数据源：跨库关联时用来区分同名表，并标注「跨库」 */
+  datasourceId: string;
+  datasourceName: string;
+};
 
 export type ColumnBrief = { name: string; dataType: string; isPk: boolean; comment: string; displayName: string };
 
@@ -398,20 +408,35 @@ function RelationModal({
     setSuggestions([]);
   }, [open, rel]);
 
-  // 拉取候选对端表（同数据源）
+  /**
+   * 拉取候选对端表：**全部数据源**，不再限定同库。
+   *
+   * 跨库关联是合法的（物理 JOIN 不成立，靠「分别查询 + 工作区合并」实现，
+   * 关联键由这条关系声明）。限定同库会让跨库关系根本配不出来。
+   * 同名表要靠库名区分，所以选项里带上 datasourceName。
+   */
   useEffect(() => {
     if (!open || mode === "edit") return;
     let alive = true;
     setLoadingPeers(true);
     api<{ id: string; datasourceId: string; datasourceName: string; schema: string; name: string; displayName: string; comment: string }[]>(
-      `/api/lookup?datasourceId=${datasourceId}`,
+      `/api/lookup`,
     )
       .then((rows) => {
         if (!alive) return;
         setPeerTables(
           (rows ?? [])
             .filter((t) => t.id !== objectId)
-            .map((t) => ({ id: t.id, name: t.name, displayName: t.displayName, schema: t.schema, comment: t.comment, missing: false })),
+            .map((t) => ({
+              id: t.id,
+              name: t.name,
+              displayName: t.displayName,
+              schema: t.schema,
+              comment: t.comment,
+              missing: false,
+              datasourceId: t.datasourceId,
+              datasourceName: t.datasourceName,
+            })),
         );
       })
       .catch(() => alive && setPeerTables([]))
@@ -499,6 +524,22 @@ function RelationModal({
       setSaving(false);
     }
   }
+
+  /**
+   * 当前选中的对端表是否与本表**不在同一个库**。
+   *
+   * 跨库不是错误，但语义不同，必须在 UI 上说清楚，否则用户会以为
+   * 自己配的是一条普通 JOIN：
+   *   - 物理 JOIN 不成立（PG 连不到 MySQL）
+   *   - 问数时靠「分别查询 + 工作区合并」实现
+   *   - 关联键是治理事实，模型按它校验；基数错了结果会静默翻倍
+   */
+  const crossSelected = (() => {
+    if (!rightTableId) return null;
+    const t = peerTables.find((x) => x.id === rightTableId);
+    if (!t || t.datasourceId === datasourceId) return null;
+    return t;
+  })();
 
   return (
     <Modal
@@ -619,13 +660,31 @@ function RelationModal({
               }}
               searchable
               placeholder="选择要关联的表"
-              options={peerTables.map((t) => ({
-                value: t.id,
-                label: t.displayName && t.displayName !== t.name ? `${t.displayName}（${t.name}）` : t.name,
-                hint: t.schema,
-              }))}
+              options={peerTables.map((t) => {
+                const cross = t.datasourceId !== datasourceId;
+                const base = t.displayName && t.displayName !== t.name ? `${t.displayName}（${t.name}）` : t.name;
+                return {
+                  value: t.id,
+                  // 跨库时把库名带进 label：两个库都可能有 orders，光看表名分不出来
+                  label: cross ? `${base} · ${t.datasourceName}` : base,
+                  hint: cross ? `跨库 · ${t.schema}` : t.schema,
+                };
+              })}
             />
           </Field>
+
+          {crossSelected && (
+            <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-[12px] leading-relaxed text-amber-900">
+              <p className="font-medium">这是一条**跨库**关联（{crossSelected.datasourceName}）</p>
+              <p className="mt-1 text-amber-800">
+                跨库无法在一条 SQL 里直接 JOIN。问数时会在各自库里先聚合、再把结果放到工作区合并；
+                这条关系的作用是**声明关联键是治理事实**，模型合并时按它校验。
+              </p>
+              <p className="mt-1 text-amber-800">
+                基数务必选对：跨库合并没有物理约束兜底，把一对多当成一对一，结果会静默翻倍。
+              </p>
+            </div>
+          )}
 
           <Field
             label="对端字段（一端）"
