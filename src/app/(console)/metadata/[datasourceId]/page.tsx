@@ -7,7 +7,7 @@ import { and, desc, eq, inArray } from "drizzle-orm";
 import { can, getSessionUser } from "@/server/auth";
 import { accessPlanFor, tableAllowed } from "@/server/policy/access";
 import { parseJson } from "@/lib/utils";
-import { loadFieldTags, domainOfMany } from "@/server/govern/field-assets";
+import { loadFieldTags, domainOfMany, loadDomains } from "@/server/govern/field-assets";
 import { normalizeDefaultFilter } from "@/server/govern/default-filter";
 import { parseGrainKeys } from "@/server/govern/grain";
 import { FieldsConfig } from "./config-client";
@@ -62,6 +62,8 @@ export default async function Page({
 
   /** 表级业务域：一次读完，避免逐表 N+1 */
   const domainMap = await domainOfMany(visibleIds);
+  /** 可选的域列表（给「表归属域」下拉用） */
+  const allDomains = await loadDomains();
 
   const colsByObject = new Map<string, typeof cols>();
   for (const c of cols) {
@@ -101,6 +103,7 @@ export default async function Page({
       canSyncFk={can(user, "scan:run")}
       datasource={{ id: ds.id, name: dsName, type: ds.type, schema: String(cfg.database ?? "").trim() }}
       tagOptions={tagList}
+      domainOptions={allDomains.map((d) => ({ id: d.id, name: d.name }))}
       focus={{ tableId: focusTableId, columnId: focusColumnId }}
       tableScopes={plan.scope.scopes.map((s) => s.name)}
       scopeUnrestricted={seeAll}
@@ -128,6 +131,7 @@ export default async function Page({
           grainNote: o.grainNote,
           // 表级默认筛选：下游使用这张表时必须带上的条件
           defaultFilter: normalizeDefaultFilter(o.defaultFilter),
+          domainId: o.domainId,
           domains,
           inSemanticLayer: o.enabled === 1,
           showColumnsCount: 0,

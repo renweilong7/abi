@@ -1,6 +1,6 @@
 import { NextRequest } from "next/server";
 import { db } from "@/server/db";
-import { objects, fields, datasources } from "@/server/db/schema";
+import { objects, fields, datasources, domains } from "@/server/db/schema";
 import { loadAllDerivedFields } from "@/server/fields/store";
 import { and, desc, eq, inArray } from "drizzle-orm";
 import { requireUser, requirePermission, can } from "@/server/auth";
@@ -182,6 +182,8 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
     await requirePermission("catalog:write");
     const { id } = await ctx.params;
     const body = await json<{
+      /** 所属业务域（传 "" 表示取消归类） */
+      domainId?: string;
       timeDimension?: string;
       /** 业务粒度键：选哪些列唯一定位一行（传 [] 表示清除） */
       grain?: unknown;
@@ -230,6 +232,23 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
       });
       // 回传归一后的树：前端拿它作为「已保存」的基准，避免两边结构不一致
       return Response.json({ ok: true, defaultFilter: tree });
+    }
+
+    // 表级：时间维度字段直接配置在表上，不依赖是否纳入语义模型
+    /**
+     * 表级：所属业务域（`objects.domainId`）。空串 = 取消归类。
+     *
+     * 直接写在表上、**不再由字段标签推导**：一张表至多一个域，
+     * 「这个域有哪些表」才答得出来，域地图里也不会把同一张表数多次。
+     */
+    if (body.domainId !== undefined) {
+      const domainId = body.domainId || "";
+      if (domainId) {
+        const [d] = await db.select().from(domains).where(eq(domains.id, domainId)).limit(1);
+        if (!d) return fail(404, "业务域不存在");
+      }
+      await db.update(objects).set({ domainId }).where(eq(objects.id, id));
+      return Response.json({ ok: true });
     }
 
     // 表级：时间维度字段直接配置在表上，不依赖是否纳入语义模型

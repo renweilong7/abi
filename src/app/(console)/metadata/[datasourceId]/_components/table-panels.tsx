@@ -44,6 +44,7 @@ export function TablePanels({
   scopeUnrestricted,
   canWrite,
   canSyncFk,
+  domainOptions,
   saving,
   onPatchTable,
   onTableSaved,
@@ -59,6 +60,8 @@ export function TablePanels({
   tableScopes: string[];
   scopeUnrestricted: boolean;
   canWrite: boolean;
+  /** 可选的业务域（表级归属下拉用） */
+  domainOptions: { id: string; name: string }[];
   canSyncFk: boolean;
   saving: boolean;
   onPatchTable: (patch: {
@@ -69,6 +72,7 @@ export function TablePanels({
     owner?: string;
     certified?: boolean;
     timeDimension?: string;
+    domainId?: string;
     defaultFilter?: DefaultFilterTree;
   }) => void;
   /** 只把新值同步进本地副本（卡片自己发保存请求时用，不再重复 PATCH） */
@@ -111,6 +115,21 @@ export function TablePanels({
                 { value: "", label: "不设置" },
                 ...timeCols.map((c) => ({ value: c.name, label: c.name, hint: [c.displayName, c.comment].filter(Boolean).join(" · ") || c.dataType })),
                 ...table.columns.filter((c) => !isTimeLike(c)).map((c) => ({ value: c.name, label: c.name, hint: `${c.dataType} · 非时间类型` })),
+              ]}
+            />
+          </Field>
+          <Field
+            label="业务域"
+            hint="这张表属于哪个业务领域。域是问数的检索导航单元，Agent 先看域再找表"
+          >
+            <Select
+              value={table.domainId}
+              onChange={(v) => onPatchTable({ domainId: v })}
+              searchable
+              disabled={!canWrite}
+              options={[
+                { value: "", label: "未归类" },
+                ...domainOptions.map((d) => ({ value: d.id, label: d.name })),
               ]}
             />
           </Field>
