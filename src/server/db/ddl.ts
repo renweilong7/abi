@@ -55,6 +55,7 @@ export const DDL: string[] = [
     last_tested_at INTEGER,
     last_scan_at INTEGER,
     default_scope_id TEXT,
+    default_domain_id TEXT NOT NULL DEFAULT '',
     created_by TEXT,
     created_at INTEGER NOT NULL DEFAULT (unixepoch())
   )`,

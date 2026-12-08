@@ -33,6 +33,8 @@ const COLUMNS: { table: string; column: string; ddl: string }[] = [
   { table: "objects", column: "enabled", ddl: "ALTER TABLE objects ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1" },
   // 表级业务域归属（domains.id）。表级**直接指定**，一张表至多一个域——见 schema.ts 与 field-assets.ts。
   { table: "objects", column: "domain_id", ddl: "ALTER TABLE objects ADD COLUMN domain_id TEXT NOT NULL DEFAULT ''" },
+  // 数据源级默认业务域：表 domain_id 为空时跟随它（动态继承，不是快照）。
+  { table: "datasources", column: "default_domain_id", ddl: "ALTER TABLE datasources ADD COLUMN default_domain_id TEXT NOT NULL DEFAULT ''" },
   // 结果血统：这条 run 实际读过哪些物理表（JSON SourceTableRef[]）。
   // 工作区里的 JOIN 只能看到 run_cache.<runId>，靠它翻译回物理表名才能做治理校验。
   { table: "query_runs", column: "source_tables", ddl: "ALTER TABLE query_runs ADD COLUMN source_tables TEXT NOT NULL DEFAULT '[]'" },

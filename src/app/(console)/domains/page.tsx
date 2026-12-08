@@ -1,6 +1,6 @@
 import { redirect } from "next/navigation";
 import { db } from "@/server/db";
-import { domains, objects } from "@/server/db/schema";
+import { datasources, domains, objects } from "@/server/db/schema";
 import { can, getSessionUser } from "@/server/auth";
 import { parseJson } from "@/lib/utils";
 import { DomainManager } from "./domain-client";
@@ -12,10 +12,12 @@ export default async function Page() {
   if (!user) redirect("/login");
   if (!can(user, "catalog:read")) redirect("/");
 
-  const [domList, objs] = await Promise.all([
+  const [domList, objs, dsList] = await Promise.all([
     db.select().from(domains).orderBy(domains.sortOrder, domains.name),
-    db.select({ id: objects.id, domainId: objects.domainId }).from(objects),
+    db.select({ id: objects.id, domainId: objects.domainId, datasourceId: objects.datasourceId }).from(objects),
+    db.select({ id: datasources.id, name: datasources.name, defaultDomainId: datasources.defaultDomainId }).from(datasources),
   ]);
+  const dsDefault = new Map(dsList.map((d) => [d.id, d.defaultDomainId]));
 
   /**
    * 表数按**全部表**统计（不过滤召回与授权）。
@@ -24,12 +26,14 @@ export default async function Page() {
    */
   const countByDomain = new Map<string, number>();
   let unclassified = 0;
+  /** 按**生效域**计数：表自己的优先，否则跟随所属数据源的默认域 */
   for (const o of objs) {
-    if (!o.domainId) {
+    const effective = o.domainId || dsDefault.get(o.datasourceId) || "";
+    if (!effective) {
       unclassified++;
       continue;
     }
-    countByDomain.set(o.domainId, (countByDomain.get(o.domainId) ?? 0) + 1);
+    countByDomain.set(effective, (countByDomain.get(effective) ?? 0) + 1);
   }
 
   return (
@@ -47,6 +51,7 @@ export default async function Page() {
       }))}
       unclassifiedTableCount={unclassified}
       totalTableCount={objs.length}
+      datasourceDefaults={dsList.map((d) => ({ datasourceId: d.id, datasourceName: d.name, domainId: d.defaultDomainId }))}
     />
   );
 }

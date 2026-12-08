@@ -42,6 +42,7 @@ export function FieldsConfig({
   tables,
   tagOptions,
   domainOptions,
+  datasourceDefaultDomain,
   focus,
   tableScopes,
   scopeUnrestricted,
@@ -54,6 +55,8 @@ export function FieldsConfig({
   tagOptions: TagOption[];
   /** 可选的业务域（表级归属用） */
   domainOptions: { id: string; name: string }[];
+  /** 该数据源的默认域：表没单独指定时跟随它 */
+  datasourceDefaultDomain: { id: string; name: string } | null;
   /** 从 URL 带入的定位：?table=xxx&column=yyy（其它页面跳转过来时用） */
   focus?: { tableId?: string; columnId?: string };
   tableScopes: string[];
@@ -674,6 +677,7 @@ export function FieldsConfig({
                   datasource={datasource}
                   table={selTable}
                   domainOptions={domainOptions}
+                  datasourceDefaultDomain={datasourceDefaultDomain}
                   tagByKey={tagByKey}
                   tableScopes={tableScopes}
                   scopeUnrestricted={scopeUnrestricted}

@@ -104,6 +104,10 @@ export default async function Page({
       datasource={{ id: ds.id, name: dsName, type: ds.type, schema: String(cfg.database ?? "").trim() }}
       tagOptions={tagList}
       domainOptions={allDomains.map((d) => ({ id: d.id, name: d.name }))}
+      datasourceDefaultDomain={(() => {
+        const dd = allDomains.find((x) => x.id === ds.defaultDomainId);
+        return dd ? { id: dd.id, name: dd.name } : null;
+      })()}
       focus={{ tableId: focusTableId, columnId: focusColumnId }}
       tableScopes={plan.scope.scopes.map((s) => s.name)}
       scopeUnrestricted={seeAll}

@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import { Plus, Pencil, Trash2, Loader2, Network, Info, AlertTriangle } from "lucide-react";
 import { PageHeader, EmptyState, Field } from "@/components/ui/primitives";
 import { Modal } from "@/components/ui/modal";
-import { Switch } from "@/components/ui/select";
+import { Select, Switch } from "@/components/ui/select";
 import { api, useToast } from "@/components/ui/toast";
 import { cn } from "@/components/ui/cn";
 
@@ -24,11 +24,14 @@ export function DomainManager({
   domains,
   unclassifiedTableCount,
   totalTableCount,
+  datasourceDefaults,
   canWrite,
 }: {
   domains: DomainRow[];
   unclassifiedTableCount: number;
   totalTableCount: number;
+  /** 数据源级默认域：库里没单独指定域的表跟随它 */
+  datasourceDefaults: { datasourceId: string; datasourceName: string; domainId: string }[];
   canWrite: boolean;
 }) {
   const router = useRouter();
@@ -94,6 +97,26 @@ export function DomainManager({
     }
   }
 
+  /**
+   * 设置某个数据源的默认域。
+   *
+   * 只改数据源上的 `defaultDomainId`，**不动任何表的 domainId**——
+   * 这就是「继承」而不是「批量赋值」：批量赋值只覆盖当时的表，
+   * 之后新扫描进来的表还得再设一次。
+   */
+  async function setDatasourceDefault(datasourceId: string, domainId: string) {
+    try {
+      await api("/api/domains", {
+        method: "POST",
+        body: JSON.stringify({ action: "set_datasource_default", datasourceId, domainId }),
+      });
+      toast.push({ kind: "success", title: "已保存库默认域" });
+      router.refresh();
+    } catch (e) {
+      toast.push({ kind: "error", title: "保存失败", description: (e as Error).message });
+    }
+  }
+
   async function remove(d: DomainRow) {
     /**
      * 删除是不可逆的，且会把该域下的表全部变回「未归类」——
@@ -152,6 +175,43 @@ export function DomainManager({
               )}
             </div>
           </div>
+        )}
+
+        {/*
+          库级默认域：比逐表指定高一层。
+          库里没单独指定域的表**动态跟随**这里——改库的默认域，跟随的表一起变；
+          单独指定过域的表不受影响。这也是新扫描进来的表能自动归域的原因。
+        */}
+        {datasourceDefaults.length > 0 && domains.length > 0 && (
+          <section className="card p-4">
+            <div className="mb-2.5 flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-[13px] font-semibold text-slate-800">库默认域</h3>
+                <p className="mt-0.5 text-[11.5px] text-slate-500">
+                  库里没单独指定域的表会跟随这里（包括之后新扫描进来的表）；单独指定过的表不受影响。
+                </p>
+              </div>
+            </div>
+            <div className="space-y-2">
+              {datasourceDefaults.map((ds) => (
+                <div key={ds.datasourceId} className="flex items-center gap-3">
+                  <span className="w-48 shrink-0 truncate text-[12.5px] text-slate-700">{ds.datasourceName}</span>
+                  <div className="w-56">
+                    <Select
+                      value={ds.domainId}
+                      onChange={(v) => void setDatasourceDefault(ds.datasourceId, v)}
+                      searchable
+                      disabled={!canWrite}
+                      options={[
+                        { value: "", label: "不设默认域" },
+                        ...domains.map((d) => ({ value: d.id, label: d.name })),
+                      ]}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
         )}
 
         {domains.length === 0 ? (

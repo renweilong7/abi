@@ -17,7 +17,7 @@
  *   现在：域独立成实体，表级**直接指定**（一张表一个域），单一来源。
  */
 import { db } from "@/server/db";
-import { domains, fieldTags, objects } from "@/server/db/schema";
+import { datasources, domains, fieldTags, objects } from "@/server/db/schema";
 import { loadColumnsOfObjects } from "@/server/fields/read";
 import { and, eq, inArray } from "drizzle-orm";
 import { parseJson } from "@/lib/utils";
@@ -82,11 +82,33 @@ export async function domainByObject(
   objectIds: string[],
 ): Promise<Map<string, Domain>> {
   if (objectIds.length === 0) return new Map();
+
+  /**
+   * 一次取回：表自己的显式域 + 它所属数据源的默认域。
+   *
+   * **继承是动态的**（不是把值抄进表里）：
+   *   表 domainId 非空 → 用它（显式覆盖）
+   *   表 domainId 为空 → 用它所在数据源的 defaultDomainId（跟随库）
+   * 所以给库换域之后，库里没单独指定过的表会立刻跟着变；新扫描进来的表也自动归。
+   * 若改成「给库设域时把值写进每张表」，新表就得再设一次——那是快照，不是继承。
+   */
   const rows = await db
-    .select({ objectId: objects.id, domainId: objects.domainId })
+    .select({
+      objectId: objects.id,
+      domainId: objects.domainId,
+      dsDefault: datasources.defaultDomainId,
+    })
     .from(objects)
+    .leftJoin(datasources, eq(objects.datasourceId, datasources.id))
     .where(inArray(objects.id, objectIds));
-  const ids = [...new Set(rows.map((r) => r.domainId).filter(Boolean))];
+
+  /** 生效的域 id：显式优先，否则跟随库 */
+  const effective = rows.map((r) => ({
+    objectId: r.objectId,
+    domainId: r.domainId || r.dsDefault || "",
+  }));
+
+  const ids = [...new Set(effective.map((r) => r.domainId).filter(Boolean))];
   if (ids.length === 0) return new Map();
   const domRows = await db.select().from(domains).where(inArray(domains.id, ids));
   const byId = new Map(
@@ -104,11 +126,58 @@ export async function domainByObject(
     ]),
   );
   const out = new Map<string, Domain>();
-  for (const r of rows) {
+  for (const r of effective) {
     const d = r.domainId ? byId.get(r.domainId) : undefined;
+    // 停用的域视为未归类：停用即「不参与任何下游流程」
     if (d && d.enabled) out.set(r.objectId, d);
   }
   return out;
+}
+
+/**
+ * 解析**单张表的生效域**，并说明它是自己指定的还是从库继承的。
+ *
+ * UI 需要这个区分：表的下拉要显示「跟随库（当前：销售交易）」还是「财务结算」，
+ * 否则用户分不清「这张表是我改过」还是「它跟着库」。
+ */
+export async function resolveObjectDomain(
+  objectId: string,
+): Promise<{ domain: Domain | null; source: "explicit" | "inherited" | "none"; datasourceDefault: Domain | null }> {
+  const [row] = await db
+    .select({
+      domainId: objects.domainId,
+      dsDefault: datasources.defaultDomainId,
+    })
+    .from(objects)
+    .leftJoin(datasources, eq(objects.datasourceId, datasources.id))
+    .where(eq(objects.id, objectId))
+    .limit(1);
+  if (!row) return { domain: null, source: "none", datasourceDefault: null };
+
+  const wanted = [...new Set([row.domainId, row.dsDefault].filter(Boolean) as string[])];
+  const domRows = wanted.length > 0 ? await db.select().from(domains).where(inArray(domains.id, wanted)) : [];
+  const byId = new Map(
+    domRows
+      .filter((d) => d.enabled === 1)
+      .map((d) => [
+        d.id,
+        {
+          id: d.id,
+          key: d.key,
+          name: d.name,
+          description: d.description,
+          coreEntities: parseJson<string[]>(d.coreEntities, []),
+          enabled: true,
+          sortOrder: d.sortOrder,
+        } satisfies Domain,
+      ]),
+  );
+  const dsDefault = row.dsDefault ? byId.get(row.dsDefault) ?? null : null;
+  if (row.domainId) {
+    const own = byId.get(row.domainId) ?? null;
+    return { domain: own, source: "explicit", datasourceDefault: dsDefault };
+  }
+  return { domain: dsDefault, source: dsDefault ? "inherited" : "none", datasourceDefault: dsDefault };
 }
 
 /** 清洗一组词：去首尾空白、去空、去重（忽略大小写）、限长 */

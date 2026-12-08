@@ -90,6 +90,19 @@ export const datasources = sqliteTable("datasources", {
   lastTestedAt: integer("last_tested_at"),
   lastScanAt: integer("last_scan_at"),
   defaultScopeId: text("default_scope_id"),
+  /**
+   * **默认业务域**：这个库里表的「库级默认归属」。
+   *
+   * 继承规则（动态，不是快照）：
+   *   - 表的 `domainId` 为空 → 跟随本字段（库改了域，这些表自动跟着变）
+   *   - 表的 `domainId` 非空 → 表自己的显式指定，覆盖库级默认（库改了也不动它）
+   *
+   * 为什么不把继承写死进表：给库设域后，该库**新扫描进来**的表也应自动归；
+   * 写死只覆盖「设域那一刻已存在的表」，新表还得再设一遍。
+   *
+   * 空串 = 库没有默认域（库里没显式指定的表就是未归类）。
+   */
+  defaultDomainId: text("default_domain_id").notNull().default(""),
   createdBy: text("created_by"),
   createdAt: integer("created_at").notNull().default(now),
 });

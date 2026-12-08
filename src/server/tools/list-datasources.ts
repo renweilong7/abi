@@ -11,7 +11,7 @@ import { datasources, objects } from "@/server/db/schema";
 import { loadRecallEnabledIds } from "./access-scope";
 import { and, eq, inArray } from "drizzle-orm";
 import { tableAllowed } from "@/server/policy/access";
-import { loadDomains } from "@/server/govern/field-assets";
+import { domainByObject, loadDomains } from "@/server/govern/field-assets";
 import type { Dialect } from "@/server/connectors";
 import { ToolError, type ToolContext } from "./context";
 
@@ -140,7 +140,6 @@ export async function listDatasources(
         datasourceId: objects.datasourceId,
         schema: objects.schemaName,
         name: objects.name,
-        domainId: objects.domainId,
       })
       .from(objects)
       .where(and(inArray(objects.datasourceId, wantedIds), eq(objects.missing, 0))),
@@ -163,6 +162,8 @@ export async function listDatasources(
    */
   const domainAgg = new Map<string, Map<string, number>>();
   let unclassified = 0;
+  /** 能问的表（objectId + 所属数据源），循环结束后统一解析域归属 */
+  const askableObjs: { objectId: string; datasourceId: string }[] = [];
 
   for (const ds of wanted) {
     // 访问计划仍按数据源算（grant 是数据源维度的），但不再伴随额外的表查询
@@ -171,16 +172,8 @@ export async function listDatasources(
     const accessible = objs.filter((o) => tableAllowed(plan, `${o.schema}.${o.name}`, o.name));
     const askable = accessible.filter((o) => recallIds.has(o.id));
 
-    // 域归集：只算能问的表，口径与 askableTableCount 完全一致
-    for (const o of askable) {
-      if (!o.domainId) {
-        unclassified++;
-        continue;
-      }
-      const perDs = domainAgg.get(o.domainId) ?? new Map<string, number>();
-      perDs.set(ds.id, (perDs.get(ds.id) ?? 0) + 1);
-      domainAgg.set(o.domainId, perDs);
-    }
+    // 收集能问的表，循环结束后统一解析域（需要用到数据源级默认域的继承）
+    for (const o of askable) askableObjs.push({ objectId: o.id, datasourceId: ds.id });
 
     /**
      * **列表里出现的库，必须真的能问。**
@@ -214,6 +207,26 @@ export async function listDatasources(
    * 否则模型会按地图去找一个实际上查不到的域。所以这里复用上面已经算好的 `askable`。
    */
   const dsNameById = new Map(wanted.map((d) => [d.id, d.name]));
+
+  /**
+   * 解析每张能问表的**生效域**（显式指定优先，否则跟随数据源默认域）。
+   *
+   * 必须走 `domainByObject` 而不是直接读 `objects.domainId`：
+   * 继承是动态的——表没单独指定时，它的域取决于所属数据源当前配的默认域。
+   * 这里读 objects.domainId 会漏掉整库继承，域地图会是空的。
+   */
+  const effectiveDomain = await domainByObject(askableObjs.map((o) => o.objectId));
+  for (const { objectId, datasourceId } of askableObjs) {
+    const d = effectiveDomain.get(objectId);
+    if (!d) {
+      unclassified++;
+      continue;
+    }
+    const perDs = domainAgg.get(d.id) ?? new Map<string, number>();
+    perDs.set(datasourceId, (perDs.get(datasourceId) ?? 0) + 1);
+    domainAgg.set(d.id, perDs);
+  }
+
   /** 只列有表可问的域：空域对模型没有导航价值，只会占上下文 */
   const domainById = new Map((await loadDomains()).map((d) => [d.id, d]));
   const domainsOut = [...domainAgg.entries()]

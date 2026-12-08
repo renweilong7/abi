@@ -416,6 +416,17 @@
       ]
     },
     {
+      "id": "T25g",
+      "name": "list_datasources · 域支持数据源级默认域继承",
+      "why": "给库设默认域后，库里没单独指定域的表应自动跟随——这是新扫描的表能自动归域的前提。夹具里库没有默认域、表也没指定，因此应是空地图 + 全部未归类；若这里出现域，说明有人在别的用例里改了库默认域没还原。",
+      "call": { "tool": "list_datasources", "args": {} },
+      "as": "admin",
+      "expect": [
+        { "kind": "value", "path": "unclassifiedTableCount", "eq": 3 },
+        { "kind": "value", "path": "domains.length", "eq": 0 }
+      ]
+    },
+    {
       "id": "T25f",
       "name": "list_datasources · 域地图口径与可问表一致",
       "why": "域地图的作用是「先看地图再挑表」，所以地图里出现的域必须能直接往下查。若把「有授权但没纳入问数」的表算进去，模型会按地图去找一个实际查不到的域，白跑一轮。夹具里 3 张表可问、且都未归域，因此这里应是空列表 + unclassified=3。",

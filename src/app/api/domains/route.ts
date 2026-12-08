@@ -1,6 +1,6 @@
 import { NextRequest } from "next/server";
 import { db } from "@/server/db";
-import { domains, objects } from "@/server/db/schema";
+import { datasources, domains, objects } from "@/server/db/schema";
 import { eq, inArray } from "drizzle-orm";
 import { requireUser, requirePermission, can } from "@/server/auth";
 import { handle, json, fail } from "@/server/http";
@@ -16,6 +16,7 @@ import { logAudit } from "@/server/audit";
  *   POST /api/domains { action: "delete",  id }
  *   POST /api/domains { action: "assign",  objectId, domainId }   把一张表归到某个域（domainId 空串 = 取消归类）
  *   POST /api/domains { action: "assign_bulk", objectIds, domainId }
+ *   POST /api/domains { action: "set_datasource_default", datasourceId, domainId }  给库设默认域
  *
  * 为什么域是表级单值：一张表同时落在多个域里时，「这个域有哪些表」答不出来，
  * 域地图里同一张表还会被数多次。历史上域由字段标签的 domain 并集推导，就是这个毛病
@@ -51,20 +52,29 @@ export async function GET() {
     const user = await requireUser();
     if (!can(user, "catalog:read") && !can(user, "ask:use")) return fail(403, "没有权限");
 
-    const [domList, objs] = await Promise.all([
+    const [domList, objs, dsList] = await Promise.all([
       db.select().from(domains).orderBy(domains.sortOrder, domains.name),
-      db.select({ objectId: objects.id, domainId: objects.domainId, name: objects.name }).from(objects),
+      db
+        .select({ objectId: objects.id, domainId: objects.domainId, datasourceId: objects.datasourceId })
+        .from(objects),
+      db.select({ id: datasources.id, name: datasources.name, defaultDomainId: datasources.defaultDomainId }).from(datasources),
     ]);
+    const dsDefault = new Map(dsList.map((d) => [d.id, d.defaultDomainId]));
 
     /** 每个域下的表数：口径是「已归到该域的全部表」（不过滤召回，管理页要看全貌） */
+    /**
+     * 计数按**生效域**算：表自己的 domainId 优先，否则跟随所属数据源的默认域。
+     * 与 `domainByObject` 同一口径——管理页看到的数字必须和域地图一致。
+     */
     const countByDomain = new Map<string, number>();
     let unclassified = 0;
     for (const o of objs) {
-      if (!o.domainId) {
+      const effective = o.domainId || dsDefault.get(o.datasourceId) || "";
+      if (!effective) {
         unclassified++;
         continue;
       }
-      countByDomain.set(o.domainId, (countByDomain.get(o.domainId) ?? 0) + 1);
+      countByDomain.set(effective, (countByDomain.get(effective) ?? 0) + 1);
     }
 
     return Response.json({
@@ -80,6 +90,8 @@ export async function GET() {
       })),
       unclassifiedTableCount: unclassified,
       totalTableCount: objs.length,
+      /** 数据源级默认域：库里没单独指定的表跟随它 */
+      datasourceDefaults: dsList.map((d) => ({ datasourceId: d.id, datasourceName: d.name, domainId: d.defaultDomainId })),
     });
   });
 }
@@ -87,7 +99,8 @@ export async function GET() {
 export async function POST(req: NextRequest) {
   return handle(async () => {
     const body = await json<{
-      action: "create" | "update" | "delete" | "assign" | "assign_bulk";
+      action: "create" | "update" | "delete" | "assign" | "assign_bulk" | "set_datasource_default";
+      datasourceId?: string;
       id?: string;
       objectId?: string;
       objectIds?: string[];
@@ -169,6 +182,38 @@ export async function POST(req: NextRequest) {
         detail: `${cur.name}（${affected.length} 张表转为未归类）`,
       });
       return Response.json({ ok: true, unassigned: affected.length });
+    }
+
+    /**
+     * 给**数据源**设默认域：库里没单独指定域的表自动跟随。
+     *
+     * 这是「继承」而不是「批量赋值」：只改数据源上这一个字段，
+     * 不改任何表的 domainId。所以：
+     *   - 之后新扫描进来的表自动归入（批量赋值做不到）
+     *   - 改库的域时，所有跟随的表一起变
+     *   - 单独指定过域的表不受影响（显式覆盖优先）
+     */
+    if (body.action === "set_datasource_default") {
+      const user = await requirePermission("catalog:write");
+      if (!body.datasourceId) return fail(400, "缺少 datasourceId");
+      const domainId = (body.domainId ?? "").trim();
+      if (domainId) {
+        const [d] = await db.select().from(domains).where(eq(domains.id, domainId)).limit(1);
+        if (!d) return fail(404, "域不存在");
+      }
+      const [ds] = await db.select().from(datasources).where(eq(datasources.id, body.datasourceId)).limit(1);
+      if (!ds) return fail(404, "数据源不存在");
+
+      await db.update(datasources).set({ defaultDomainId: domainId }).where(eq(datasources.id, body.datasourceId));
+      await logAudit({
+        userId: user.id,
+        actorName: user.name,
+        action: "domain.datasource_default",
+        targetType: "datasource",
+        targetId: body.datasourceId,
+        detail: `${ds.name} → ${domainId || "无默认域"}`,
+      });
+      return Response.json({ ok: true });
     }
 
     if (body.action === "assign" || body.action === "assign_bulk") {
