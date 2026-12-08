@@ -29,6 +29,7 @@ import {
   isMultiValueOp,
   type ConditionOp,
   type RelationCondition,
+  isPairingComplete,
 } from "@/server/govern/relation-conditions";
 
 /** 关联关系：左表=「多」端，右表=「一」端 */
@@ -720,17 +721,28 @@ function RelationModal({
               )}
             >
               <p className="mb-1 font-medium">
-                {leftColumns.length === rightColumns.length
+                {isPairingComplete(leftColumns, rightColumns)
                   ? "JOIN 条件"
-                  : `列数不一致：本表 ${leftColumns.length} 列，对端 ${rightColumns.length} 列`}
+                  : `还差 ${Math.abs(leftColumns.length - rightColumns.length)} 列：本表已选 ${leftColumns.length} 列，对端已选 ${rightColumns.length} 列`}
               </p>
               <p className="break-all font-mono">
-                {onCondition(
-                  objectName,
-                  leftColumns,
-                  rightTableId ? peerTables.find((t) => t.id === rightTableId)?.name ?? "对端表" : "对端表",
-                  rightColumns,
-                  conditions,
+                {/*
+                  * 只在配对完整时展示完整 ON 条件。
+                  * 不完整时 `onCondition` 只会输出已配对的部分——把半截 SQL 当「JOIN 条件」
+                  * 展示会误导用户以为自己配好了，所以这里单独提示还差几列。
+                  */}
+                {isPairingComplete(leftColumns, rightColumns) ? (
+                  onCondition(
+                    objectName,
+                    leftColumns,
+                    rightTableId ? peerTables.find((t) => t.id === rightTableId)?.name ?? "对端表" : "对端表",
+                    rightColumns,
+                    conditions,
+                  )
+                ) : (
+                  <span className="text-amber-900">
+                    按下标配对：先选的列配先选的列，请把两端选成同样的列数
+                  </span>
                 )}
               </p>
             </div>
