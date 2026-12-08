@@ -180,6 +180,22 @@ type ListDatasourcesOutput = {
     /** 真正能问的表数 = 有授权 ∩ 已纳入问数；它是判断「这个库能不能问」的唯一口径 */
     askableTableCount: number;
   }[];
+  /**
+   * 业务域地图：能问的表分别落在哪些域，以及每域涉及哪些数据源。
+   * 口径与 datasources[].askableTableCount 一致（只统计能问的表）。
+   * 域的存储与读取见 schema.ts 的 domains / objects.domainId 与 govern/field-assets.ts
+   */
+  domains: {
+    domainId: string;
+    key: string;
+    name: string;
+    /** 域说明，**边界信息在这里**（「负责…；【不含】…」）；模型据此判断问题是否落在本域 */
+    description: string;
+    coreEntities: string[];
+    datasources: { datasourceId: string; datasourceName: string; accessibleTableCount: number }[];
+  }[];
+  /** 能问但未归属任何域的表数量。非 0 说明治理未完成，模型应把它当兜底检索范围 */
+  unclassifiedTableCount: number;
 };
 ```
 
@@ -218,6 +234,11 @@ type ListDatasourcesOutput = {
 需要连接类型时由它反推（`postgres` → `postgresql`）。入参也统一成 `dialect`，
 模型从上一次返回里看到什么就传什么，不必在两种拼写间换算。
 （方言信息属于本工具：模型在这里就知道该用什么引号。T3 还会再给一次 `dialectHints`，那是配套的写法提示。）
+
+**为什么带域地图**：`datasources` 只回答「有哪些库」，没回答「这些库跟我问的业务是什么关系」。
+≤30 个域时把全景直接给模型，比让它拿关键词撞检索准得多——先看地图再挑表。
+域为什么独立成实体（两代失败历史）、为什么表级单值、库级默认域怎么继承，见
+[govern/field-assets.ts](../src/server/govern/field-assets.ts) 与 [schema.ts](../src/server/db/schema.ts) 的注释。
 
 **为什么不给 `stale: boolean`**：新鲜度阈值取决于问题——问「2024 年销售额」时 30 天没扫描无所谓，
 问「今天新增多少」时 7 天就可能已经失真。只有模型知道上下文，所以只给**原始时间**让它自己判断；
