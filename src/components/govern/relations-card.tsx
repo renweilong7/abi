@@ -71,6 +71,20 @@ type TableBrief = {
 
 export type ColumnBrief = { name: string; dataType: string; isPk: boolean; comment: string; displayName: string };
 
+/**
+ * 把当前**已配好的列对**渲染成 `a = b AND c = d`（不含未配对的部分）。
+ *
+ * 用于「边选边看」的中间态：两端各取较短的长度，永远不会出现半个等号。
+ * 与 `onCondition` 的分工：后者生成给人看的完整 SQL（含表名与附加条件），
+ * 前者只服务于「我刚选的这列配的是谁」。
+ */
+function currentlyPaired(left: string[], right: string[]): string {
+  const n = Math.min(left.length, right.length);
+  const pairs: string[] = [];
+  for (let i = 0; i < n; i++) pairs.push(`${left[i]} = ${right[i]}`);
+  return pairs.join(" AND ");
+}
+
 /** 卡片里展示的 ON 条件（不加表名前缀，避免太长） */
 function displayOn(r: Relation): string {
   return onCondition("", r.leftColumns, "", r.rightColumns, r.conditions, false);
@@ -710,39 +724,32 @@ function RelationModal({
             />
           </Field>
 
-          {/* 配对预览：列数不等时直接说清楚，别等保存才报错 */}
-          {leftColumns.length > 0 && rightColumns.length > 0 && (
+          {/*
+            配对预览。
+            操作者必然是**一列一列**选出来的：先选本表 2 列，再去点对端的第 1 列、第 2 列，
+            中间一定会出现「2 对 1」——那是正常过程，不是错误。
+
+            所以这里不用告警样式，只把**当前已配好的列对**照实列出来，
+            让人看到「我刚选的对端列，配的是本表哪一列」。
+            配对不完整是保存时才需要拦截的事（两端列数最终必须相等）。
+          */}
+          {(leftColumns.length > 0 || rightColumns.length > 0) && (
             <div
               className={cn(
                 "rounded-lg px-3 py-2 text-[11.5px] leading-relaxed ring-1 ring-inset",
-                leftColumns.length === rightColumns.length
+                isPairingComplete(leftColumns, rightColumns)
                   ? "bg-slate-50 text-slate-700 ring-slate-200"
-                  : "bg-amber-50 text-amber-900 ring-amber-600/15",
+                  : "bg-slate-50/60 text-slate-500 ring-slate-200",
               )}
             >
               <p className="mb-1 font-medium">
                 {isPairingComplete(leftColumns, rightColumns)
                   ? "JOIN 条件"
-                  : `还差 ${Math.abs(leftColumns.length - rightColumns.length)} 列：本表已选 ${leftColumns.length} 列，对端已选 ${rightColumns.length} 列`}
+                  : `配对中：本表 ${leftColumns.length} 列 ↔ 对端 ${rightColumns.length} 列`}
               </p>
               <p className="break-all font-mono">
-                {/*
-                  * 只在配对完整时展示完整 ON 条件。
-                  * 不完整时 `onCondition` 只会输出已配对的部分——把半截 SQL 当「JOIN 条件」
-                  * 展示会误导用户以为自己配好了，所以这里单独提示还差几列。
-                  */}
-                {isPairingComplete(leftColumns, rightColumns) ? (
-                  onCondition(
-                    objectName,
-                    leftColumns,
-                    rightTableId ? peerTables.find((t) => t.id === rightTableId)?.name ?? "对端表" : "对端表",
-                    rightColumns,
-                    conditions,
-                  )
-                ) : (
-                  <span className="text-amber-900">
-                    按下标配对：先选的列配先选的列，请把两端选成同样的列数
-                  </span>
+                {currentlyPaired(leftColumns, rightColumns) || (
+                  <span className="text-slate-400">先选的配先选的，继续在对端选对应的列</span>
                 )}
               </p>
             </div>
