@@ -412,6 +412,30 @@
       "expect": [
         { "kind": "value", "path": "datasources.length", "eq": 0, "optional": true, "softNote": "viewer 无任何数据授权，应为 0" }
       ]
+    },
+    {
+      "id": "T25c",
+      "name": "list_datasources · 只给一个「能问」口径（无冗余字段）",
+      "why": "历史上 semanticTableCount 与 askableTableCount 赋的是同一个表达式、值恒等；两个一样的数字只会让 Agent 在「该信哪个」上浪费推理。只保留 askableTableCount，并断言它不超过授权数（两个口径不能混着用）。",
+      "call": { "tool": "list_datasources", "args": {} },
+      "as": "admin",
+      "expect": [
+        { "kind": "value", "path": "datasources.length", "gte": 1 },
+        { "kind": "absent", "path": "datasources[0].semanticTableCount" },
+        { "kind": "value", "path": "datasources[0].askableTableCount", "gte": 1 },
+        { "kind": "value", "path": "datasources[0].askableTableCount", "eq": 3, "optional": true, "softNote": "电商库 18 张表里有 3 张纳入问数；与 accessibleTableCount 不相等正是两个口径该有的差别" }
+      ]
+    },
+    {
+      "id": "T25d",
+      "name": "list_datasources · 列表里的库都必须能问",
+      "why": "askableTableCount=0 的库对 Agent 是陷阱：列出来就会被去问，然后 search/execute 全被拒、白跑一轮。除「管理员且库里一张表都没有」外，零可问表的数据源不应出现。",
+      "call": { "tool": "list_datasources", "args": {} },
+      "as": "admin",
+      "expect": [
+        { "kind": "value", "path": "datasources.length", "gte": 1 },
+        { "kind": "value", "path": "datasources[0].askableTableCount", "gte": 1, "softNote": "首项（主数据源）必须可问" }
+      ]
     }
   ],
 

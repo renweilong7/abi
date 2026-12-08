@@ -169,8 +169,10 @@ type ListDatasourcesOutput = {
     type: SourceType;
     description: string;
     status: "ok" | "error" | "unknown";
-    /** 该用户在此数据源上可访问的表数量 */
+    /** 该用户在此数据源上有数据授权的表数量（不等于能问：还要看是否纳入问数） */
     accessibleTableCount: number;
+    /** 真正能问的表数 = 有授权 ∩ 已纳入问数；它是判断「这个库能不能问」的唯一口径 */
+    askableTableCount: number;
   }[];
 };
 ```
@@ -191,14 +193,21 @@ type ListDatasourcesOutput = {
       "dialect": "postgres",
       "description": "本地 abi_ecom_test：订单 / 明细 / 支付 / 退货 / 流量 / 库存，用于电商场景评测",
       "status": "ok",
-      "accessibleTableCount": 18,   // 18 张表全都在这个账号的授权范围内
-      "semanticTableCount": 3
+      "accessibleTableCount": 18,   // 18 张表在这个账号的授权范围内
+      "askableTableCount": 3        // 其中 3 张已纳入问数 —— 这才是能问的表数
     }
   ]
 }
 ```
 
-> `datasources` 为空数组（而不是报错）表示这个账号一个数据源都没被授权——Agent 应直接告诉用户，而不是去猜 `datasourceId`。
+> `datasources` 为空数组（而不是报错）表示这个账号一个**能问的**数据源都没有——Agent 应直接告诉用户，而不是去猜 `datasourceId`。
+
+**为什么只给一个「能问」口径**：早期还返回过 `semanticTableCount`，但它与 `askableTableCount` 赋的是同一个表达式、值恒等，
+两个一样的数字只会让 Agent 在「该信哪个」上浪费一次推理。现在**只保留 `askableTableCount`**。
+
+**哪些数据源会出现**：列表里出现的库**必须真的能问**（`askableTableCount ≥ 1`）。
+唯一例外是平台管理员 + 该库一张表都没有（刚建好、还没扫描），用于感知「库存在，只是还没有表」。
+零可问表的库不会出现——否则 Agent 会去问，然后被 `search_assets` / `execute_sql` 拒绝，白跑一轮。
 
 **安全**：
 - 只返回 `datasource_grants` 中当前用户（直接 + 角色继承）有 `allow` 且未被 `deny` 覆盖的数据源
@@ -206,7 +215,10 @@ type ListDatasourcesOutput = {
 
 **内部逻辑**：
 - 查 `datasources` 表 + `datasource_grants` 做权限过滤
-- `accessibleTableCount` = 该数据源下 `objects` 中 `certified=1` 且用户有权限的表数
+- `accessibleTableCount` = 该数据源下 `objects` 中 `missing=0` 且用户有权限的表数
+  （**不是** `certified=1`：认证是「资产质量等级」，与「能不能访问」无关）
+- `askableTableCount` = 上者 ∩ `semantic_tables.enabled=1`，与 [access-scope.ts](../src/server/tools/access-scope.ts) 的可见范围同口径
+- 性能：全部数据源的 `objects` 与「纳入问数」记录**各查一次**后在内存分组，不随数据源数量线性增加往返
 
 ---
 

@@ -345,6 +345,13 @@ async function assertOne(exp: Record<string, unknown>, data: any, res: CallResul
         ? { v: "pass", msg: `${domains.length} 个业务域计数均为正` }
         : { v: "fail", msg: `有 ${bad.length} 个域计数异常：${bad.map((d) => `${d.domain}=${d.count}`).join(",")}` };
     }
+    /** 字段在返回里**不存在**（用于守住「已删除的冗余字段不许被补回来」） */
+    case "absent": {
+      const got = pickPath(data, exp.path as string);
+      return got === undefined
+        ? { v: "pass", msg: `${exp.path} 不存在` }
+        : soft("fail", `${exp.path} 存在（= ${JSON.stringify(got)}），但已约定删除`);
+    }
     /** runId 必须是能在后续工具里直接使用的形态（非空、无 abi:// 前缀） */
     case "run_id_format": {
       const id = String(data?.runId ?? "");

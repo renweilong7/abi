@@ -155,12 +155,14 @@ test-retry.ts · test-settings.ts + 新增 test-mcp-server.ts / test-check-join-
 
 ### 4.1 T1 `list_datasources`
 
-| 优先级 | 问题 | 修法 |
-| --- | --- | --- |
-| P0 | 每个数据源串行调一次 `accessPlan()`（`list-datasources.ts:52`），N 个数据源 = N 次全表扫描 | 先用一次 `loadGrantsFor` 拿到有授权的数据源集合，只对其中成员算 plan |
-| P1 | `accessibleTableCount` 的文档口径写「certified=1」，实现是「missing=0 且有授权」 | 二者取一：实现 certified 口径，或修正文档 |
-| P1 | `status` 字段全仓无写入方，恒为 `unknown` | 返回 `statusSource: "stored" \| "probe"`；无存储值时可按需探测一次 |
-| P2 | `dialectOf` 对未知类型默认返回 `sqlite` | 未知类型返回 `unknown`，避免误导 Agent 的引号写法 |
+| 优先级 | 问题 | 修法 | 状态 |
+| --- | --- | --- | --- |
+| P0 | 每个数据源串行查一次 `objects` + 一次 `semantic_tables`，N 个数据源 = 3N 次往返 | 全部数据源各查一次后在内存按 `datasourceId` 分组 | ✅ 已修（`refactor/list-datasources-upgrade`） |
+| P1 | `accessibleTableCount` 的文档口径写「certified=1」，实现是「missing=0 且有授权」 | 保留实现口径并修正文档：认证是资产质量等级，与能否访问无关 | ✅ 已修 |
+| P1 | **`semanticTableCount` 与 `askableTableCount` 赋的是同一个表达式，值恒等**；且 `visible` 不含 recall 过滤，注释与实现相反 | 删除 `semanticTableCount`，只保留 `askableTableCount` 作为「能问」的唯一口径 | ✅ 已修 |
+| P1 | **零可问表的库仍然返回**（如 18 张表全未纳入问数），Agent 会去问然后被拒 | 只列 `askableTableCount ≥ 1` 的库；例外仅为「管理员 + 库里一张表都没有」 | ✅ 已修 |
+| P1 | `status` 字段无写入方，恒为 `unknown` | 返回 `statusSource: "stored" \| "probe"`；无存储值时可按需探测一次 | ⬜ 待做 |
+| P2 | `dialectOf` 对未知类型默认返回 `sqlite` | 未知类型返回 `unknown`，避免误导 Agent 的引号写法 | ⬜ 待做 |
 
 ### 4.2 T2 `search_assets`
 
