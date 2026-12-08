@@ -1,7 +1,9 @@
 import { NextRequest } from "next/server";
+import { loadAllColumns } from "@/server/fields/read";
 import { db } from "@/server/db";
-import { datasources, datasourceGrants, objects, columns, semanticTables, metrics } from "@/server/db/schema";
-import { eq } from "drizzle-orm";
+import { datasources, datasourceGrants, objects, semanticTables, semanticRelations, fields, nativeFields, derivedFields } from "@/server/db/schema";
+import { metricsCountByObject } from "@/server/fields/store";
+import { eq, inArray } from "drizzle-orm";
 import { requirePermission, requireUser, can } from "@/server/auth";
 import { handle, json, fail } from "@/server/http";
 import { datasourceInput } from "@/server/validation";
@@ -23,9 +25,7 @@ export async function GET() {
 
     // 树层级：库(Schema) → 表，附带每张表的元数据配置状态
     const allObjects = await db.select().from(objects).where(eq(objects.missing, 0));
-    const cols = await db
-      .select({ objectId: columns.objectId, name: columns.name, classification: columns.classification, tags: columns.tags })
-      .from(columns);
+    const cols = await loadAllColumns();
     const colInfo = new Map<string, { n: number; sensitive: number }>();
     for (const c of cols) {
       const cur = colInfo.get(c.objectId) ?? { n: 0, sensitive: 0 };
@@ -36,15 +36,11 @@ export async function GET() {
     // 业务域由列标签单向推导（与 browse_catalog / search_assets 同口径），不再有 objects.domain
     const tagList = await loadFieldTags();
     const tagMap = new Map(tagList.map((t) => [t.key, t]));
-    const domainsByTable = domainsByObject(
-      (await db.select({ objectId: columns.objectId, enabled: columns.enabled, tags: columns.tags }).from(columns)),
-      tagMap,
-    );
+    const domainsByTable = domainsByObject(cols, tagMap);
 
     const sem = await db.select().from(semanticTables);
-    const metricRows = await db.select().from(metrics);
-    const metricBySem = new Map<string, number>();
-    for (const m of metricRows) if (m.semanticTableId) metricBySem.set(m.semanticTableId, (metricBySem.get(m.semanticTableId) ?? 0) + 1);
+    /** 每张表涉及多少个指标（按指标输入字段反推，跨表指标各计一次） */
+    const metricByObject = await metricsCountByObject();
 
     type TreeNode = { id: string; name: string; configured: boolean; columns: number; sensitive: number; metrics: number; inSemantic: boolean; domain: string };
     const treeByDs = new Map<string, { schema: string; tables: TreeNode[] }[]>();
@@ -63,7 +59,7 @@ export async function GET() {
         configured: Boolean(o.displayName || o.description || o.timeDimension || o.certified),
         columns: colInfo.get(o.id)?.n ?? 0,
         sensitive: colInfo.get(o.id)?.sensitive ?? 0,
-        metrics: st ? metricBySem.get(st.id) ?? 0 : 0,
+        metrics: metricByObject.get(o.id) ?? 0,
         inSemantic: Boolean(st),
         /** 推导出的首个业务域；空串 = 未分类 */
         domain: (domainsByTable.get(o.id) ?? [])[0] ?? "",
@@ -213,10 +209,68 @@ export async function DELETE(req: NextRequest) {
     const id = new URL(req.url).searchParams.get("id");
     if (!id) return fail(400, "缺少 id");
     invalidateDatasource(id);
+
+    /**
+     * 级联删除该数据源在平台内的**全部**痕迹。
+     *
+     * 为什么必须显式做：SQLite 里这些表之间**没有外键约束**（全部是应用层约定），
+     * 只删 `datasources` 那一行不会带走任何东西，于是留下：
+     *   objects 18 张表（含中文名等治理数据）、fields 对应字段、
+     *   semantic_relations 关联、semantic_tables「纳入问数」记录。
+     * 这些表此后**任何工具都访问不到**（连不上源库、也不可检索），是纯死数据；
+     * 而删除确认框写的是「已扫描的表与授权会一并移除」——之前只有授权真的被删了。
+     *
+     * 顺序：先删依附于表的记录（关联 / 语义表 / 字段），最后删表本身。
+     * 口令与源库数据**不受影响**：这里只清平台内的目录与治理记录。
+     */
+    const ownedTables = await db.select({ id: objects.id }).from(objects).where(eq(objects.datasourceId, id));
+    const tableIds = ownedTables.map((o) => o.id);
+
+    if (tableIds.length > 0) {
+      // ① 关联关系：两端任意一端在本数据源上
+      await db
+        .delete(semanticRelations)
+        .where(inArray(semanticRelations.leftTableId, tableIds));
+      await db
+        .delete(semanticRelations)
+        .where(inArray(semanticRelations.rightTableId, tableIds));
+      // ② 「纳入问数」记录
+      await db.delete(semanticTables).where(eq(semanticTables.datasourceId, id));
+      // ③ 字段实体：被指标引用的**保留并停用**（与 deleteNativeFieldOfColumn 同口径），
+      //    否则派生字段的输入会悬空，类型推导与编译都会失败
+      const ownedFields = await db.select({ id: fields.id }).from(fields).where(inArray(fields.objectId, tableIds));
+      if (ownedFields.length > 0) {
+        const fieldIds = ownedFields.map((f) => f.id);
+        const derivedRows = await db.select({ inputs: derivedFields.inputs }).from(derivedFields);
+        const referenced = new Set<string>();
+        for (const d of derivedRows) {
+          for (const inp of parseJson<{ fieldId?: string }[]>(d.inputs, [])) {
+            if (inp.fieldId) referenced.add(inp.fieldId);
+          }
+        }
+        const keep = fieldIds.filter((fid) => referenced.has(fid));
+        const removable = fieldIds.filter((fid) => !referenced.has(fid));
+        if (keep.length) await db.update(fields).set({ enabled: 0 }).where(inArray(fields.id, keep));
+        if (removable.length) {
+          await db.delete(nativeFields).where(inArray(nativeFields.fieldId, removable));
+          await db.delete(fields).where(inArray(fields.id, removable));
+        }
+      }
+      // ④ 表本身
+      await db.delete(objects).where(eq(objects.datasourceId, id));
+    }
+
     await db.delete(datasourceGrants).where(eq(datasourceGrants.datasourceId, id));
     await db.delete(datasources).where(eq(datasources.id, id));
-    await logAudit({ userId: user.id, actorName: user.name, action: "datasource.delete", targetType: "datasource", targetId: id });
-    return Response.json({ ok: true });
+    await logAudit({
+      userId: user.id,
+      actorName: user.name,
+      action: "datasource.delete",
+      targetType: "datasource",
+      targetId: id,
+      detail: `清除 ${tableIds.length} 张表及其关联 / 语义记录`,
+    });
+    return Response.json({ ok: true, tablesRemoved: tableIds.length });
   });
 }
 

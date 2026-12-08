@@ -13,7 +13,7 @@
  */
 import { z } from "zod";
 import { db } from "@/server/db";
-import { semanticTerms, fieldTags } from "@/server/db/schema";
+import { fieldTags } from "@/server/db/schema";
 import { parseJson } from "@/lib/utils";
 import { loadFieldsOfTables, type Field } from "@/server/fields/store";
 import { loadVisibleScope } from "./access-scope";
@@ -151,11 +151,24 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
   /* ---------------------------------------------------------------- 建词表 */
 
   const entries: LexiconEntry[] = [];
-  // 表：中文名 + 物理表名
+  /**
+   * 表：物理表名 / 中文名 / 别名 / 关键词。
+   *
+   * 权重按「离物理事实的远近」排：表名与中文名最强（1.2），
+   * 别名次之（1.1，用户对同一张表的另一种说法），关键词最弱（0.6，只是检索线索、不保义）。
+   * 表级别名/关键词原来是 `semantic_terms` 的 `targetType = "table"` 分支表达的能力，
+   * 该表已下线（见 docs 与 db/migrate.ts 的 dropSemanticTermsTable）。
+   */
   for (const o of visible) {
     const objectId = o.id;
-    if (o.displayName) entries.push({ term: o.displayName, kind: "displayName", targetId: objectId, targetType: "table", weight: 1.2 });
     entries.push({ term: o.name, kind: "tableName", targetId: objectId, targetType: "table", weight: 1.2 });
+    if (o.displayName) entries.push({ term: o.displayName, kind: "displayName", targetId: objectId, targetType: "table", weight: 1.2 });
+    for (const a of parseJson<string[]>(o.aliases, [])) {
+      entries.push({ term: a, kind: "alias", targetId: objectId, targetType: "table", weight: 1.1 });
+    }
+    for (const k of parseJson<string[]>(o.keywords, [])) {
+      entries.push({ term: k, kind: "keyword", targetId: objectId, targetType: "table", weight: 0.6 });
+    }
   }
   // 列：列名 / 中文名 / 别名 / 关键词 / 标签 / 注释
   for (const c of matchableCols) {
@@ -193,23 +206,6 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
       entries.push({ term: t.name, kind: "tag", targetId: f.id, targetType: "column", weight: 0.45, domain: t.domain });
     }
     if (d?.description) entries.push({ term: d.description, kind: "comment", targetId: f.id, targetType: "column", weight: 0.4 });
-  }
-
-  // 人工维护的同义词（semantic_terms）：直接指向表/列/指标，权重由治理人员配置
-  const termRows = await db.select().from(semanticTerms);
-  const tableRefByTerm = new Map<string, string>();
-  for (const t of termRows) {
-    const inScope = !t.datasourceId || sourceIds.includes(t.datasourceId);
-    if (!inScope) continue;
-    if (t.targetType === "table" && visibleIds.has(t.targetRef)) {
-      entries.push({ term: t.term, kind: "alias", targetId: t.targetRef, targetType: "table", weight: t.weight ?? 1 });
-    } else if (t.targetType === "column") {
-      const [objectId] = t.targetRef.split(".");
-      if (objectId && visibleIds.has(objectId)) {
-        entries.push({ term: t.term, kind: "alias", targetId: t.targetRef, targetType: "column", weight: t.weight ?? 1 });
-      }
-    }
-    tableRefByTerm.set(t.term, t.targetRef);
   }
 
   const lexicon = buildLexicon(entries);

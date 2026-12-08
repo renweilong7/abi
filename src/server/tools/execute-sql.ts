@@ -23,10 +23,12 @@
  */
 import { z } from "zod";
 import { db } from "@/server/db";
-import { datasources, objects, columns as cols } from "@/server/db/schema";
+import { loadColumnsOfObjects } from "@/server/fields/read";
+import { datasources, objects } from "@/server/db/schema";
 import { and, eq, inArray } from "drizzle-orm";
 import { newId } from "@/lib/utils";
 import { tableAllowed } from "@/server/policy/access";
+import { loadRecallEnabledIds } from "./access-scope";
 import { applyRowRules, scanFromTables } from "@/server/policy/scope";
 import { guardSql } from "@/server/sql/guard";
 import { expandDerivedFields } from "@/server/fields/expand";
@@ -230,23 +232,23 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
   const plan = isWorkspace ? null : await ctx.accessPlan(input.datasourceId);
 
   if (!isWorkspace) {
+    /**
+     * 闸门白名单 = 用户有权访问 **且已纳入问数** 的表。
+     *
+     * 「纳入问数召回」（`semantic_tables.enabled`）是治理人员对「这张表准不准用来回答业务问题」
+     * 的明确表态，执行层必须与检索层同口径——否则会出现「搜不到但能写 SQL 查」的裂缝，
+     * 治理人员移出一张错误的表也就不起作用了。
+     */
+    const recallEnabled = await loadRecallEnabledIds([input.datasourceId]);
     visible = (
       await db
         .select()
         .from(objects)
         .where(and(eq(objects.datasourceId, input.datasourceId), eq(objects.missing, 0)))
-    ).filter((o) => tableAllowed(plan!, `${o.schemaName}.${o.name}`, o.name));
+    ).filter((o) => recallEnabled.has(o.id) && tableAllowed(plan!, `${o.schemaName}.${o.name}`, o.name));
 
-    /**
-     * 闸门白名单 = **用户有权访问的全部表**，不是某个召回子集：
-     * 桥接表 / 维表可能不在 Agent 看到的候选里，但授权是合法的，不该被误判成越权。
-     */
-    const disabledCols = visible.length
-      ? await db
-          .select({ name: cols.name, objectId: cols.objectId })
-          .from(cols)
-          .where(and(inArray(cols.objectId, visible.map((o) => o.id)), eq(cols.enabled, 0)))
-      : [];
+    /** 闸门 / 库限定用的表清单：schema + name */
+    const disabledCols = (await loadColumnsOfObjects(visible.map((o) => o.id))).filter((c) => c.enabled === 0);
     blockedColumns = disabledCols.map((c) => {
       const o = visible.find((x) => x.id === c.objectId)!;
       return `${o.name}.${c.name}`;
@@ -835,10 +837,7 @@ async function loadColumnTypes(
 ): Promise<Map<string, string>> {
   const map = new Map<string, string>();
   if (visible.length === 0) return map;
-  const rows = await db
-    .select({ name: cols.name, dataType: cols.dataType })
-    .from(cols)
-    .where(inArray(cols.objectId, visible.map((o) => o.id)));
+  const rows = await loadColumnsOfObjects(visible.map((o) => o.id));
   for (const r of rows) {
     const key = r.name.toLowerCase();
     if (!map.has(key)) map.set(key, r.dataType);

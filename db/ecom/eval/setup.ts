@@ -36,7 +36,9 @@ const { DDL } = await import("../../../src/server/db/ddl");
 const { migrate } = await import("../../../src/server/db/migrate");
 const { client } = await import("../../../src/server/db");
 const schema = await import("../../../src/server/db/schema");
-const { datasources, datasourceGrants, objects, columns, semanticTables, semanticRelations, scopes, metrics, glossary, fieldTags } = schema;
+const { datasources, datasourceGrants, objects, fields, semanticTables, semanticRelations, scopes, fieldTags } = schema;
+const { loadColumnsOfObjects } = await import("../../../src/server/fields/read");
+const { fieldIdOfColumn } = await import("../../../src/server/fields/sync");
 const { scanDatasource } = await import("../../../src/server/govern/scan");
 const { encrypt } = await import("../../../src/server/crypto");
 const { newId, nowSeconds, toJson } = await import("../../../src/lib/utils");
@@ -57,11 +59,11 @@ const roleDefs: { key: string; name: string; desc: string; perms: string[] }[] =
   { key: "admin", name: "超级管理员", desc: "全部权限", perms: PERM },
   {
     key: "analyst", name: "数据分析师", desc: "治理资产 + 问数",
-    perms: ["catalog:read", "catalog:write", "source:read", "scan:run", "glossary:read", "glossary:write",
-      "metric:read", "metric:write", "quality:read", "quality:write", "ask:use", "audit:read"],
+    perms: ["catalog:read", "catalog:write", "source:read", "scan:run",
+      "metric:read", "metric:write", "ask:use", "audit:read"],
   },
-  { key: "biz_user", name: "业务用户", desc: "受数据范围限制的问数角色", perms: ["catalog:read", "glossary:read", "metric:read", "quality:read", "ask:use"] },
-  { key: "viewer", name: "只读访客", desc: "只能浏览目录", perms: ["catalog:read", "glossary:read", "metric:read"] },
+  { key: "biz_user", name: "业务用户", desc: "受数据范围限制的问数角色", perms: ["catalog:read", "metric:read", "ask:use"] },
+  { key: "viewer", name: "只读访客", desc: "只能浏览目录", perms: ["catalog:read", "metric:read"] },
 ];
 const roleId = new Map<string, string>();
 for (const r of roleDefs) {
@@ -192,7 +194,7 @@ const objOrThrow = (name: string) => {
 for (const f of registry.defaultFilters) {
   const o = objOrThrow(f.table);
   // 与写接口同一种形态：JSON.stringify(谓词数组)，每项带 values / numeric / link
-  const cols = await db.select().from(columns).where(eq(columns.objectId, o.id)).all();
+  const cols = await loadColumnsOfObjects([o.id]);
   const known = new Set(cols.map((c) => c.name));
   for (const pred of f.predicates) if (!known.has(pred.column)) throw new Error(`${f.table} 没有列 ${pred.column}`);
   await db.update(objects).set({ defaultFilter: JSON.stringify(f.predicates) }).where(eq(objects.id, o.id));
@@ -202,13 +204,14 @@ for (const f of registry.defaultFilters) {
 const tagByKey = new Map((await db.select().from(fieldTags).all()).map((t) => [t.key, t.id]));
 for (const t of registry.fieldTags) {
   const o = objOrThrow(t.table);
-  const cols = await db.select().from(columns).where(eq(columns.objectId, o.id)).all();
+  const cols = await loadColumnsOfObjects([o.id]);
   for (const name of t.columns) {
     const c = cols.find((x) => x.name === name);
     if (!c) throw new Error(`${t.table}.${name} 不存在`);
     const tags = new Set(JSON.parse(c.tags || "[]") as string[]);
     tags.add(t.tag);
-    await db.update(columns).set({ tags: toJson([...tags]) }).where(eq(columns.id, c.id));
+    // 标签写权威源 fields（列 id → 字段 id）
+    await db.update(fields).set({ tags: toJson([...tags]) }).where(eq(fields.id, fieldIdOfColumn(c.id)));
   }
 }
 
@@ -223,12 +226,11 @@ for (const name of ["fact_orders", "fact_order_items", "fact_returns"]) {
   semByName.set(name, id);
 }
 const { createDerivedField } = await import("../../../src/server/fields/store");
-const { fieldIdOfColumn } = await import("../../../src/server/fields/sync");
 for (const m of registry.metrics.items) {
   const o = objOrThrow(m.table);
-  /* 指标的输入必须是 fields.id（原生字段实体）。扫描时 upsertNativeField 用 columns.id 作为
-     native_fields.field_id，因此这里先按列名找到 columns 行，它的 id 就是字段实体 id。 */
-  const colRow = await db.select().from(columns).where(eq(columns.objectId, o.id)).all();
+  /* 指标的输入必须是 fields.id（原生字段实体）。扫描时 upsertNativeField 用列 id 推导
+     字段 id（fld_ + 列 id），因此这里先按列名找到列视图，再由它的 id 换到字段实体 id。 */
+  const colRow = await loadColumnsOfObjects([o.id]);
   const col = colRow.find((c) => c.name === m.column);
   if (!col) throw new Error(`${m.table}.${m.column} 不存在`);
   const fieldId = fieldIdOfColumn(col.id);
@@ -255,19 +257,20 @@ for (const m of registry.metrics.items) {
     },
   });
 }
+/* ---------------------------------------------------------------- 7b. 术语定义写入列注释 */
+/**
+ * `glossary` 表已删除（无读取方）。术语里真正有价值的是「这条解释本身」，
+ * 而解释的载体本就该是**它描述的那个字段**：写进字段实体的 `comment` 后，
+ * 它会随字段一起进入 `search_assets` 的词表（kind=comment），模型检索该列时就能读到；
+ * 而独立的术语表没有任何读取方，写了也没人看。
+ */
 for (const g of registry.glossary) {
   const o = objOrThrow(g.bind.table);
-  await db.insert(glossary).values({
-    id: newId("glo"),
-    term: g.term,
-    synonyms: "[]",
-    definition: g.definition,
-    domain: "",
-    owner: "eval",
-    status: "approved",
-    bindings: toJson([{ datasourceId: dsId, object: o.name, column: g.bind.column }]),
-    createdAt: nowSeconds(),
-  });
+  const cols = await loadColumnsOfObjects([o.id]);
+  const c = cols.find((x) => x.name === g.bind.column);
+  if (!c) throw new Error(`术语「${g.term}」绑定的 ${g.bind.table}.${g.bind.column} 不存在`);
+  const merged = [c.comment, g.definition].filter(Boolean).join("；");
+  await db.update(fields).set({ comment: merged }).where(eq(fields.id, fieldIdOfColumn(c.id)));
 }
 
 /* ---------------------------------------------------------------- 8. 防作弊标记 */

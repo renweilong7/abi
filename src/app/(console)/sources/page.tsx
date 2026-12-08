@@ -1,7 +1,9 @@
 import { redirect } from "next/navigation";
 import { can, getSessionUser } from "@/server/auth";
 import { db } from "@/server/db";
-import { datasources, objects, columns, semanticTables, metrics } from "@/server/db/schema";
+import { datasources, objects, semanticTables } from "@/server/db/schema";
+import { metricsCountByObject } from "@/server/fields/store";
+import { loadColumnsOfObjects } from "@/server/fields/read";
 import { eq } from "drizzle-orm";
 import { SourcesPage } from "./sources-tree-client";
 import { parseJson } from "@/lib/utils";
@@ -42,9 +44,7 @@ export default async function Page() {
   }
   const visibleIds = new Set(objs.map((o) => o.id));
 
-  const allCols = (await db.select({ objectId: columns.objectId, classification: columns.classification }).from(columns)).filter((c) =>
-    visibleIds.has(c.objectId),
-  );
+  const allCols = await loadColumnsOfObjects([...visibleIds]);
   const colInfo = new Map<string, { n: number; sensitive: number }>();
   for (const c of allCols) {
     const cur = colInfo.get(c.objectId) ?? { n: 0, sensitive: 0 };
@@ -53,9 +53,7 @@ export default async function Page() {
     colInfo.set(c.objectId, cur);
   }
   const semRows = await db.select().from(semanticTables).then((r) => r.filter((x) => visibleIds.has(x.objectId)));
-  const metricRows = await db.select().from(metrics);
-  const metricBySem = new Map<string, number>();
-  for (const m of metricRows) if (m.semanticTableId) metricBySem.set(m.semanticTableId, (metricBySem.get(m.semanticTableId) ?? 0) + 1);
+  const metricByObject = await metricsCountByObject();
 
   // 表数 / 字段数按「可见表」重算，避免用统计数字泄露不可见数据源的规模
   const tableCount = new Map<string, number>();
@@ -100,7 +98,7 @@ export default async function Page() {
       configured: Boolean(o.displayName || o.description || o.timeDimension || o.certified || st),
       columns: colInfo.get(o.id)?.n ?? 0,
       sensitive: colInfo.get(o.id)?.sensitive ?? 0,
-      metrics: st ? metricBySem.get(st.id) ?? 0 : 0,
+      metrics: metricByObject.get(o.id) ?? 0,
       inSemantic: Boolean(st),
       domain: (domainsOf.get(o.id) ?? [])[0] ?? "",
     });

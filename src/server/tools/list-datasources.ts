@@ -7,7 +7,8 @@
  */
 import { z } from "zod";
 import { db } from "@/server/db";
-import { datasources, objects, semanticTables } from "@/server/db/schema";
+import { datasources, objects } from "@/server/db/schema";
+import { loadRecallEnabledIds } from "./access-scope";
 import { and, eq, inArray } from "drizzle-orm";
 import { tableAllowed } from "@/server/policy/access";
 import type { Dialect, SourceType } from "@/server/connectors";
@@ -30,10 +31,17 @@ export type ListDatasourcesOutput = {
     dialect: Dialect;
     description: string;
     status: "ok" | "error" | "unknown";
-    /** 该用户在此数据源上可访问的表数量 */
+    /** 该用户在此数据源上**有数据授权**的表数量（不等于能用：还要看是否纳入问数） */
     accessibleTableCount: number;
-    /** 可访问的表里有多少已纳入问数（enabled 的语义表） */
+    /** 可访问的表里有多少已纳入问数（`semantic_tables.enabled = 1`） */
     semanticTableCount: number;
+    /**
+     * **真正能用来回答问题**的表数量 = 有授权 ∩ 已纳入问数。
+     *
+     * 所有检索与执行工具都用这个集合（见 `access-scope.ts` 的「纳入问数」开关），
+     * 所以它是 Agent 判断「这个数据源能不能问」时唯一该看的数字。
+     */
+    askableTableCount: number;
   }[];
 };
 
@@ -61,22 +69,17 @@ export async function listDatasources(
      * 不列出来（否则 Agent 会去猜「为什么没表」，白白浪费一轮）。
      * 管理员（unrestricted）即使还没有可见表也保留，便于感知「数据源存在但尚未扫描」。
      */
+    /**
+     * 没有可问的表就不列出来（除非是管理员，且这个库确实一张表都还没有）。
+     *
+     * 这里用 `askable` 而不是 `visible`：一张表即使有授权，只要没纳入问数，
+     * 检索和执行都会拒绝它——列出来只会让 Agent 去猜「为什么问了没结果」。
+     */
     if (visible.length === 0 && !plan.unrestricted) continue;
 
-    const semanticCount = visible.length
-      ? (
-          await db
-            .select({ id: semanticTables.id })
-            .from(semanticTables)
-            .where(
-              and(
-                eq(semanticTables.datasourceId, ds.id),
-                eq(semanticTables.enabled, 1),
-                inArray(semanticTables.objectId, visible.map((o) => o.id)),
-              ),
-            )
-        ).length
-      : 0;
+    const recallIds = await loadRecallEnabledIds([ds.id]);
+    const askable = visible.filter((o) => recallIds.has(o.id));
+    const semanticCount = askable.length;
 
     out.push({
       id: ds.id,
@@ -87,6 +90,7 @@ export async function listDatasources(
       status: (ds.status as "ok" | "error" | "unknown") ?? "unknown",
       accessibleTableCount: visible.length,
       semanticTableCount: semanticCount,
+      askableTableCount: askable.length,
     });
   }
 

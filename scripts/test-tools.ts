@@ -20,7 +20,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TEMP_DB_SCRIPT } from "./fixtures/browse-catalog-tempdb";
 import { client, db } from "../src/server/db";
-import { columns, datasources, fieldTags, objects, userRoles, users } from "../src/server/db/schema";
+import { datasources, fieldTags, objects, userRoles, users } from "../src/server/db/schema";
+import { loadAllColumns } from "../src/server/fields/read";
+import { loadRecallEnabledIds } from "../src/server/tools/access-scope";
 import { eq } from "drizzle-orm";
 import { ALL_TOOLS, describeTools, getToolDef, runTool, toolNames, zodToJsonSchema } from "../src/server/tools/registry";
 import { buildToolContext } from "../src/server/tools/context-builder";
@@ -272,8 +274,14 @@ if (!ds || !admin || objectCount === 0) {
   const user: SessionUser = { id: admin.id, email: admin.email, name: admin.name, isAdmin: true, roleIds: [], permissions: [] };
   const ctx = await buildToolContext(user, { origin: "eval", enableAudit: false });
 
-  /** 取一张真实表，用它的中文名/表名做 query，检查它能否被自己召回（self-recall 基线） */
-  const sample = (await db.select().from(objects).where(eq(objects.datasourceId, ds.id)).limit(20)).find((o) => o.name);
+  /**
+   * 取一张真实表做样本。**必须已纳入问数召回**：未纳入的表不参与任何工具，
+   * 拿它做样本只会得到 not_found（见 access-scope.ts 的「纳入问数」开关）。
+   */
+  const recallIds = await loadRecallEnabledIds([ds.id]);
+  const sample = (await db.select().from(objects).where(eq(objects.datasourceId, ds.id)).limit(50)).find(
+    (o) => o.name && recallIds.has(o.id),
+  );
   if (!sample) {
     skip("search_assets recall", "没有可用的样本表");
   } else {
@@ -297,10 +305,7 @@ if (!ds || !admin || objectCount === 0) {
     await test("search_assets：标签命中的列必须在 matchReasons 里给出理由（不能只加分不留证据）", async () => {
       // 找一列挂了启用标签的字段，用它的标签名当查询词
       const tagRows = await db.select().from(fieldTags).where(eq(fieldTags.enabled, 1));
-      const tagged = await db
-        .select({ objectId: columns.objectId, name: columns.name, tags: columns.tags })
-        .from(columns)
-        .where(eq(columns.enabled, 1));
+      const tagged = (await loadAllColumns()).filter((c) => c.enabled === 1);
       const withTag = tagged.find((c) => tagRows.some((t) => JSON.parse(c.tags || "[]").includes(t.key)));
       if (!withTag) {
         skip("标签命中留理由", "库里没有挂标签的启用列");
@@ -465,7 +470,11 @@ if (!ds || !admin || objectCount === 0) {
   });
 
   await test("三个工具的 domain 口径一致（search_assets / browse_catalog / get_table_detail）", async () => {
-    const sampleObj = (await db.select().from(objects).where(eq(objects.datasourceId, ds.id)).limit(40)).find(Boolean);
+    /** 同样只能取「已纳入问数」的表：未纳入的表三个工具都给不出结果 */
+    const recallIdsForDomain = await loadRecallEnabledIds([ds.id]);
+    const sampleObj = (await db.select().from(objects).where(eq(objects.datasourceId, ds.id)).limit(80)).find((o) =>
+      recallIdsForDomain.has(o.id),
+    );
     if (!sampleObj) {
       skip("domain 口径一致", "库里没有可用的样本表");
       return;

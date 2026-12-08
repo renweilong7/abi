@@ -51,7 +51,6 @@ const NAV: NavGroup[] = [
     items: [
       { href: "/tags", label: "标签管理", icon: Tags, perm: "catalog:read" },
       { href: "/metrics", label: "指标中心", icon: Ruler, perm: "metric:read" },
-      { href: "/quality", label: "数据质量", icon: ShieldCheck, perm: "quality:read" },
     ],
   },
   {

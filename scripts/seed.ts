@@ -244,11 +244,10 @@ async function seedPlatform(demoTables: number, demoOrders: number) {
       users: (await db.execute("SELECT COUNT(*) n FROM users")).rows[0].n,
       datasources: (await db.execute("SELECT COUNT(*) n FROM datasources")).rows[0].n,
       objects: (await db.execute("SELECT COUNT(*) n FROM objects")).rows[0].n,
-      metrics: (await db.execute("SELECT COUNT(*) n FROM metrics")).rows[0].n,
     };
     db.close();
     console.log(
-      `平台库已存在，未写入演示数据、未清库；当前：用户 ${counts.users}、数据源 ${counts.datasources}、表 ${counts.objects}、指标 ${counts.metrics}`,
+      `平台库已存在，未写入演示数据、未清库；当前：用户 ${counts.users}、数据源 ${counts.datasources}、表 ${counts.objects}`,
     );
     return;
   }
@@ -266,10 +265,10 @@ async function seedPlatform(demoTables: number, demoOrders: number) {
     admin: "*",
     analyst: [
       "catalog:read", "catalog:write", "source:read", "scan:run",
-      "metric:read", "metric:write", "quality:read", "quality:write",
+      "metric:read", "metric:write",
       "ask:use", "data:export", "audit:read",
     ],
-    biz: ["catalog:read", "metric:read", "quality:read", "ask:use", "data:export"],
+    biz: ["catalog:read", "metric:read", "ask:use", "data:export"],
     viewer: ["catalog:read", "metric:read"],
     /**
      * 开源版「开箱即用」用的角色：**拥有全部功能权限，且不受数据范围限制**。
@@ -435,10 +434,10 @@ async function seedPlatform(demoTables: number, demoOrders: number) {
     objId[name as string] = oid;
     await db.execute({
       // 显式列名：objects 的列顺序不再与这里的位置绑定（domain 已删除）
-      sql: "INSERT INTO objects (id,datasource_id,schema_name,name,kind,comment,display_name,description,row_count,size_bytes,sensitivity,owner,certified,popularity,last_synced_at,synced_comment,time_dimension,grain,grain_note,missing) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+      sql: "INSERT INTO objects (id,datasource_id,schema_name,name,kind,comment,display_name,description,row_count,size_bytes,owner,certified,popularity,last_synced_at,synced_comment,time_dimension,grain,grain_note,missing) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
       args: [
         oid, dsId, "main", name as string, "table", comment as string, display as string,
-        comment as string, rows as number, 0, sens as string, "", cert as number, 0,
+        comment as string, rows as number, 0, "", cert as number, 0,
         t, /* last_synced_at */
         comment as string, /* synced_comment */
         timeDim[name as string] ?? "", /* time_dimension */
@@ -504,28 +503,19 @@ async function seedPlatform(demoTables: number, demoOrders: number) {
     });
   }
 
-  /* 业务术语 */
+  /* 业务术语：不再有独立存储 */
   //
   // 定位（docs/semantic-assets-concept.md）：术语只承载**不可执行的解释**，
-  // 不再承载计算口径与字段绑定。
+  // 不承载计算口径与字段绑定。
   //   - 能算成一个数的（销售额、客单价）→ 指标（见下方 metricSeeds）
   //   - 能当条件用的（有效订单、大区）   → 表级默认筛选 / 字段取值约束
-  //   - 只是解释的（履约、SKU）         → 术语
+  //   - 只是解释的（履约、SKU）         → 该概念的说明写在 `columns.comment` /
+  //                                        `objects.description` 上，随字段一起被召回
+  //   - 业务叫法（同一件事的另一种说法） → `semantic_terms`（同义词表），直接驱动检索
   //
   // 原先这里放了销售额/订单量/客单价/活跃客户/大区/有效订单六条，其中前四条与指标完全重复，
   // 后两条本质是谓词。这正是"同一件事填两处、模型不知道按哪个算"的来源，已按新定义清理。
-  const glossaryTerms = [
-    ["GMV", ["商品交易总额", "成交总额"], "含未支付订单、含退货前金额的商品交易总额，与「销售额」不同：销售额只统计已完成订单。", "销售交易", "approved"],
-    ["履约", ["履约完成", "履单"], "从商家发货到买家签收的完整过程。履约状态与订单状态不是一回事。", "物流履约", "approved"],
-    ["SKU", ["最小库存单位"], "库存管理的最小单位，一个商品可对应多个 SKU（如颜色/尺码）。", "商品主数据", "approved"],
-    ["退款与销售额的关系", ["退货口径"], "退款不计入销售额：销售额只统计 order_status = 「已完成」的订单，已取消与已退款订单均不参与计算。", "销售交易", "approved"],
-  ];
-  for (const [term, syn, def, domain, status] of glossaryTerms) {
-    await db.execute({
-      sql: "INSERT INTO glossary (id, term, synonyms, definition, domain, owner, status, bindings, created_at) SELECT ?,?,?,?,?,?,?,'[]',? WHERE NOT EXISTS (SELECT 1 FROM glossary WHERE term = ?)",
-      args: [id(), term as string, JSON.stringify(syn), def as string, domain as string, "陈分析师", status as string, t, term as string],
-    });
-  }
+  // `glossary` 表随后被整体删除：它没有任何读取方（见 db/migrate.ts 的 dropGlossaryTable）。
 
   /* 语义层：表 + 关联 + 同义词 */
   const semId: Record<string, string> = {};
@@ -555,65 +545,17 @@ async function seedPlatform(demoTables: number, demoOrders: number) {
   }
 
   /* 指标 */
-  type MetricSeed = {
-    code: string;
-    name: string;
-    syn: string[];
-    agg: "sum" | "count" | "count_distinct" | "avg" | "max" | "min" | "ratio" | "raw";
-    column: string;
-    expression: string;
-    format: "number" | "currency" | "percent" | "integer";
-    unit: string;
-    table: string;
-    filter: string;
-    folder: string;
-  };
-  const metricSeeds: MetricSeed[] = [
-    { code: "sales_amount", name: "销售额", syn: ["营收", "销售金额", "GMV", "成交额"], agg: "sum", column: "amount", expression: "", format: "currency", unit: "元", table: "fact_orders", filter: "order_status = '已完成'", folder: "销售/核心" },
-    { code: "order_count", name: "订单量", syn: ["单量", "订单数", "成交单数"], agg: "count", column: "", expression: "", format: "integer", unit: "单", table: "fact_orders", filter: "order_status = '已完成'", folder: "销售/核心" },
-    { code: "avg_order_value", name: "客单价", syn: ["平均订单金额", "AOV"], agg: "ratio", column: "", expression: "SUM(amount) / COUNT(DISTINCT order_id)", format: "currency", unit: "元", table: "fact_orders", filter: "order_status = '已完成'", folder: "销售/核心" },
-    { code: "sold_quantity", name: "销量", syn: ["销售件数", "出货量"], agg: "sum", column: "quantity", expression: "", format: "integer", unit: "件", table: "fact_orders", filter: "order_status = '已完成'", folder: "销售/核心" },
-    { code: "discount_amount", name: "优惠金额", syn: ["折扣金额", "让利"], agg: "sum", column: "amount", expression: "SUM(amount * discount)", format: "currency", unit: "元", table: "fact_orders", filter: "order_status = '已完成'", folder: "销售/明细" },
-    { code: "active_customers", name: "活跃客户数", syn: ["活跃用户数", "活跃客户"], agg: "count_distinct", column: "customer_id", expression: "", format: "integer", unit: "人", table: "fact_visits", filter: "", folder: "客户/行为" },
-    { code: "page_views", name: "浏览量", syn: ["PV", "页面浏览量"], agg: "sum", column: "page_views", expression: "", format: "integer", unit: "次", table: "fact_visits", filter: "", folder: "客户/行为" },
-    { code: "avg_duration", name: "平均停留时长", syn: ["停留时长"], agg: "avg", column: "duration_sec", expression: "", format: "number", unit: "秒", table: "fact_visits", filter: "", folder: "客户/行为" },
-  ];
-  for (const m of metricSeeds) {
-    await db.execute({
-      sql: "INSERT INTO metrics SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM metrics WHERE code = ?)",
-      args: [
-        id(), m.code, m.name, JSON.stringify(m.syn),
-        `${m.name}的官方口径，所有问数结果必须按此计算。`,
-        m.folder, m.agg, m.expression, m.format, m.unit,
-        semId[m.table], m.column, m.filter, "陈分析师", "certified", t,
-        m.code,
-      ],
-    });
-  }
-
-  /* 质量规则 */
-  const rules = [
-    ["订单金额非空", "fact_orders", "amount", "completeness", "not_null", 0.5, "high"],
-    ["订单号唯一", "fact_orders", "order_no", "uniqueness", "unique", 0.1, "high"],
-    ["订单量大于 0", "fact_orders", "quantity", "validity", "range", 0.0, "medium"],
-    ["订单状态枚举合法", "fact_orders", "order_status", "validity", "enum", 0.0, "medium"],
-    ["客户手机号格式", "dim_customer", "phone", "validity", "regex", 0.0, "medium"],
-    ["数据新鲜度-订单", "fact_orders", "order_date", "timeliness", "freshness", 72, "high"],
-    ["商品单价非负", "dim_product", "unit_price", "accuracy", "custom", 0, "low"],
-  ];
-  for (const [name, tbl, colName, dim, type, threshold, severity] of rules) {
-    await db.execute({
-      sql: "INSERT INTO quality_rules SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM quality_rules WHERE name = ?)",
-      // 列顺序：id, name, datasource_id, schema_name, table_name, column_name, dimension, type,
-      //         threshold, expression, severity, enabled, schedule, owner, created_at
-      args: [
-        id(), name, dsId, "main", tbl, colName, dim, type, threshold,
-        type === "range" ? "1,1000000" : type === "enum" ? "已完成,已取消,退款" : type === "regex" ? "^1[3-9][0-9]{9}$" : type === "custom" ? "unit_price < 0" : "",
-        severity, 1, "daily", "陈分析师", t,
-        name,
-      ],
-    });
-  }
+  /**
+   * 指标（派生字段）**不在这里 seed**。
+   *
+   * 派生字段必须引用 `fields.id`（原生字段实体），而字段实体是**扫描时**由
+   * `upsertNativeField` 建立的——seed 阶段只写了 datasources / objects，还没有字段。
+   * 硬塞会让指标的输入指向不存在的字段，检索与执行期都会失败。
+   *
+   * 正确做法：先扫描数据源（建立字段实体），再到「指标中心」按「输入 + 公式」录入，
+   * 或使用 `db/ecom/eval/setup.ts` 里那种扫描后再建指标的顺序。
+   */
+  /* 质量规则：已移除（无任何工具消费，见 db/migrate.ts 的 dropQualityTables） */
 
   /* 示例模型配置（占位，API Key 为空，需管理员填写） */
   await db.execute({
@@ -629,13 +571,11 @@ async function seedPlatform(demoTables: number, demoOrders: number) {
     const after = createClient({ url: `file:${ABI_DB}` });
     const counts = {
       users: (await after.execute("SELECT COUNT(*) n FROM users")).rows[0].n,
-      metrics: (await after.execute("SELECT COUNT(*) n FROM metrics")).rows[0].n,
-      glossary: (await after.execute("SELECT COUNT(*) n FROM glossary")).rows[0].n,
       datasources: (await after.execute("SELECT COUNT(*) n FROM datasources")).rows[0].n,
     };
     after.close();
     console.log(
-      `平台库已存在，未清库；当前：用户 ${counts.users}、指标 ${counts.metrics}、术语 ${counts.glossary}、数据源 ${counts.datasources}`,
+      `平台库已存在，未清库；当前：用户 ${counts.users}、数据源 ${counts.datasources}`,
     );
   }
 }

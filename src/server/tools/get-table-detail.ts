@@ -11,10 +11,12 @@
  */
 import { z } from "zod";
 import { db } from "@/server/db";
-import { objects, columns as cols, semanticTables } from "@/server/db/schema";
+import { loadColumnsOfObjects } from "@/server/fields/read";
+import { objects, semanticTables } from "@/server/db/schema";
 import { and, eq } from "drizzle-orm";
 import { parseJson } from "@/lib/utils";
 import { tableAllowed } from "@/server/policy/access";
+import { loadRecallEnabledIds } from "./access-scope";
 import { normalizeDefaultFilter } from "@/server/govern/default-filter";
 import { describeGrain } from "@/server/govern/grain";
 import { loadFieldTags, tableDomains } from "@/server/govern/field-assets";
@@ -118,8 +120,26 @@ export async function getTableDetail(input: GetTableDetailInput, ctx: ToolContex
   if (!tableAllowed(plan, `${obj.schemaName}.${obj.name}`, obj.name)) {
     throw new ToolError(`没有访问表 ${obj.schemaName}.${obj.name} 的权限`, "forbidden", ["先用 list_datasources 确认可访问的数据源"]);
   }
+  /**
+   * 「纳入问数」是独立于数据授权的开关：治理人员移出后，这张表不应该再被拿来回答问题。
+   * 返回 `not_found` 而不是单独的错误码，是为了不暴露「这张表存在但被治理层排除」——
+   * 与授权失败的口径一致（不泄露存在性）。
+   */
+  const recallEnabled = await loadRecallEnabledIds([obj.datasourceId]);
+  if (!recallEnabled.has(obj.id)) {
+    /**
+     * 用 `not_found` 而不是新错误码：对 Agent 而言「这张表不可用」就够了，
+     * 区分「不存在」与「被治理层排除」只会诱导它去猜别的表。
+     * 但 hints 里如实说明原因，方便人排查。
+     */
+    throw new ToolError(
+      `表 ${obj.schemaName}.${obj.name} 未纳入问数召回`,
+      "not_found",
+      ["该表存在但治理人员未把它纳入问数；可用 browse_catalog 查看当前可用的表，或联系治理人员纳入"],
+    );
+  }
 
-  const allCols = await db.select().from(cols).where(eq(cols.objectId, obj.id));
+  const allCols = await loadColumnsOfObjects([obj.id]);
 
   const { columnRules } = flatRules(plan.scope);
 

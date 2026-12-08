@@ -52,3 +52,6 @@ docs/archive/
 
 # ---- 工程复盘博客（含讨论原话，本地撰写，不入库） ----
 docs/blog-abi-engineering.md
+
+# ---- 推进当前工作的临时清单（用完即删，不入库） ----
+governance-assets-audit.md

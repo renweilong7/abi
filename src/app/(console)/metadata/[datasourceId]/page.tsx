@@ -1,6 +1,8 @@
 import { redirect, notFound } from "next/navigation";
 import { db } from "@/server/db";
-import { datasources, objects, columns, metrics, qualityRules, qualityResults, semanticTables, semanticTerms } from "@/server/db/schema";
+import { datasources, objects, semanticTables } from "@/server/db/schema";
+import { loadAllDerivedFields } from "@/server/fields/store";
+import { loadColumnsOfObjects } from "@/server/fields/read";
 import { and, desc, eq, inArray } from "drizzle-orm";
 import { can, getSessionUser } from "@/server/auth";
 import { accessPlanFor, tableAllowed } from "@/server/policy/access";
@@ -53,21 +55,12 @@ export default async function Page({
   const visible = allObjects.filter((o) => seeAll || tableAllowed(plan, `${o.schemaName}.${o.name}`, o.name));
   const visibleIds = visible.map((o) => o.id);
 
-  const [cols, semTables, termRows, ruleRows] = await Promise.all([
-    visibleIds.length ? db.select().from(columns).where(inArray(columns.objectId, visibleIds)).orderBy(columns.position) : Promise.resolve([]),
+  const [cols, semTables] = await Promise.all([
+    loadColumnsOfObjects(visibleIds),
     db.select().from(semanticTables).where(eq(semanticTables.datasourceId, dsId)),
-    db.select().from(semanticTerms).where(eq(semanticTerms.datasourceId, dsId)),
-    db.select().from(qualityRules).where(eq(qualityRules.datasourceId, dsId)),
   ]);
 
   const semByObject = new Map(semTables.map((s) => [s.objectId, s]));
-  const semIds = semTables.map((s) => s.id);
-  const metricRows = semIds.length ? await db.select().from(metrics).where(inArray(metrics.semanticTableId, semIds)) : [];
-
-  // 质量规则的最近一次结果
-  const results = ruleRows.length ? await db.select().from(qualityResults).where(inArray(qualityResults.ruleId, ruleRows.map((r) => r.id))).orderBy(desc(qualityResults.runAt)) : [];
-  const latest = new Map<string, (typeof results)[number]>();
-  for (const r of results) if (!latest.has(r.ruleId)) latest.set(r.ruleId, r);
 
   const tagList = await loadFieldTags();
   const tagMap = new Map(tagList.map((t) => [t.key, t]));
@@ -79,23 +72,25 @@ export default async function Page({
     colsByObject.set(c.objectId, arr);
   }
 
-  const metricByObject = new Map<string, typeof metricRows>();
-  for (const m of metricRows) {
-    const s = semTables.find((x) => x.id === m.semanticTableId);
-    if (!s) continue;
-    const arr = metricByObject.get(s.objectId) ?? [];
-    arr.push(m);
-    metricByObject.set(s.objectId, arr);
-  }
-
-  const ruleByTable = new Map<string, typeof ruleRows>();
-  for (const r of ruleRows) {
-    // 按 库.表 匹配到 object
-    const obj = visible.find((o) => o.name === r.tableName && (!r.schemaName || r.schemaName === o.schemaName || r.schemaName === "main"));
-    if (!obj) continue;
-    const arr = ruleByTable.get(obj.id) ?? [];
-    arr.push(r);
-    ruleByTable.set(obj.id, arr);
+  /**
+   * 每张表涉及的指标（派生字段）。指标不挂表，归属由**输入的字段**反推；
+   * 跨表指标会在涉及的每张表上都出现。
+   */
+  const derivedAll = await loadAllDerivedFields();
+  const nativeObjOf = new Map(cols.map((c) => [c.id, c.objectId]));
+  const metricByObject = new Map<string, typeof derivedAll>();
+  for (const f of derivedAll) {
+    if (!f.enabled || f.derived?.status === "deprecated") continue;
+    const seen = new Set<string>();
+    for (const inp of f.derived?.inputs ?? []) {
+      // 输入是字段 id（fld_xxx），换回列 id 再查所属表
+      const oid = nativeObjOf.get(inp.fieldId.replace(/^fld_/, ""));
+      if (!oid || seen.has(oid)) continue;
+      seen.add(oid);
+      const arr = metricByObject.get(oid) ?? [];
+      arr.push(f);
+      metricByObject.set(oid, arr);
+    }
   }
 
   const dsName = ds.name;
@@ -128,8 +123,7 @@ export default async function Page({
           comment: o.comment,
           description: o.description,
           owner: o.owner,
-          sensitivity: o.sensitivity,
-          certified: o.certified === 1,
+            certified: o.certified === 1,
           rowCount: o.rowCount,
           sizeBytes: o.sizeBytes,
           lastSyncedAt: o.lastSyncedAt,
@@ -161,36 +155,14 @@ export default async function Page({
           })),
           metrics: (metricByObject.get(o.id) ?? []).map((m) => ({
             id: m.id,
-            code: m.code,
-            name: m.name,
-            agg: m.agg,
-            metricColumn: m.metricColumn,
-            status: m.status,
-            unit: m.unit,
+            code: m.derived?.code ?? "",
+            name: m.displayName || m.key,
+            dataType: m.dataType,
+            status: m.derived?.status ?? "draft",
+            unit: m.derived?.unit ?? "",
           })),
-          synonyms: termRows
-            .filter((t) => (t.targetType === "table" ? t.targetRef === o.id : t.targetType === "column" && t.targetRef.startsWith(`${o.id}.`)))
-            .map((t) => ({ id: t.id, term: t.term, targetType: t.targetType, targetRef: t.targetRef })),
-          quality: (ruleByTable.get(o.id) ?? []).map((r) => ({
-            id: r.id,
-            name: r.name,
-            columnName: r.columnName,
-            dimension: r.dimension,
-            type: r.type,
-            threshold: r.threshold,
-            expression: r.expression,
-            severity: r.severity,
-            enabled: r.enabled === 1,
-            schedule: r.schedule,
-            lastResult: latest.get(r.id)
-              ? {
-                  status: latest.get(r.id)!.status,
-                  metricValue: latest.get(r.id)!.metricValue,
-                  message: latest.get(r.id)!.message,
-                  runAt: latest.get(r.id)!.runAt,
-                }
-              : null,
-          })),
+          aliases: parseJson<string[]>(o.aliases, []),
+          keywords: parseJson<string[]>(o.keywords, []),
         };
       })}
     />

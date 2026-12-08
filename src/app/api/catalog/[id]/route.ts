@@ -1,6 +1,7 @@
 import { NextRequest } from "next/server";
 import { db } from "@/server/db";
-import { objects, columns, datasources, metrics, semanticTables, qualityRules, qualityResults } from "@/server/db/schema";
+import { objects, fields, datasources, semanticTables } from "@/server/db/schema";
+import { loadAllDerivedFields } from "@/server/fields/store";
 import { and, desc, eq, inArray } from "drizzle-orm";
 import { requireUser, requirePermission, can } from "@/server/auth";
 import { handle, json, fail } from "@/server/http";
@@ -14,6 +15,9 @@ import { logAudit } from "@/server/audit";
 import { classifyColumn, guessColumnRole, guessSemanticType } from "@/server/govern/profile";
 import { GRAIN_NOTE_MAX_LEN, formatGrainKeys, parseGrainKeys, serializeGrainKeys, validateGrainKeys } from "@/server/govern/grain";
 import { domainSummaryFor } from "@/server/govern/field-assets";
+import { loadColumnsOfObjects } from "@/server/fields/read";
+import { fieldIdOfColumn } from "@/server/fields/sync";
+import { normalizeRole } from "@/server/fields/store";
 
 /** 表详情 + 字段 + 关联治理资产 + 样例数据 */
 export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
@@ -30,10 +34,15 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
     const allowed = user.isAdmin || can(user, "catalog:write") || tableAllowed(plan, `${obj.schemaName}.${obj.name}`, obj.name);
     if (!allowed) return fail(403, "该表不在你的数据授权范围内");
 
-    const cols = await db.select().from(columns).where(eq(columns.objectId, id)).orderBy(columns.position);
-    const metricRows = await db.select().from(metrics);
+    const cols = await loadColumnsOfObjects([id]);
+    /**
+     * 该表涉及的指标：指标不挂表，归属由**输入的字段**反推。
+     * 用列 id ↔ 字段 id 的稳定映射（`fld_xxx` ↔ `xxx`）避免再查一次字段表。
+     */
+    const colIdSet = new Set(cols.map((c) => c.id));
+    const derivedAll = await loadAllDerivedFields();
+    /** 该表在语义层里的记录（用于判断「是否已纳入问数」与时间维度等配置） */
     const semTables = await db.select().from(semanticTables).where(eq(semanticTables.objectId, id));
-    const semIds = new Set(semTables.map((s) => s.id));
 
     const maskRules = plan.scope.scopes.flatMap((s) => s.columnRules.filter((r) => r.datasourceId === ds.id));
 
@@ -93,7 +102,6 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
         /** 业务域：由列标签单向推导（与 browse_catalog / 元数据页同口径） */
         domains: (await domainSummaryFor(obj.id)).domains,
         owner: obj.owner,
-        sensitivity: obj.sensitivity,
         certified: obj.certified === 1,
         rowCount: obj.rowCount,
         sizeBytes: obj.sizeBytes,
@@ -142,42 +150,17 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
           ? conditionTreeSql(normalizeDefaultFilter(obj.defaultFilter), "", true, ds.type as "clickhouse" | "mysql" | "postgres" | "sqlite")
           : "",
       },
-      // 本表的质量规则 + 最近一次结果
-      quality: await db
-        .select()
-        .from(qualityRules)
-        .where(eq(qualityRules.datasourceId, ds.id))
-        .then(async (all) => {
-            const mine = all.filter((r) => r.tableName === obj.name && (!r.schemaName || r.schemaName === obj.schemaName || r.schemaName === "main"));
-            const results = mine.length
-              ? await db.select().from(qualityResults).where(inArray(qualityResults.ruleId, mine.map((m) => m.id))).orderBy(desc(qualityResults.runAt))
-              : [];
-            const latest = new Map<string, (typeof results)[number]>();
-            for (const r of results) if (!latest.has(r.ruleId)) latest.set(r.ruleId, r);
-            return mine.map((r) => ({
-              id: r.id,
-              name: r.name,
-              columnName: r.columnName,
-              dimension: r.dimension,
-              type: r.type,
-              threshold: r.threshold,
-              expression: r.expression,
-              severity: r.severity,
-              enabled: r.enabled === 1,
-              schedule: r.schedule,
-              lastResult: latest.get(r.id)
-                ? {
-                    status: latest.get(r.id)!.status,
-                    metricValue: latest.get(r.id)!.metricValue,
-                    message: latest.get(r.id)!.message,
-                    runAt: latest.get(r.id)!.runAt,
-                  }
-                : null,
-            }));
-          }),
-      metrics: metricRows
-        .filter((m) => m.semanticTableId && semIds.has(m.semanticTableId))
-        .map((m) => ({ id: m.id, code: m.code, name: m.name, agg: m.agg, metricColumn: m.metricColumn, status: m.status, unit: m.unit })),
+      metrics: derivedAll
+        .filter((f) => f.enabled && f.derived?.status !== "deprecated")
+        .filter((f) => (f.derived?.inputs ?? []).some((i) => colIdSet.has(i.fieldId.replace(/^fld_/, ""))))
+        .map((f) => ({
+          id: f.id,
+          code: f.derived?.code ?? "",
+          name: f.displayName || f.key,
+          dataType: f.dataType,
+          status: f.derived?.status ?? "draft",
+          unit: f.derived?.unit ?? "",
+        })),
       inSemanticLayer: semTables.length > 0,
       sample,
       policy: {
@@ -223,7 +206,7 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
       const session = await requireUser();
       const [obj] = await db.select().from(objects).where(eq(objects.id, id)).limit(1);
       if (!obj) return fail(404, "表不存在");
-      const cols = await db.select().from(columns).where(and(eq(columns.objectId, id), eq(columns.enabled, 1)));
+      const cols = (await loadColumnsOfObjects([id])).filter((c) => c.enabled === 1);
       // 解析 + 归一：接受条件树 { items: [...] } 或旧数组形态；操作符统一成大写字面量
       const tree = parseConditionTree(body.defaultFilter);
       const err = checkPredicates(tree, new Set(cols.map((c) => c.name)));
@@ -247,7 +230,7 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
     // 表级：时间维度字段直接配置在表上，不依赖是否纳入语义模型
     if (body.timeDimension !== undefined) {
       if (body.timeDimension) {
-        const cols = await db.select().from(columns).where(eq(columns.objectId, id));
+        const cols = await loadColumnsOfObjects([id]);
         if (!cols.some((c) => c.name === body.timeDimension)) return fail(400, "时间维度必须是本表字段");
       }
       await db.update(objects).set({ timeDimension: body.timeDimension || "" }).where(eq(objects.id, id));
@@ -273,7 +256,7 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
         const empty = Array.isArray(body.grain) && body.grain.length === 0;
         if (empty) nextKeys = [];
         else {
-          const cols = await db.select().from(columns).where(and(eq(columns.objectId, id), eq(columns.enabled, 1)));
+          const cols = (await loadColumnsOfObjects([id])).filter((c) => c.enabled === 1);
           const { keys, err } = validateGrainKeys(body.grain, new Set(cols.map((c) => c.name)));
           if (err) return fail(400, err);
           nextKeys = keys;
@@ -299,19 +282,23 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
     }
 
     if (!body.columnId) return fail(400, "缺少 columnId");
-    const [col] = await db.select().from(columns).where(eq(columns.id, body.columnId)).limit(1);
+    /**
+     * 治理属性一律写 `fields`（唯一权威源）。入参仍是列 id：
+     * 前端、`columnRules` 都以列 id 为准，保持外部契约不变。
+     */
+    const [col] = await db.select().from(fields).where(eq(fields.id, fieldIdOfColumn(body.columnId))).limit(1);
     if (!col || col.objectId !== id) return fail(404, "字段不存在");
     await db
-      .update(columns)
+      .update(fields)
       .set({
         ...(body.displayName !== undefined ? { displayName: body.displayName } : {}),
         ...(body.comment !== undefined ? { comment: body.comment } : {}),
         ...(body.semanticType !== undefined ? { semanticType: body.semanticType } : {}),
-        ...(body.role !== undefined ? { role: body.role } : {}),
+        ...(body.role !== undefined ? { role: normalizeRole(body.role) } : {}),
         ...(body.enabled !== undefined ? { enabled: body.enabled ? 1 : 0 } : {}),
         ...(body.classification !== undefined ? { classification: body.classification } : {}),
       })
-      .where(eq(columns.id, body.columnId));
+      .where(eq(fields.id, fieldIdOfColumn(body.columnId)));
     return Response.json({ ok: true });
   });
 }
@@ -321,18 +308,18 @@ export async function PUT(req: NextRequest, ctx: { params: Promise<{ id: string 
   return handle(async () => {
     await requirePermission("catalog:write");
     const { id } = await ctx.params;
-    const cols = await db.select().from(columns).where(eq(columns.objectId, id));
+    const cols = await loadColumnsOfObjects([id]);
     for (const c of cols) {
       const cls = classifyColumn(c.name, c.comment);
       const st = guessSemanticType(c.name, c.dataType, c.isPk === 1);
       await db
-        .update(columns)
+        .update(fields)
         .set({
           semanticType: st,
-          role: c.role === "none" ? guessColumnRole(st) : c.role,
+          role: c.role === "none" ? guessColumnRole(st) : normalizeRole(c.role),
           classification: c.classification === "none" ? cls.classification : c.classification,
         })
-        .where(eq(columns.id, c.id));
+        .where(eq(fields.id, fieldIdOfColumn(c.id)));
     }
     return Response.json({ updated: cols.length });
   });

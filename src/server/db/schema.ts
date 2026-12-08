@@ -5,9 +5,9 @@
  * 表结构即平台的核心领域模型：
  *   组织与权限  users / roles / user_roles / scopes / datasource_grants
  *   数据接入    datasources / scan_runs
- *   数据目录    objects / columns（扫描而来）
- *   数据治理    glossary / metrics / metric_fields / quality_rules / quality_results
- *   语义层      semantic_tables / semantic_relations / semantic_terms
+ *   数据目录    objects（扫描而来）；字段实体统一在 fields / native_fields
+ *   数据治理    （指标已统一为 fields 的派生字段；质量规则已移除，见 db/migrate.ts）
+ *   语义层      semantic_tables / semantic_relations（同义词已并入表/字段的别名）
  *   智能问数    model_configs / conversations / messages / query_runs
  */
 import { sqliteTable, text, integer, real, index, uniqueIndex } from "drizzle-orm/sqlite-core";
@@ -127,9 +127,21 @@ export const objects = sqliteTable(
     comment: text("comment").notNull().default(""),
     displayName: text("display_name").notNull().default(""),
     description: text("description").notNull().default(""),
+    /**
+     * 表别名：这张表的**其他叫法**（保义，与表名可互换），JSON string[]。
+     *
+     * 与 `fields.aliases` 同一个概念，只是作用在表上。
+     * 之前「一张表有多个叫法」（订单表 / 订单主表）只能靠 `semantic_terms` 的
+     * `targetType = "table"` 表达——那是独立一张表 + 独立 UI + 独立审核路径，
+     * 与字段别名是完全相同的事却分两处存。统一到表的治理属性后，`semantic_terms` 才能整体下线。
+     *
+     * 搜到的权重介于「表名」与「注释」之间，见 search-assets.ts。
+     */
+    aliases: text("aliases").notNull().default("[]"),
+    /** 表关键词：检索线索，**不保义**（与字段关键词同一定义），JSON string[] */
+    keywords: text("keywords").notNull().default("[]"),
     rowCount: real("row_count"),
     sizeBytes: real("size_bytes"),
-    sensitivity: text("sensitivity").notNull().default("internal"), // public | internal | confidential | restricted
     /**
      * 业务域**不在这里**（历史上有过 objects.domain，已删除）。
      *
@@ -292,120 +304,8 @@ export const derivedFields = sqliteTable("derived_fields", {
   status: text("status").notNull().default("draft"), // draft | certified | deprecated
 });
 
-export const columns = sqliteTable(
-  "columns",
-  {
-    id: id(),
-    objectId: text("object_id").notNull(),
-    name: text("name").notNull(),
-    position: integer("position").notNull().default(0),
-    dataType: text("data_type").notNull().default(""),
-    semanticType: text("semantic_type").notNull().default("unknown"), // measure | time | id | text | boolean | unknown
-    /** 业务角色：metric（指标）| dimension（维度）| none —— 与 semanticType 相互独立 */
-    role: text("role").notNull().default("none"),
-    /** 是否参与后续流程：0 时该列不进入问数、预览、指标、质量、授权等任何下游 */
-    enabled: integer("enabled").notNull().default(1),
-    comment: text("comment").notNull().default(""),
-    displayName: text("display_name").notNull().default(""),
-    classification: text("classification").notNull().default("none"), // none | pii | sensitive | financial
-    isPk: integer("is_pk").notNull().default(0),
-    isNullable: integer("is_nullable").notNull().default(1),
-    stats: text("stats").notNull().default("{}"), // JSON：null_ratio, distinct, min, max, samples[]
-    /**
-     * 别名：字段的另一个名字，**保义**（与字段名可互换）。
-     * 用途是提准——用户用它来称呼同一个字段。同表内唯一，避免歧义退化成关键词。
-     */
-    aliases: text("aliases").notNull().default("[]"), // JSON string[]
-    /**
-     * 关键词：字段的检索线索，**不保义**（"金额"未必是"单价"）。
-     * 用途是提召回；只参与打分，绝不进 prompt（否则会污染指标口径）。
-     */
-    keywords: text("keywords").notNull().default("[]"), // JSON string[]
-    /**
-     * 标签：字段的业务域归属，存 field_tags 的 key。
-     * 只允许受控词表内的 key；表级业务域由本列**单向推导**（列 → 表），不可反向写入。
-     */
-    tags: text("tags").notNull().default("[]"), // JSON string[]
-  },
-  (t) => [uniqueIndex("columns_uq").on(t.objectId, t.name)],
-);
 
 /* ------------------------------------------------------------------ 数据治理 */
-
-export const glossary = sqliteTable("glossary", {
-  id: id(),
-  term: text("term").notNull().unique(),
-  synonyms: text("synonyms").notNull().default("[]"), // JSON string[]
-  definition: text("definition").notNull().default(""),
-  domain: text("domain").notNull().default(""),
-  owner: text("owner").notNull().default(""),
-  status: text("status").notNull().default("draft"), // draft | approved | deprecated
-  /**
-   * **预留（知识层落地后启用）**：术语映射到的实际字段
-   * JSON [{datasourceId, object, column}]
-   *
-   * 当前不参与召回、不参与 SQL 生成。术语的职责已收窄为「不可执行的解释」，
-   * 计算口径归指标、字段取值限定归元数据层。见 docs/semantic-assets-concept.md。
-   */
-  bindings: text("bindings").notNull().default("[]"),
-  createdAt: integer("created_at").notNull().default(now),
-});
-
-export const metrics = sqliteTable("metrics", {
-  id: id(),
-  code: text("code").notNull().unique(),
-  name: text("name").notNull(),
-  synonyms: text("synonyms").notNull().default("[]"),
-  description: text("description").notNull().default(""),
-  folder: text("folder").notNull().default(""),
-  /** 聚合口径：sum | count | count_distinct | avg | max | min | ratio | raw */
-  agg: text("agg").notNull().default("sum"),
-  /** 比例指标的表达式，例如 sum(amount)/count(distinct user_id) */
-  expression: text("expression").notNull().default(""),
-  format: text("format").notNull().default("number"), // number | currency | percent | integer
-  unit: text("unit").notNull().default(""),
-  /** 绑定到的语义表（datasource_id 由此确定） */
-  semanticTableId: text("semantic_table_id"),
-  metricColumn: text("metric_column").notNull().default(""),
-  extraFilter: text("extra_filter").notNull().default(""),
-  owner: text("owner").notNull().default(""),
-  status: text("status").notNull().default("draft"), // draft | certified | deprecated
-  createdAt: integer("created_at").notNull().default(now),
-});
-
-export const qualityRules = sqliteTable("quality_rules", {
-  id: id(),
-  name: text("name").notNull(),
-  datasourceId: text("datasource_id").notNull(),
-  schemaName: text("schema_name").notNull().default(""),
-  tableName: text("table_name").notNull().default(""),
-  columnName: text("column_name").notNull().default(""),
-  dimension: text("dimension").notNull().default("completeness"), // completeness | uniqueness | validity | timeliness | accuracy
-  type: text("type").notNull(), // not_null | unique | range | enum | regex | freshness | custom
-  /** 阈值：null_ratio / count / percent 等，由 type 决定含义 */
-  threshold: real("threshold").notNull().default(0),
-  expression: text("expression").notNull().default(""), // custom / regex 规则
-  severity: text("severity").notNull().default("medium"),
-  enabled: integer("enabled").notNull().default(1),
-  schedule: text("schedule").notNull().default("daily"),
-  owner: text("owner").notNull().default(""),
-  createdAt: integer("created_at").notNull().default(now),
-});
-
-export const qualityResults = sqliteTable(
-  "quality_results",
-  {
-    id: id(),
-    ruleId: text("rule_id").notNull(),
-    status: text("status").notNull(), // pass | fail | error
-    metricValue: real("metric_value"),
-    message: text("message").notNull().default(""),
-    sqlText: text("sql_text").notNull().default(""),
-    durationMs: integer("duration_ms").notNull().default(0),
-    runAt: integer("run_at").notNull().default(now),
-  },
-  (t) => [index("qr_rule_idx").on(t.ruleId, t.runAt)],
-);
 
 /* ------------------------------------------------------------------ 语义层 */
 
@@ -485,25 +385,12 @@ export const semanticRelations = sqliteTable(
 );
 
 /** 同义词：把业务叫法映射到 表/字段/指标/术语 */
-export const semanticTerms = sqliteTable(
-  "semantic_terms",
-  {
-    id: id(),
-    datasourceId: text("datasource_id"),
-    term: text("term").notNull(),
-    targetType: text("target_type").notNull(), // table | column | metric
-    targetRef: text("target_ref").notNull(), // objectId | objectId.column | metricId
-    weight: real("weight").notNull().default(1),
-  },
-  (t) => [index("st_term_idx").on(t.term)],
-);
-
 /**
  * 字段标签词表（受控枚举）
  *
  * 设计要点：**标签是载体，"业务域"是标签上的一个属性**——而不是把业务域编码进 key。
  * 这样同一业务域下可以有多个细分标签，且后续新增标签属性（数据分类、来源系统）
- * 不需要改动 key 规则，`columns.tags` 永远是 string[]。
+ * 不需要改动 key 规则，字段上的 tags 永远是 string[]。
  *
  * 列标签只能人工维护：不从表级继承、不做回填、不自动生成。
  * 表级业务域 = 其启用列标签的 domain 并集，运行时推导、只读。
@@ -801,9 +688,6 @@ export type AppSetting = typeof appSettings.$inferSelect;
 export type User = typeof users.$inferSelect;
 export type Datasource = typeof datasources.$inferSelect;
 export type DbObject = typeof objects.$inferSelect;
-export type DbColumn = typeof columns.$inferSelect;
-export type Metric = typeof metrics.$inferSelect;
-export type GlossaryTerm = typeof glossary.$inferSelect;
 export type SemanticTable = typeof semanticTables.$inferSelect;
 export type ModelConfig = typeof modelConfigs.$inferSelect;
 export type TurnRow = typeof turns.$inferSelect;

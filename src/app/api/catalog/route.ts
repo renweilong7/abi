@@ -1,12 +1,13 @@
 import { NextRequest } from "next/server";
 import { db } from "@/server/db";
-import { objects, columns, datasources } from "@/server/db/schema";
+import { loadColumnsOfObjects } from "@/server/fields/read";
+import { objects, datasources } from "@/server/db/schema";
 import { and, eq, like, or, inArray } from "drizzle-orm";
 import { requireUser, requirePermission, can } from "@/server/auth";
 import { handle, json, fail } from "@/server/http";
 import { accessPlanFor, tableAllowed } from "@/server/policy/access";
-import { loadFieldTags, tableDomains } from "@/server/govern/field-assets";
-import { parseJson } from "@/lib/utils";
+import { cleanWords, loadFieldTags, MAX_ALIASES, MAX_KEYWORDS, tableDomains } from "@/server/govern/field-assets";
+import { parseJson, toJson } from "@/lib/utils";
 
 /** 数据目录列表：支持按数据源 / 关键字 / 业务域 / 认证状态过滤，并遵守数据授权
  *
@@ -40,7 +41,7 @@ export async function GET(req: NextRequest) {
     }
     const rows = await db.select().from(objects).where(and(...clauses)).limit(limit);
     const ids = rows.map((r) => r.id);
-    const colRows = ids.length ? await db.select().from(columns).where(inArray(columns.objectId, ids)) : [];
+    const colRows = await loadColumnsOfObjects(ids);
     const colCount = new Map<string, number>();
     for (const c of colRows) colCount.set(c.objectId, (colCount.get(c.objectId) ?? 0) + 1);
 
@@ -88,7 +89,6 @@ export async function GET(req: NextRequest) {
         comment: r.comment,
         domain: domains[0] ?? "",
         domains,
-        sensitivity: r.sensitivity,
         certified: r.certified === 1,
         rowCount: r.rowCount,
         sizeBytes: r.sizeBytes,
@@ -112,9 +112,12 @@ export async function PATCH(req: NextRequest) {
       id: string;
       displayName?: string;
       description?: string;
-      sensitivity?: "public" | "internal" | "confidential" | "restricted";
       certified?: boolean;
       owner?: string;
+      /** 表级别名：这张表的其他叫法（保义），JSON string[] */
+      aliases?: string[];
+      /** 表级关键词：检索线索（不保义），JSON string[] */
+      keywords?: string[];
     }>(req);
     if (!body.id) return fail(400, "缺少 id");
     await db
@@ -122,9 +125,10 @@ export async function PATCH(req: NextRequest) {
       .set({
         ...(body.displayName !== undefined ? { displayName: body.displayName } : {}),
         ...(body.description !== undefined ? { description: body.description } : {}),
-        ...(body.sensitivity !== undefined ? { sensitivity: body.sensitivity } : {}),
         ...(body.certified !== undefined ? { certified: body.certified ? 1 : 0 } : {}),
         ...(body.owner !== undefined ? { owner: body.owner } : {}),
+        ...(body.aliases !== undefined ? { aliases: toJson(cleanWords(body.aliases, MAX_ALIASES)) } : {}),
+        ...(body.keywords !== undefined ? { keywords: toJson(cleanWords(body.keywords, MAX_KEYWORDS)) } : {}),
       })
       .where(eq(objects.id, body.id));
     return Response.json({ ok: true, by: user.name });

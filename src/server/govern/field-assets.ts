@@ -14,7 +14,8 @@
  *     所有读取方统一走本文件的 `tableDomains()`。
  */
 import { db } from "@/server/db";
-import { columns, fieldTags } from "@/server/db/schema";
+import { fieldTags } from "@/server/db/schema";
+import { loadColumnsOfObjects } from "@/server/fields/read";
 import { and, eq } from "drizzle-orm";
 import { parseJson } from "@/lib/utils";
 
@@ -112,7 +113,7 @@ export function keywordSpread(rows: { keywords: string[] }[], kw: string): numbe
 
 /** 读取整张表的字段资产（含解析后的数组），供派生与校验复用 */
 export async function loadTableFieldAssets(objectId: string) {
-  const rows = await db.select().from(columns).where(eq(columns.objectId, objectId)).orderBy(columns.position);
+  const rows = await loadColumnsOfObjects([objectId]);
   return rows.map((c) => ({
     id: c.id,
     name: c.name,
@@ -142,7 +143,7 @@ export async function domainSummaryForMany(objectIds: string[]): Promise<Map<str
   const list = await loadFieldTags();
   const tagMap = new Map(list.map((t) => [t.key, t]));
   for (const id of objectIds) {
-    const rows = await db.select().from(columns).where(and(eq(columns.objectId, id), eq(columns.enabled, 1)));
+    const rows = (await loadColumnsOfObjects([id])).filter((c) => c.enabled === 1);
     out.set(
       id,
       tableDomains(

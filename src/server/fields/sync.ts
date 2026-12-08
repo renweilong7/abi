@@ -1,15 +1,16 @@
 /**
- * 扫描时把 `columns` 同步到统一字段实体（`fields` + `native_fields`）
+ * 扫描时写入统一字段实体（`fields` + `native_fields`）
  *
- * 为什么需要同步而不是替换：
+ * 为什么需要稳定的 id 而不是每次重建：
  *   派生字段（指标）的输入引用的是 `fields.id`。扫描是幂等的、会反复执行，
  *   所以原生字段必须**稳定复用同一个 field id**，否则每次扫描后所有指标的输入都会失效。
  *
- * 约定：原生字段的 field id 由列 id 推导（`col_xxx` → `fld_xxx`），天然稳定。
+ * 约定：原生字段的 field id 由列 id 推导（`xxx` → `fld_xxx`），天然稳定。
+ * 列 id 是扫描期生成的裸 UUID，本函数是它的唯一生产者与持有者。
  */
 import { eq, and } from "drizzle-orm";
 import { db } from "@/server/db";
-import { fields, nativeFields, derivedFields, columns } from "@/server/db/schema";
+import { fields, nativeFields, derivedFields } from "@/server/db/schema";
 import { normalizeRole, normalizeDataType } from "./store";
 
 export type ColumnValues = {
@@ -40,6 +41,14 @@ export async function upsertNativeField(objectId: string, columnId: string, valu
   const fieldId = fieldIdOfColumn(columnId);
   const [existing] = await db.select().from(fields).where(eq(fields.id, fieldId));
   if (existing) {
+    /**
+     * 已存在的字段：只刷新**物理事实**，人工维护的治理属性
+     * （中文名 / 注释 / 敏感级 / 别名 / 关键词 / 标签）一律不动。
+     *
+     * 别名 / 关键词 / 标签完全不在本函数的写入范围内：它们只能由治理 UI 写，
+     * 扫描无权覆盖。此前这里曾从 `columns` 回填这三项，那是在迁移过渡期为了让
+     * 两套存储对齐；`columns` 已删除后不再需要，也不应再引入第二个写入源。
+     */
     await db
       .update(fields)
       .set({
@@ -122,28 +131,6 @@ export async function referencedBy(fieldId: string): Promise<string[]> {
     if (inputs.some((i) => i.fieldId === fieldId)) out.push(r.fieldId);
   }
   return out;
-}
-
-/** 把已有 columns 全量同步一次（启动或手动修复用） */
-export async function syncAllNativeFields(): Promise<number> {
-  const rows = await db.select().from(columns);
-  let n = 0;
-  for (const c of rows) {
-    await upsertNativeField(c.objectId, c.id, {
-      name: c.name,
-      position: c.position,
-      dataType: c.dataType,
-      semanticType: c.semanticType,
-      role: c.role,
-      comment: c.comment,
-      displayName: c.displayName,
-      classification: c.classification,
-      isPk: c.isPk,
-      isNullable: c.isNullable,
-    });
-    n++;
-  }
-  return n;
 }
 
 export { and, eq };

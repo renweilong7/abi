@@ -24,6 +24,10 @@ const COLUMNS: { table: string; column: string; ddl: string }[] = [
   { table: "objects", column: "grain", ddl: "ALTER TABLE objects ADD COLUMN grain TEXT NOT NULL DEFAULT '[]'" },
   // 粒度补充说明：自然语言，解释粒度键之外的口径（如「每天只保留首条」）
   { table: "objects", column: "grain_note", ddl: "ALTER TABLE objects ADD COLUMN grain_note TEXT NOT NULL DEFAULT ''" },
+  // 表级别的别名 / 关键词：与 fields.aliases / fields.keywords 同一个概念，作用在表上。
+  // 加这两个字段是为了让 semantic_terms（同义词表）整体下线——「表有多个叫法」不再是独立实体。
+  { table: "objects", column: "aliases", ddl: "ALTER TABLE objects ADD COLUMN aliases TEXT NOT NULL DEFAULT '[]'" },
+  { table: "objects", column: "keywords", ddl: "ALTER TABLE objects ADD COLUMN keywords TEXT NOT NULL DEFAULT '[]'" },
   { table: "messages", column: "seq", ddl: "ALTER TABLE messages ADD COLUMN seq INTEGER NOT NULL DEFAULT 0" },
   // 澄清 checkpoint：独立于 conversations.context，避免被成功轮的 bumpConversation 覆盖
   { table: "conversations", column: "clarify_checkpoint", ddl: "ALTER TABLE conversations ADD COLUMN clarify_checkpoint TEXT NOT NULL DEFAULT ''" },
@@ -76,21 +80,48 @@ const COLUMNS: { table: string; column: string; ddl: string }[] = [
  * 幂等：只更新仍然存在的旧值。
  */
 async function migrateSemanticTypes(): Promise<number> {
+  /**
+   * `columns` 已在下一次迁移中被删除（见 `dropColumnsTable`）。
+   * 老库首次升级时它还在，这里仍需要归一；升级完成后这段会因表不存在而跳过。
+   */
+  const colsExist = await client.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='columns'");
+  if (colsExist.rows.length === 0) {
+    // 表已删：只剩 fields 侧的归一，保持 role 取值统一
+    const only = await client.execute("UPDATE fields SET role = 'measure' WHERE role = 'metric'");
+    return Number(only.rowsAffected ?? 0);
+  }
   // 语义类型枚举去掉了「维度」：旧的 dimension 归一为「文本」
   const r = await client.execute("UPDATE columns SET semantic_type = 'text' WHERE semantic_type = 'dimension'");
-  // 业务角色初值：数值型 → 指标，其余有意义的类型 → 维度，未知 → 未归类
+  /**
+   * `columns.role` 的历史写法统一为 `measure`。
+   *
+   * 旧版这里写的是 `role = 'metric'`——那是 `role` 的旧取值，含义是「这一列可被聚合」，
+   * 与「指标（派生字段）」完全是两回事（见 docs/field-entity-design.md §4 的术语表）。
+   * 统一字段实体后 `fields.role` 走 `normalizeRole()` 归一为 `measure`，
+   * 而这条 SQL 仍在往 `columns` 里写 `metric`，于是每次启动迁移都**重新制造**两表分叉
+   * （实测 713 列 `columns.role='metric'` 而 `fields.role='measure'`）。
+   */
   const r2 = await client.execute(
-    "UPDATE columns SET role = 'metric' WHERE role = 'none' AND semantic_type = 'measure'",
+    "UPDATE columns SET role = 'measure' WHERE role IN ('none', 'metric') AND semantic_type = 'measure'",
   );
   const r3 = await client.execute(
     "UPDATE columns SET role = 'dimension' WHERE role = 'none' AND semantic_type IN ('time', 'id', 'text', 'boolean')",
   );
-  return Number(r.rowsAffected ?? 0) + Number(r2.rowsAffected ?? 0) + Number(r3.rowsAffected ?? 0);
+  /** 统一字段实体：`fields.role` 也归一，保持两表同口径（历史行可能残留 metric） */
+  const r4 = await client.execute("UPDATE fields SET role = 'measure' WHERE role = 'metric'");
+  return Number(r.rowsAffected ?? 0) + Number(r2.rowsAffected ?? 0) + Number(r3.rowsAffected ?? 0) + Number(r4.rowsAffected ?? 0);
 }
 
 export async function migrate(): Promise<string[]> {
   const applied: string[] = [];
+  /**
+   * 已下线的表不在补列之列：它们的 DDL 只为「老库升级」保留，
+   * 但表一旦被 `dropColumnsTable()` / `dropGlossaryTable()` 删掉，再跑 ALTER 就会报
+   * `no such table`。用一个集合显式声明，避免每加一张删除表都要改这里。
+   */
+  const DROPPED_TABLES = new Set(["columns", "glossary", "metrics", "semantic_terms", "quality_rules", "quality_results"]);
   for (const c of COLUMNS) {
+    if (DROPPED_TABLES.has(c.table)) continue;
     const info = await client.execute(`PRAGMA table_info(${c.table})`);
     const has = info.rows.some((r) => String(r.name) === c.column);
     if (!has) {
@@ -133,6 +164,49 @@ export async function migrate(): Promise<string[]> {
 
   const droppedDomain = await dropObjectsDomain();
   if (droppedDomain) applied.push(`objects.domain(已删除：业务域改由列标签推导，丢弃 ${droppedDomain} 行历史值)`);
+
+  const droppedSens = await dropObjectsSensitivity();
+  if (droppedSens) applied.push(`objects.sensitivity(已删除：无工具消费且为派生值，丢弃 ${droppedSens} 行历史值)`);
+
+  const droppedGlossary = await dropGlossaryTable();
+  if (droppedGlossary !== null) applied.push(`glossary(表已删除：术语链路下线，丢弃 ${droppedGlossary} 行)`);
+
+  /**
+   * 最后一步：删除 `columns`（上一代字段存储）。
+   * 必须排在所有依赖它的迁移之后——`migrateSemanticTypes()` 仍会写 `columns.role`。
+   */
+  const droppedColumns = await dropColumnsTable();
+  if (droppedColumns !== null) applied.push(`columns(表已删除：字段实体统一到 fields + native_fields，丢弃 ${droppedColumns} 行)`);
+
+  /**
+   * 删除旧指标表：指标的唯一形态是派生字段。
+   * 旧记录无法自动转换（自由文本表达式），需在指标中心按「输入 + 公式」重建。
+   */
+  const droppedTerms = await dropSemanticTermsTable();
+  if (droppedTerms.dropped) {
+    applied.push(
+      `semantic_terms(表已删除：同义词统一到表/字段的别名，${droppedTerms.moved} 条并入 objects.aliases，其余 ${droppedTerms.total - droppedTerms.moved} 条因目标已删而丢弃)`,
+    );
+  }
+
+  const droppedQuality = await dropQualityTables();
+  if (droppedQuality) {
+    applied.push(
+      `quality_rules / quality_results(表已删除：无任何工具消费，丢弃 ${droppedQuality.rules} 条规则、${droppedQuality.results} 条结果)`,
+    );
+  }
+
+  const purged = await purgeOrphanObjects();
+  if (purged) {
+    applied.push(
+      `孤儿数据清理(所属数据源已删)：表 ${purged.tables} 张 / 关联 ${purged.relations} 条 / 语义记录 ${purged.semanticTables} 条`,
+    );
+  }
+
+  const droppedMetrics = await dropMetricsTable();
+  if (droppedMetrics.dropped) {
+    applied.push(`metrics(表已删除：指标统一为派生字段，丢弃 ${droppedMetrics.rows} 条旧记录，需人工重建)`);
+  }
 
   // 角色权限对齐当前 PERMISSIONS：清掉已下线功能的废键，补给内置角色该有的新权限
   const rolesReconciled = await reconcileRolePermissions();
@@ -180,6 +254,318 @@ async function dropObjectsDomain(): Promise<number> {
   return rows;
 }
 
+/**
+ * 删除 `glossary` 表（已下线的术语链路）。
+ *
+ * 为什么删：该表**无任何读取方**——`search_assets` / `browse_catalog` / API 路由 / 前端
+ * 都不读它，权限键 `glossary:*` 也已下线（`test-permissions.ts` 在守护这一点）。
+ * 它只剩下 schema 定义、DDL 建表和 seed 插入 4 条数据，属于「写了没人看」的死链路。
+ * 术语的职责已收窄到：计算口径归派生字段（`derived_fields`）、业务叫法归
+ * `semantic_terms`（同义词）、字段说明归 `columns.comment`，不需要第四份术语存储。
+ *
+ * 幂等：表已不存在时返回 null（不参与「这次迁移改了什么」的播报）。
+ */
+async function dropGlossaryTable(): Promise<number | null> {
+  const exists = await client.execute(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'glossary'",
+  );
+  if (exists.rows.length === 0) return null;
+  const counted = await client.execute("SELECT count(*) AS n FROM glossary");
+  const rows = Number(counted.rows[0]?.n ?? 0);
+  await client.execute("DROP TABLE glossary");
+  return rows;
+}
+
+async function dropColumnsTable(): Promise<number | null> {
+  const exists = await client.execute(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'columns'",
+  );
+  if (exists.rows.length === 0) return null;
+
+  /**
+   * 删表前先把 `columns` 里**仍是权威来源**的治理属性搬到 `fields`。
+   *
+   * 为什么必须先搬：`fields` 是按需创建的（第一次扫描 / 字段配置时），
+   * 而 `columns` 一直由扫描全量维护。若某张表的字段实体还没建，
+   * 直接删表会让这张表的治理数据（中文名 / 别名 / 标签 / 敏感级）彻底丢失。
+   * 搬的规则与 `sync.ts` 一致：`fields` 侧为空才采用 `columns` 的值，绝不覆盖已有的人工结果。
+   */
+  const colRows = await client.execute("SELECT * FROM columns");
+  const fieldRows = await client.execute("SELECT id, display_name, comment, aliases, keywords, tags, classification FROM fields");
+  const byId = new Map(fieldRows.rows.map((r) => [String(r.id), r]));
+
+  let backfilled = 0;
+  for (const c of colRows.rows) {
+    const columnId = String(c.id);
+    const fieldId = `fld_${columnId.replace(/^col_/, "")}`;
+    const f = byId.get(fieldId);
+    if (!f) continue;
+
+    const patch: Record<string, string> = {};
+    const empty = (v: unknown) => !v || v === "[]" || v === "{}";
+    if (empty(f.display_name) && c.display_name) patch.display_name = String(c.display_name);
+    if (empty(f.comment) && c.comment) patch.comment = String(c.comment);
+    if (empty(f.aliases) && !empty(c.aliases)) patch.aliases = String(c.aliases);
+    if (empty(f.keywords) && !empty(c.keywords)) patch.keywords = String(c.keywords);
+    if (empty(f.tags) && !empty(c.tags)) patch.tags = String(c.tags);
+    if ((f.classification === "none" || !f.classification) && c.classification && c.classification !== "none") {
+      patch.classification = String(c.classification);
+    }
+    if (Object.keys(patch).length === 0) continue;
+
+    const sets = Object.keys(patch).map((k) => `${k} = ?`).join(", ");
+    await client.execute({ sql: `UPDATE fields SET ${sets} WHERE id = ?`, args: [...Object.values(patch), fieldId] });
+    backfilled++;
+  }
+
+  const counted = await client.execute("SELECT count(*) AS n FROM columns");
+  const rows = Number(counted.rows[0]?.n ?? 0);
+  await client.execute("DROP INDEX IF EXISTS columns_uq");
+  await client.execute("DROP TABLE columns");
+  return rows;
+}
+
+/**
+ * 删除 `metrics` 表（旧的指标模型）。
+ *
+ * 为什么删：指标的唯一形态是「派生字段」（`fields.kind = "derived"` + `derived_fields`），
+ * 设计依据 docs/field-entity-design.md。旧表是另一套实现（度量列 + 聚合方式 + 自由文本表达式），
+ * 与派生字段并存导致「同一个指标有两种存法」，模型和人都不知道该信哪个。
+ *
+ * 与派生字段的关键差别（也解释了为什么不能简单数据搬运）：
+ *   - 旧模型：`agg` 让用户手选 8 种聚合，`expression` 是**自由文本**，无法解析、无法校验
+ *   - 新模型：`formula` 是结构化表达式树，能类型推导、循环检测、编译成 SQL
+ * 因此旧记录**无法自动转换**，只能在指标中心按「输入 + 公式」重建。
+ *
+ * 幂等：表已不存在时返回 null。
+ */
+async function dropMetricsTable(): Promise<{ dropped: boolean; rows: number }> {
+  const exists = await client.execute(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'metrics'",
+  );
+  if (exists.rows.length === 0) return { dropped: false, rows: 0 };
+  const counted = await client.execute("SELECT count(*) AS n FROM metrics");
+  const rows = Number(counted.rows[0]?.n ?? 0);
+  await client.execute("DROP TABLE metrics");
+  return { dropped: true, rows };
+}
+
+/**
+ * 删除 `semantic_terms` 表（同义词表）。
+ *
+ * 为什么删：它表达的是「same thing, another name」，而这正是字段/表的 `aliases` 的职责。
+ * 同一个概念却有两套存储、两套 UI、两条审核路径：
+ *   - `semantic_terms`：独立的表 + 配置页的「同义词」卡片 + add_term/delete_term 接口
+ *   - `objects.aliases` / `fields.aliases`：治理资产自身的属性，随资产一起维护
+ * 结果是治理人员要在两处填同一件事，而检索侧还要维护两个来源。
+ *
+ * 迁移处理：表级同义词（`targetType = "table"`）先并入 `objects.aliases`；
+ * 列/指标同义词由 `fields.aliases` 承载，无需搬（字段本来就允许填别名）。
+ * 仅当目标表/字段**仍然存在**时才搬，指向已删数据源的脏记录直接丢弃。
+ *
+ * 幂等：表已不存在时返回 null。
+ */
+async function dropSemanticTermsTable(): Promise<{ dropped: boolean; moved: number; total: number }> {
+  const exists = await client.execute(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'semantic_terms'",
+  );
+  if (exists.rows.length === 0) return { dropped: false, moved: 0, total: 0 };
+
+  const terms = await client.execute("SELECT term, target_type, target_ref, datasource_id FROM semantic_terms");
+  let moved = 0;
+
+  // ① 表级同义词 → objects.aliases
+  for (const t of terms.rows) {
+    if (String(t.target_type) !== "table") continue;
+    const objId = String(t.target_ref);
+    const term = String(t.term);
+    const [o] = await client
+      .execute({ sql: "SELECT aliases FROM objects WHERE id = ?", args: [objId] })
+      .then((r) => r.rows as { aliases?: string }[]);
+    if (!o) continue; // 目标表已不存在（指向已删数据源）→ 丢弃
+    let cur: string[] = [];
+    try {
+      cur = JSON.parse(String(o.aliases ?? "[]")) as string[];
+    } catch {
+      cur = [];
+    }
+    if (cur.includes(term)) continue;
+    await client.execute({
+      sql: "UPDATE objects SET aliases = ? WHERE id = ?",
+      args: [JSON.stringify([...cur, term]), objId],
+    });
+    moved++;
+  }
+
+  await client.execute("DROP INDEX IF EXISTS st_term_idx");
+  await client.execute("DROP TABLE semantic_terms");
+  return { dropped: true, moved, total: terms.rows.length };
+}
+
+/**
+ * 删除质量规则相关的两张表（`quality_rules` / `quality_results`）。
+ *
+ * 移除理由（面向工具的设计原则）：**这块资产没有任何工具消费它**。
+ * 规则能配、能跑、能看结果，但 `search_assets` / `browse_catalog` / `get_table_detail` /
+ * `execute_sql` 都不读它——它既不参与召回，也不干预执行，只活在控制台的展示页里。
+ * 换句话说：治理人员填了它，Agent 完全看不到；它没有改变任何一次问数的结果。
+ *
+ * 这与「保留但暂未接入」不同：
+ *   - 真要接入（让模型知道「这张表有失败的质量规则」），前提是先有规则数据与稳定的执行链路；
+ *   - 而它的关联方式是 `tableName` 字符串匹配（不是 `objectId`），表改名即静默失联，
+ *     在这个基础上做接入只会把不可靠的数据喂给模型。
+ * 因此先移除，等真有接入计划时再按 `objectId` 重新设计。
+ *
+ * 幂等：两张表都不存在时返回 null。
+ */
+async function dropQualityTables(): Promise<{ rules: number; results: number } | null> {
+  const exists = async (name: string) => {
+    const r = await client.execute({ sql: "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", args: [name] });
+    return r.rows.length > 0;
+  };
+  const hasRules = await exists("quality_rules");
+  const hasResults = await exists("quality_results");
+  if (!hasRules && !hasResults) return null;
+
+  const count = async (name: string) => {
+    if (!(await exists(name))) return 0;
+    const r = await client.execute(`SELECT count(*) AS n FROM ${name}`);
+    return Number(r.rows[0]?.n ?? 0);
+  };
+  const rules = await count("quality_rules");
+  const results = await count("quality_results");
+
+  await client.execute("DROP INDEX IF EXISTS qr_rule_idx");
+  await client.execute("DROP TABLE IF EXISTS quality_results");
+  await client.execute("DROP TABLE IF EXISTS quality_rules");
+  return { rules, results };
+}
+
+/**
+ * 清理「所属数据源已被删除」的孤儿数据。
+ *
+ * 成因：`/api/datasources` 的 DELETE 早期只删了 `datasources` 与 `datasource_grants`，
+ * 没有级联 `objects`（数据库层也没有外键约束兜底），而删除确认框当时写的是
+ * 「已扫描的表与授权会一并移除」——承诺与实现不一致。级联逻辑已补上，
+ * 这里清理此前遗留的：孤儿表 → 孤儿字段 → 孤儿关联 / 语义表记录。
+ *
+ * 判定标准：`objects.datasource_id` 在 `datasources` 里找不到对应行。
+ * 这些表此后任何工具都访问不到（连不上、不可检索），属于纯死数据。
+ *
+ * 幂等：没有孤儿时不做任何写入。
+ */
+async function purgeOrphanObjects(): Promise<{ tables: number; relations: number; semanticTables: number } | null> {
+  const orphan = await client.execute(
+    "SELECT id FROM objects WHERE datasource_id NOT IN (SELECT id FROM datasources)",
+  );
+  const tableIds = orphan.rows.map((r) => String(r.id));
+  if (tableIds.length === 0) return null;
+
+  const placeholders = tableIds.map(() => "?").join(",");
+
+  // ① 关联关系：任一端指向孤儿表
+  const relCount = await client.execute({
+    sql: `SELECT count(*) AS n FROM semantic_relations
+          WHERE left_table_id IN (${placeholders}) OR right_table_id IN (${placeholders})`,
+    args: [...tableIds, ...tableIds],
+  });
+  await client.execute({
+    sql: `DELETE FROM semantic_relations
+          WHERE left_table_id IN (${placeholders}) OR right_table_id IN (${placeholders})`,
+    args: [...tableIds, ...tableIds],
+  });
+
+  // ② 「纳入问数」记录
+  const semCount = await client.execute({
+    sql: `SELECT count(*) AS n FROM semantic_tables WHERE object_id IN (${placeholders})`,
+    args: tableIds,
+  });
+  await client.execute({
+    sql: `DELETE FROM semantic_tables WHERE object_id IN (${placeholders})`,
+    args: tableIds,
+  });
+
+  // ③ 字段实体：被指标引用的保留并停用，其余删除
+  const fieldRows = await client.execute({
+    sql: `SELECT id FROM fields WHERE object_id IN (${placeholders})`,
+    args: tableIds,
+  });
+  const fieldIds = fieldRows.rows.map((r) => String(r.id));
+  if (fieldIds.length > 0) {
+    const dRows = await client.execute("SELECT inputs FROM derived_fields");
+    const referenced = new Set<string>();
+    for (const d of dRows.rows) {
+      try {
+        for (const inp of JSON.parse(String(d.inputs ?? "[]")) as { fieldId?: string }[]) {
+          if (inp.fieldId) referenced.add(inp.fieldId);
+        }
+      } catch {
+        // 坏数据忽略
+      }
+    }
+    const keep = fieldIds.filter((fid) => referenced.has(fid));
+    const removable = fieldIds.filter((fid) => !referenced.has(fid));
+    const ph = (n: number) => new Array(n).fill("?").join(",");
+    if (keep.length) {
+      await client.execute({ sql: `UPDATE fields SET enabled = 0 WHERE id IN (${ph(keep.length)})`, args: keep });
+    }
+    if (removable.length) {
+      await client.execute({ sql: `DELETE FROM native_fields WHERE field_id IN (${ph(removable.length)})`, args: removable });
+      await client.execute({ sql: `DELETE FROM fields WHERE id IN (${ph(removable.length)})`, args: removable });
+    }
+  }
+
+  // ④ 孤儿表本身
+  await client.execute({ sql: `DELETE FROM objects WHERE id IN (${placeholders})`, args: tableIds });
+
+  return {
+    tables: tableIds.length,
+    relations: Number(relCount.rows[0]?.n ?? 0),
+    semanticTables: Number(semCount.rows[0]?.n ?? 0),
+  };
+}
+
+/**
+ * 删除 `objects.sensitivity`（表级敏感级别）。
+ *
+ * 移除理由（面向工具 + 概念不重复）：
+ *   ① **没有任何工具读它**：`get_table_detail` / `search_assets` / `execute_sql` 都不返回它，
+ *      真正的脱敏与权限判定只看列的 `fields.classification`。
+ *   ② 它是**派生值**：`deriveTableSensitivity()` 把「表内列的 classification」压成 4 档，
+ *      而该函数三个分支只可能产出 `internal` / `confidential`——`public` 与 `restricted`
+ *      从未出现过（实测 574 张表：confidential 135 / internal 439）。
+ *      留一个既不全、又没人读的派生字段，只会让人误以为表级敏感级是权威口径。
+ *
+ * 需要表级敏感信息时，从 `fields.classification` 实时推导即可（与业务域同一模式）。
+ *
+ * 幂等：列已不存在时返回 0。
+ */
+async function dropObjectsSensitivity(): Promise<number> {
+  const info = await client.execute("PRAGMA table_info(objects)");
+  if (!info.rows.some((r) => String(r.name) === "sensitivity")) return 0;
+
+  const counted = await client.execute("SELECT count(*) AS n FROM objects WHERE sensitivity != 'internal'");
+  const rows = Number(counted.rows[0]?.n ?? 0);
+
+  const version = await client.execute("SELECT sqlite_version() AS v");
+  const [major, minor] = String(version.rows[0]?.v ?? "0.0").split(".").map(Number);
+  const supportsDrop = major > 3 || (major === 3 && minor >= 35);
+
+  if (supportsDrop) {
+    await client.execute("ALTER TABLE objects DROP COLUMN sensitivity");
+  } else {
+    // 老引擎兜底：重建表并拷贝其余列
+    const keep = info.rows.map((r) => String(r.name)).filter((n) => n !== "sensitivity");
+    const cols = keep.join(", ");
+    await client.execute("ALTER TABLE objects RENAME TO objects_old");
+    await client.execute(OBJECTS_DDL_WITHOUT_DOMAIN);
+    await client.execute(`INSERT INTO objects (${cols}) SELECT ${cols} FROM objects_old`);
+    await client.execute("DROP TABLE objects_old");
+    await client.execute("CREATE UNIQUE INDEX IF NOT EXISTS objects_uq ON objects(datasource_id, schema_name, name)");
+  }
+  return rows;
+}
+
 /** 老引擎兜底用的 objects 建表语句（与 ddl.ts 保持一致，不含 domain） */
 const OBJECTS_DDL_WITHOUT_DOMAIN = `CREATE TABLE objects (
   id TEXT PRIMARY KEY,
@@ -192,7 +578,6 @@ const OBJECTS_DDL_WITHOUT_DOMAIN = `CREATE TABLE objects (
   description TEXT NOT NULL DEFAULT '',
   row_count REAL,
   size_bytes REAL,
-  sensitivity TEXT NOT NULL DEFAULT 'internal',
   owner TEXT NOT NULL DEFAULT '',
   certified INTEGER NOT NULL DEFAULT 0,
   popularity INTEGER NOT NULL DEFAULT 0,

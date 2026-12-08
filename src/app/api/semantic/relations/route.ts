@@ -1,6 +1,7 @@
 import { NextRequest } from "next/server";
 import { db } from "@/server/db";
-import { semanticRelations, objects, semanticTables, columns } from "@/server/db/schema";
+import { semanticRelations, objects, semanticTables } from "@/server/db/schema";
+import { loadColumnsOfObjects } from "@/server/fields/read";
 import { and, eq, or, inArray } from "drizzle-orm";
 import { requireUser, requirePermission, can } from "@/server/auth";
 import { handle, json, fail } from "@/server/http";
@@ -147,10 +148,7 @@ export async function POST(req: NextRequest) {
       if (left.datasourceId !== right.datasourceId) return fail(400, "暂不支持跨数据源关联，请在同一数据源内配置");
 
       // 每一列都必须真实存在于对应表
-      const colRows = await db
-        .select()
-        .from(columns)
-        .where(inArray(columns.objectId, [leftTableId, rightTableId]));
+      const colRows = await loadColumnsOfObjects([leftTableId, rightTableId]);
       const leftNames = new Set(colRows.filter((c) => c.objectId === leftTableId).map((c) => c.name));
       const rightNames = new Set(colRows.filter((c) => c.objectId === rightTableId).map((c) => c.name));
       const missingLeft = leftCols.filter((c) => !leftNames.has(c));
@@ -277,10 +275,7 @@ export async function POST(req: NextRequest) {
       if (displayColumns.length === 0) return fail(400, "请至少选择一个要自动带出的展示列");
 
       // 展示列必须真实存在**且已启用**（引擎会把它们直接拼进宽表）
-      const rightCols = await db
-        .select({ name: columns.name, enabled: columns.enabled })
-        .from(columns)
-        .where(eq(columns.objectId, cur.rightTableId));
+      const rightCols = await loadColumnsOfObjects([cur.rightTableId]);
       const enabled = new Set(rightCols.filter((c) => c.enabled === 1).map((c) => c.name));
       const missing = displayColumns.filter((c) => !enabled.has(c));
       if (missing.length) return fail(400, `右表没有这些可用列：${missing.join("、")}`);
@@ -335,10 +330,7 @@ export async function POST(req: NextRequest) {
       if (body.description !== undefined) patch.description = body.description;
       if (body.conditions !== undefined) {
         // 条件里引用的列必须真实存在于两端
-        const colRows = await db
-          .select()
-          .from(columns)
-          .where(inArray(columns.objectId, [cur.leftTableId, cur.rightTableId]));
+        const colRows = await loadColumnsOfObjects([cur.leftTableId, cur.rightTableId]);
         const condError = validateConditions(body.conditions, {
           LEFT: new Set(colRows.filter((c) => c.objectId === cur.leftTableId).map((c) => c.name)),
           RIGHT: new Set(colRows.filter((c) => c.objectId === cur.rightTableId).map((c) => c.name)),
@@ -405,7 +397,7 @@ export async function POST(req: NextRequest) {
       if (!obj) return fail(404, "表不存在");
 
       const [mine, peers, semTables, existing] = await Promise.all([
-        db.select().from(columns).where(eq(columns.objectId, obj.id)),
+        loadColumnsOfObjects([obj.id]),
         db.select().from(objects).where(and(eq(objects.datasourceId, obj.datasourceId), eq(objects.missing, 0))),
         db.select().from(semanticTables).where(eq(semanticTables.datasourceId, obj.datasourceId)),
         db.select().from(semanticRelations).where(
@@ -413,9 +405,7 @@ export async function POST(req: NextRequest) {
         ),
       ]);
       const peerIds = peers.filter((p) => p.id !== obj.id).map((p) => p.id);
-      const peerCols = peerIds.length
-        ? await db.select().from(columns).where(inArray(columns.objectId, peerIds))
-        : [];
+      const peerCols = await loadColumnsOfObjects(peerIds);
       const recallOn = new Set(semTables.filter((s) => s.enabled === 1).map((s) => s.objectId));
       const taken = new Set(
         existing.flatMap((r) => [

@@ -36,23 +36,15 @@ type Table = {
   comment: string;
   description: string;
   domain: string;
-  sensitivity: string;
   certified: boolean;
   rowCount: number | null;
   timeDimension: string;
   columnCount: number;
   sensitiveColumns: number;
-  qualityRules: number;
   metricCount: number;
   inSemanticLayer: boolean;
 };
 
-const SENS: Record<string, { label: string; tone: "slate" | "blue" | "amber" | "red" }> = {
-  public: { label: "公开", tone: "blue" },
-  internal: { label: "内部", tone: "slate" },
-  confidential: { label: "机密", tone: "amber" },
-  restricted: { label: "受限", tone: "red" },
-};
 
 export function DatasourceDetail({
   datasource,
@@ -315,7 +307,6 @@ export function DatasourceDetail({
                 </thead>
                 <tbody>
                   {filtered.map((t) => {
-                    const sen = SENS[t.sensitivity] ?? SENS.internal;
                     return (
                       <tr key={t.id}>
                         <td>
@@ -349,17 +340,10 @@ export function DatasourceDetail({
                         <td>
                           <div className="flex flex-wrap items-center gap-1">
                             {t.certified && <span className="badge-amber">已认证</span>}
-                            <Badge tone={sen.tone}>{sen.label}</Badge>
                             {t.metricCount > 0 && (
                               <span className="badge-blue" title="关联指标">
                                 <Ruler className="h-3 w-3" />
                                 {t.metricCount}
-                              </span>
-                            )}
-                            {t.qualityRules > 0 && (
-                              <span className="badge-green" title="质量规则">
-                                <ShieldCheck className="h-3 w-3" />
-                                {t.qualityRules}
                               </span>
                             )}
                             <Link
@@ -393,5 +377,5 @@ export function DatasourceDetail({
 
 /** 是否已配置过元数据（用于「待配置」提示与库层级完成度） */
 function isConfigured(t: Table): boolean {
-  return Boolean(t.displayName || t.description || t.domain || t.timeDimension || t.certified || t.qualityRules || t.metricCount || t.inSemanticLayer);
+  return Boolean(t.displayName || t.description || t.domain || t.timeDimension || t.certified || t.metricCount || t.inSemanticLayer);
 }

@@ -9,7 +9,7 @@
  */
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import { db } from "@/server/db";
-import { columns, fields, nativeFields, derivedFields, metrics } from "@/server/db/schema";
+import { fields, nativeFields, derivedFields } from "@/server/db/schema";
 import {
   compileFormula,
   inferType,
@@ -456,52 +456,6 @@ function compileNested(
   );
 }
 
-/* ------------------------------------------------------------------ 迁移：旧 columns/metrics → 新字段 */
-
-/**
- * 幂等迁移：把 `columns` 里的原生列搬进 `fields` + `native_fields`。
- * 已迁移过的（同 objectId + key）会跳过。
- */
-export async function migrateNativeColumns(): Promise<number> {
-  const colRows = await db.select().from(columns);
-  if (colRows.length === 0) return 0;
-  const existing = await db.select({ id: fields.id, objectId: fields.objectId, key: fields.key }).from(fields);
-  const have = new Set(existing.map((e) => `${e.objectId}::${e.key}`));
-  let moved = 0;
-  for (const c of colRows) {
-    if (have.has(`${c.objectId}::${c.name}`)) continue;
-    const id = `fld_${c.id.replace(/^col_/, "")}`;
-    await db.insert(fields).values({
-      id,
-      objectId: c.objectId,
-      key: c.name,
-      kind: "native",
-      displayName: c.displayName,
-      comment: c.comment,
-      position: c.position,
-      dataType: normalizeDataType(c.dataType),
-      semanticType: c.semanticType,
-      // role 的 "metric" 统一改名为 "measure"
-      role: normalizeRole(c.role),
-      enabled: c.enabled,
-      classification: c.classification,
-      aliases: c.aliases,
-      keywords: c.keywords,
-      tags: c.tags,
-    });
-    await db.insert(nativeFields).values({
-      fieldId: id,
-      name: c.name,
-      isPk: c.isPk,
-      isNullable: c.isNullable,
-      stats: c.stats,
-      syncedComment: "",
-    });
-    moved++;
-  }
-  return moved;
-}
-
 /** 数据库类型 → 字段的确定性类型 */
 export function normalizeDataType(raw: string): FieldType {
   const t = (raw || "").toLowerCase();
@@ -512,19 +466,6 @@ export function normalizeDataType(raw: string): FieldType {
   if (/percent/.test(t)) return "percentage";
   return "string";
 }
-
-/** 旧 metrics 表 → 派生字段（尽力而为：把表达式包成单节点公式） */
-export async function migrateLegacyMetrics(): Promise<{ migrated: number; skipped: string[] }> {
-  const rows = await db.select().from(metrics);
-  const skipped: string[] = [];
-  let migrated = 0;
-  for (const m of rows) {
-    // 旧表达式是自由文本，无法可靠转成结构化公式——只做登记，交由人工重建
-    skipped.push(`${m.code}（${m.name}）：旧表达式为自由文本，需在界面重建为结构化公式`);
-  }
-  return { migrated, skipped };
-}
-
 
 /** 递归收集给定字段里所有"派生"字段的 id（用于一次性加载） */
 async function resolveAllDerivedIds(ids: string[]): Promise<string[]> {
@@ -554,3 +495,36 @@ export async function findReferrers(fieldId: string): Promise<string[]> {
 }
 
 export { and, eq };
+
+/**
+ * 「每张表涉及多少个指标」。
+ *
+ * 指标不归属单张表（`objectId` 为 null），归属要由**输入的字段**反推，
+ * 跨表指标会在它涉及的**每一张表**上各计一次——这正是「这张表能支撑哪些计算」的含义。
+ *
+ * 只统计启用且未废弃的指标，口径与 `search_assets` 的 `metrics[]` 一致。
+ */
+export async function metricsCountByObject(): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  const derived = await loadAllDerivedFields();
+  const usable = derived.filter((f) => f.enabled && f.derived?.status !== "deprecated");
+  if (usable.length === 0) return out;
+
+  /** 字段 id → objectId（原生字段），一次查完，避免逐个指标递归 */
+  const natives = await db
+    .select({ id: fields.id, objectId: fields.objectId })
+    .from(fields)
+    .where(eq(fields.kind, "native"));
+  const objectOfField = new Map(natives.map((n) => [n.id, n.objectId]));
+
+  for (const f of usable) {
+    const seen = new Set<string>();
+    for (const inp of f.derived?.inputs ?? []) {
+      const oid = objectOfField.get(inp.fieldId);
+      if (!oid || seen.has(oid)) continue;
+      seen.add(oid);
+      out.set(oid, (out.get(oid) ?? 0) + 1);
+    }
+  }
+  return out;
+}
