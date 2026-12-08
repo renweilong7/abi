@@ -11,14 +11,19 @@ import { datasources, objects } from "@/server/db/schema";
 import { loadRecallEnabledIds } from "./access-scope";
 import { and, eq, inArray } from "drizzle-orm";
 import { tableAllowed } from "@/server/policy/access";
-import type { Dialect, SourceType } from "@/server/connectors";
-import type { ToolContext } from "./context";
+import type { Dialect } from "@/server/connectors";
+import { ToolError, type ToolContext } from "./context";
 
 export const listDatasourcesInput = z.object({
-  type: z
-    .enum(["clickhouse", "mysql", "postgresql", "sqlite"])
+  /**
+   * 按 SQL 方言过滤。**与输出里的 `dialect` 同一套取值**：
+   * 模型从一次调用里看到 `dialect: "postgres"`，下次想只看 PG 库就传 `"postgres"`，
+   * 不需要在「postgresql / postgres」两种写法之间换算。
+   */
+  dialect: z
+    .enum(["clickhouse", "mysql", "postgres", "sqlite"])
     .optional()
-    .describe("只看某种类型的数据源；省略则返回全部"),
+    .describe("只看某种 SQL 方言的数据源（postgres / mysql / clickhouse / sqlite）；省略则返回全部"),
 });
 
 export type ListDatasourcesInput = z.infer<typeof listDatasourcesInput>;
@@ -27,7 +32,15 @@ export type ListDatasourcesOutput = {
   datasources: {
     id: string;
     name: string;
-    type: SourceType;
+    /**
+     * **SQL 方言**，也是这个数据源的种类 —— 模型写 SQL 时直接按它选标识符引号：
+     *   postgres / sqlite → `"col"`；mysql / clickhouse → `` `col` ``
+     *
+     * 这里**没有** `type` 字段：`type`（postgresql）与 `dialect`（postgres）在四个数据源里
+     * 3 个完全相同、只有 PG 差一个字母，同时给出只是同一个信息的两份抄写。
+     * 对模型有用的是「写 SQL 用哪个方言」，所以只留这一个。
+     * 需要连接类型时，`dialect` 反推即可（postgres → postgresql）。
+     */
     dialect: Dialect;
     description: string;
     status: "ok" | "error" | "unknown";
@@ -51,8 +64,15 @@ export async function listDatasources(
   ctx: ToolContext,
 ): Promise<ListDatasourcesOutput> {
   const rows = await db.select().from(datasources);
-  const wanted = input.type
-    ? rows.filter((d) => d.type === input.type)
+  const wanted = input.dialect
+    ? rows.filter((d) => {
+        // 未知 type 在这里会抛错（见 dialectOf），而不是被静默当成某个方言
+        try {
+          return dialectOf(d.type) === input.dialect;
+        } catch {
+          return false;
+        }
+      })
     : rows;
   if (wanted.length === 0) return { datasources: [] };
 
@@ -102,7 +122,6 @@ export async function listDatasources(
     out.push({
       id: ds.id,
       name: ds.name,
-      type: ds.type as SourceType,
       dialect: dialectOf(ds.type),
       description: ds.description,
       status: (ds.status as "ok" | "error" | "unknown") ?? "unknown",
@@ -117,11 +136,23 @@ export async function listDatasources(
   };
 }
 
+/**
+ * 数据源类型 → SQL 方言。
+ *
+ * 未知类型**抛错**而不是兜底成 `sqlite`：静默兜底会让模型按 sqlite 的引号规则写 SQL
+ * （`"col"`），在 MySQL/ClickHouse 上直接报错，而且错误离真正的原因很远。
+ * 正常路径进不来——`datasources.type` 的写入端要求枚举；真到这里说明库里有脏数据，
+ * 应当暴露而不是猜。
+ */
 function dialectOf(type: string): Dialect {
   if (type === "clickhouse") return "clickhouse";
   if (type === "mysql") return "mysql";
   if (type === "postgresql") return "postgres";
-  return "sqlite";
+  if (type === "sqlite") return "sqlite";
+  throw new ToolError(`数据源类型 ${type} 不受支持`, "internal", [
+    "数据源配置里的 type 只允许 clickhouse / mysql / postgresql / sqlite",
+    "请联系管理员检查数据源配置",
+  ]);
 }
 
 export const listDatasourcesTool = {

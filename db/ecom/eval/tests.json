@@ -393,14 +393,14 @@
     },
     {
       "id": "T25",
-      "name": "list_datasources · 类型过滤与方言提示",
-      "why": "方言（postgres）决定模型怎么写标识符引号；过滤失效就会把其它类型的库也混进来。",
-      "call": { "tool": "list_datasources", "args": { "type": "postgresql" } },
+      "name": "list_datasources · 按方言过滤",
+      "why": "dialect 决定模型怎么写标识符引号（postgres→\"col\"，mysql→`col`）；过滤失效会把其它方言的库混进来。入参与出参用同一套 dialect 取值，模型看到什么就传什么。",
+      "call": { "tool": "list_datasources", "args": { "dialect": "postgres" } },
       "as": "admin",
       "expect": [
         { "kind": "value", "path": "datasources.length", "eq": 1 },
-        { "kind": "value", "path": "datasources[0].type", "eq": "postgresql" },
-        { "kind": "value", "path": "datasources[0].dialect", "eq": "postgres" }
+        { "kind": "value", "path": "datasources[0].dialect", "eq": "postgres" },
+        { "kind": "absent", "path": "datasources[0].type" }
       ]
     },
     {

@@ -154,8 +154,8 @@ Agent 需要在两种模态之间切换——这会增加 prompt 复杂度和误
 ```typescript
 // 无必选参数
 type ListDatasourcesInput = {
-  /** 可选：只看某种类型 */
-  type?: "clickhouse" | "mysql" | "postgresql" | "sqlite";
+  /** 可选：只看某种 SQL 方言。与输出里的 dialect 同一套取值 */
+  dialect?: "clickhouse" | "mysql" | "postgres" | "sqlite";
 };
 ```
 
@@ -166,7 +166,8 @@ type ListDatasourcesOutput = {
   datasources: {
     id: string;
     name: string;
-    type: SourceType;
+    /** SQL 方言，也是数据源种类。模型按它选标识符引号 */
+    dialect: "clickhouse" | "mysql" | "postgres" | "sqlite";
     description: string;
     status: "ok" | "error" | "unknown";
     /** 该用户在此数据源上有数据授权的表数量（不等于能问：还要看是否纳入问数） */
@@ -189,7 +190,7 @@ type ListDatasourcesOutput = {
     {
       "id": "ds_cd714fd6cc6a4a67bd8a",
       "name": "电商库(PostgreSQL)",
-      "type": "postgresql",
+      // 没有 type 字段：方言就是类型，见下文
       "dialect": "postgres",
       "description": "本地 abi_ecom_test：订单 / 明细 / 支付 / 退货 / 流量 / 库存，用于电商场景评测",
       "status": "ok",
@@ -204,6 +205,12 @@ type ListDatasourcesOutput = {
 
 **为什么只给一个「能问」口径**：早期还返回过 `semanticTableCount`，但它与 `askableTableCount` 赋的是同一个表达式、值恒等，
 两个一样的数字只会让 Agent 在「该信哪个」上浪费一次推理。现在**只保留 `askableTableCount`**。
+
+**为什么只有 `dialect`、没有 `type`**：两者是同一件事的两种写法——四个数据源里 3 个完全相同，
+只有 PG 不同（`postgresql` / `postgres`）。对模型有用的是「写 SQL 用哪个方言」，所以只留 `dialect`；
+需要连接类型时由它反推（`postgres` → `postgresql`）。入参也统一成 `dialect`，
+模型从上一次返回里看到什么就传什么，不必在两种拼写间换算。
+（方言信息属于本工具：模型在这里就知道该用什么引号。T3 还会再给一次 `dialectHints`，那是配套的写法提示。）
 
 **哪些数据源会出现**：列表里出现的库**必须真的能问**（`askableTableCount ≥ 1`）。
 唯一例外是平台管理员 + 该库一张表都没有（刚建好、还没扫描），用于感知「库存在，只是还没有表」。
