@@ -404,6 +404,17 @@
       ]
     },
     {
+      "id": "T25e",
+      "name": "list_datasources · 新鲜度时间戳",
+      "why": "status=ok 只说明最近一次连接/扫描成功过，不表示元数据是新的（一次连接测试成功就会把它写回 ok）。治理人员据此判断「表结构可能是旧的」，所以必须给出原始时间。ISO 8601 字符串让模型自己算差距；从未扫描时必须是 null 而不是 0 或空串，否则会被当成 1970 年。",
+      "call": { "tool": "list_datasources", "args": {} },
+      "as": "admin",
+      "expect": [
+        { "kind": "iso_time", "path": "datasources[0].lastScanAt" },
+        { "kind": "iso_time", "path": "datasources[0].lastTestedAt" }
+      ]
+    },
+    {
       "id": "T25b",
       "name": "list_datasources · 按用户收窄可见范围",
       "why": "没有授权的用户看不到库名（而不是看到一个点进去就报错的库）。",

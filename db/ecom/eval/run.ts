@@ -352,6 +352,21 @@ async function assertOne(exp: Record<string, unknown>, data: any, res: CallResul
         ? { v: "pass", msg: `${exp.path} 不存在` }
         : soft("fail", `${exp.path} 存在（= ${JSON.stringify(got)}），但已约定删除`);
     }
+    /**
+     * 字段必须是合法的 ISO 8601 时间字符串（可解析、且不是 1970 年那种「假时间」）。
+     *
+     * 不能只判断「非空」：把秒级时间戳误当毫秒会得到 1970-01-21，
+     * 把空值写成 0 也会得到 1970 —— 那比 null 更糟，模型会以为数据很老。
+     */
+    case "iso_time": {
+      const got = pickPath(data, exp.path as string);
+      if (typeof got !== "string") return soft("fail", `${exp.path}=${JSON.stringify(got)}，期望 ISO 字符串`);
+      const ms = Date.parse(got);
+      if (Number.isNaN(ms)) return soft("fail", `${exp.path}="${got}" 无法解析为时间`);
+      // 早于 2000 年基本可以断定是单位错误或空值兜底
+      if (ms < Date.UTC(2000, 0, 1)) return soft("fail", `${exp.path}="${got}" 早于 2000 年，疑似秒/毫秒单位错误`);
+      return { v: "pass", msg: `${exp.path}=${got}` };
+    }
     /** runId 必须是能在后续工具里直接使用的形态（非空、无 abi:// 前缀） */
     case "run_id_format": {
       const id = String(data?.runId ?? "");

@@ -43,7 +43,29 @@ export type ListDatasourcesOutput = {
      */
     dialect: Dialect;
     description: string;
+    /**
+     * 连接/扫描的健康状态。**注意它不表示元数据是否新鲜**：
+     * 一次连接测试成功就会把它写回 `ok`，哪怕上一次扫描是失败的、表结构早已过期。
+     * 判断新鲜度请看 `lastScanAt`。
+     */
     status: "ok" | "error" | "unknown";
+    /**
+     * 上次**完整扫描完成**的时间（ISO 8601）。`null` = 从未扫描过。
+     *
+     * 这是判断「元数据可信度」的*原始事实*：表结构、字段、默认筛选都来自扫描，
+     * 扫描越久远，它与你将要写出的 SQL 之间偏差可能越大。
+     *
+     * 这里只给时间、**不给 stale 结论**：阈值取决于用户在问什么——
+     * 问「2024 年销售额」时 30 天没扫无所谓；问「今天新增多少」时就得提醒用户。
+     * 只有模型知道上下文，所以由它判断。
+     */
+    lastScanAt: string | null;
+    /**
+     * 上次**连接测试**的时间（ISO 8601）。`null` = 从未测试过。
+     *
+     * 注意连接通 ≠ 元数据新：连得上只说明网络和凭据没问题。
+     */
+    lastTestedAt: string | null;
     /** 该用户在此数据源上**有数据授权**的表数量（不等于能用：还要看是否纳入问数） */
     accessibleTableCount: number;
     /**
@@ -125,6 +147,8 @@ export async function listDatasources(
       dialect: dialectOf(ds.type),
       description: ds.description,
       status: (ds.status as "ok" | "error" | "unknown") ?? "unknown",
+      lastScanAt: toIso(ds.lastScanAt),
+      lastTestedAt: toIso(ds.lastTestedAt),
       accessibleTableCount: accessible.length,
       askableTableCount: askable.length,
     });
@@ -134,6 +158,17 @@ export async function listDatasources(
   return {
     datasources: out.sort((a, b) => Number(b.status === "ok") - Number(a.status === "ok") || b.accessibleTableCount - a.accessibleTableCount),
   };
+}
+
+/**
+ * 秒级 Unix 时间戳 → ISO 8601 字符串；空值保持 `null`。
+ *
+ * 库里存的是**秒**（`unixepoch()`），`new Date(sec)` 会被当成毫秒，必须先乘 1000。
+ * 与 `list-query-runs.ts` 的时间格式保持一致。
+ */
+function toIso(seconds: number | null | undefined): string | null {
+  if (typeof seconds !== "number" || seconds <= 0) return null;
+  return new Date(seconds * 1000).toISOString();
 }
 
 /**
