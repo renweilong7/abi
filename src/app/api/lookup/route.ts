@@ -1,6 +1,7 @@
 import { NextRequest } from "next/server";
+import { loadColumnsOfObjects } from "@/server/fields/read";
 import { db } from "@/server/db";
-import { objects, columns, datasources } from "@/server/db/schema";
+import { objects, datasources } from "@/server/db/schema";
 import { eq, and } from "drizzle-orm";
 import { requireUser, can } from "@/server/auth";
 import { handle, fail } from "@/server/http";
@@ -17,7 +18,7 @@ export async function GET(req: NextRequest) {
 
     if (objectId) {
       const includeDisabled = new URL(req.url).searchParams.get("includeDisabled") === "1";
-      const cols = await db.select().from(columns).where(eq(columns.objectId, objectId)).orderBy(columns.position);
+      const cols = await loadColumnsOfObjects([objectId]);
       // 未勾选的字段不参与下游（指标度量、质量规则、同义词、授权规则…）
       const list = includeDisabled ? cols : cols.filter((c) => c.enabled === 1);
       return Response.json(

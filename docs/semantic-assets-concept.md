@@ -6,6 +6,23 @@
 > **背景**：讨论起因是「检索召回到底有没有用上术语和指标资产」，查证后发现根因不是召回实现，
 > 而是这两个概念的定义没有边界——五个概念职责重叠，治理人员不知道填哪个，代码也就不知道用哪个。
 
+> ⚠️ **2026-12-07 修订：本文中的「指标」模型已变更**
+>
+> 本文写于旧指标模型（`metrics` 表：`agg` + `metricColumn` + 自由文本 `expression`）时期。
+> 该表**已删除**，指标的唯一形态改为**派生字段**（`fields.kind = "derived"` + `derived_fields`），
+> 见 `docs/field-entity-design.md`。因此：
+>
+> | 本文写法 | 现在的实际位置 |
+> | --- | --- |
+> | `metrics.agg / metricColumn / expression` | `derived_fields.formula`（结构化表达式树）+ `inputs` |
+> | `metrics.synonyms` | `fields.aliases` |
+> | `metrics.description` | `fields.comment` / `derived_fields.description` |
+> | `metrics.status / unit / folder / code` | 同名同义，位于 `derived_fields` |
+>
+> **概念层面的结论（三层划分、边界判断规则、GMV 归属）仍然有效**，
+> 变的只是「指标存在哪张表、口径用什么形态表达」。
+> 另：`glossary`（③ 知识层）已删除——它当时就没有任何读取方，属于死链路而非待接入的资产。
+
 ---
 
 ## 0. 结论先行

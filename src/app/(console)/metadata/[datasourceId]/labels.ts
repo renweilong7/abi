@@ -25,9 +25,3 @@ export const SEMANTIC_LABEL: Record<string, string> = {
 };
 export const ROLE_LABEL: Record<string, string> = { metric: "指标", dimension: "维度", none: "未归类" };
 export const CLASS_LABEL: Record<string, string> = { none: "无", pii: "个人信息", sensitive: "敏感", financial: "财务" };
-export const SENS: Record<string, { label: string; tone: string }> = {
-  public: { label: "公开", tone: "badge-blue" },
-  internal: { label: "内部", tone: "badge-slate" },
-  confidential: { label: "机密", tone: "badge-amber" },
-  restricted: { label: "受限", tone: "badge-red" },
-};

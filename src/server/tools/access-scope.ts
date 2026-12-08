@@ -9,9 +9,10 @@
  *   - **由启用列的标签单向推导**：表级业务域 = 该表启用列 `field_tags` 标签的 `domain` 并集。
  *   - `objects.domain` 已关闭写入口，仅保留历史值，**不参与**这里的推导。
  */
-import { inArray } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { db } from "@/server/db";
-import { columns as cols, datasources, objects } from "@/server/db/schema";
+import { datasources, objects, semanticTables } from "@/server/db/schema";
+import { loadColumnsOfObjects, type ColumnView } from "@/server/fields/read";
 import { parseJson } from "@/lib/utils";
 import { tableAllowed, type AccessPlan } from "@/server/policy/access";
 import { loadFieldTags, tableDomains, type FieldTag } from "@/server/govern/field-assets";
@@ -30,7 +31,7 @@ export type VisibleScope = {
   visibleById: Map<string, VisibleObject>;
   plans: Map<string, AccessPlan>;
   /** 可见对象的全部列（用于推导业务域 / 统计字段数） */
-  visibleColumns: (typeof cols.$inferSelect)[];
+  visibleColumns: ColumnView[];
   /** 启用且未停用的标签词表 */
   tagMap: Map<string, FieldTag>;
 };
@@ -55,14 +56,33 @@ export async function loadVisibleScope(ctx: ToolContext, datasourceId?: string):
   for (const id of datasourceIds) plans.set(id, await ctx.accessPlan(id));
 
   const allObjects = datasourceIds.length ? await db.select().from(objects).where(inArray(objects.datasourceId, datasourceIds)) : [];
+
+  /**
+   * 「纳入问数」开关（`semantic_tables.enabled`）。
+   *
+   * 治理人员在元数据配置页点「移出问数召回」会删除该表的语义层记录，
+   * 因此规则是：**有启用记录才纳入**。这与 UI 上「纳入问数召回」的字面含义一致。
+   *
+   * 这个约束放在这里、而不是各工具里，是因为它必须和授权同一口径：
+   * `search_assets` / `browse_catalog` / `get_table_detail` / `execute_sql` /
+   * `get_table_relations` 全部经由本函数取「能看哪些表」，改一处即全部生效。
+   * 两边各写一份必然漂移——这正是 `objects.domain` 被删掉的原因。
+   */
+  const recallEnabled = await loadRecallEnabledIds(datasourceIds);
+
   const visible = allObjects.filter((o) => {
     if (o.missing !== 0) return false;
+    if (!recallEnabled.has(o.id)) return false;
     const plan = plans.get(o.datasourceId);
     return plan ? tableAllowed(plan, `${o.schemaName}.${o.name}`, o.name) : false;
   });
   const visibleIds = new Set(visible.map((o) => o.id));
 
-  const visibleColumns = visible.length ? await db.select().from(cols).where(inArray(cols.objectId, [...visibleIds])) : [];
+  /**
+   * 可见对象的字段一律走 `fields`（权威源），经 `loadColumnsOfObjects` 投影成列的视图。
+   * 见 `server/fields/read.ts` 的模块注释：`columns` 是上一代存储，正在收口到这里。
+   */
+  const visibleColumns = await loadColumnsOfObjects([...visibleIds]);
   const tags = await loadFieldTags();
   const tagMap = new Map(tags.map((t) => [t.key, t]));
 
@@ -76,6 +96,24 @@ export async function loadVisibleScope(ctx: ToolContext, datasourceId?: string):
     visibleColumns,
     tagMap,
   };
+}
+
+/**
+ * 取「已纳入问数召回」的表 id 集合（`semantic_tables.enabled = 1`）。
+ *
+ * 语义：**没有启用记录的表不参与问数**。开关由 `/api/semantic` 的 `toggle` 维护：
+ * 开启 = 插入一条 `enabled=1` 的记录，关闭 = 删除该记录。
+ *
+ * 注意记录可能指向已删除的数据源（历史残留），这里按当前数据源范围过滤，
+ * 避免脏记录把无意义的 id 带进集合。
+ */
+export async function loadRecallEnabledIds(datasourceIds: string[]): Promise<Set<string>> {
+  if (datasourceIds.length === 0) return new Set();
+  const rows = await db
+    .select({ objectId: semanticTables.objectId })
+    .from(semanticTables)
+    .where(and(inArray(semanticTables.datasourceId, datasourceIds), eq(semanticTables.enabled, 1)));
+  return new Set(rows.map((r) => r.objectId));
 }
 
 /**

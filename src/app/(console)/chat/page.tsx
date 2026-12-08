@@ -1,6 +1,7 @@
 import { redirect } from "next/navigation";
 import { db } from "@/server/db";
-import { datasources, objects, metrics } from "@/server/db/schema";
+import { datasources, objects } from "@/server/db/schema";
+import { loadAllDerivedFields } from "@/server/fields/store";
 import { eq } from "drizzle-orm";
 import { can, getSessionUser } from "@/server/auth";
 import { accessPlanFor, tableAllowed } from "@/server/policy/access";
@@ -56,9 +57,9 @@ export default async function ChatPage({
  */
 async function buildSamples(datasourceId: string): Promise<{ q: string; tag: string }[]> {
   const out: { q: string; tag: string }[] = [];
-  const certifiedMetrics = await db.select().from(metrics).where(eq(metrics.status, "certified")).limit(20);
+  const certifiedMetrics = (await loadAllDerivedFields()).filter((f) => f.derived?.status === "certified" && f.enabled).slice(0, 20);
   for (const m of certifiedMetrics.slice(0, 2)) {
-    out.push({ q: `${m.name}按业务维度分组对比，标出排名前 10`, tag: "指标" });
+    out.push({ q: `${m.displayName || m.key}按业务维度分组对比，标出排名前 10`, tag: "指标" });
   }
   const rows = await db.select().from(objects).where(eq(objects.datasourceId, datasourceId)).limit(60);
   const table = rows.find((t) => t.certified === 1) ?? rows[0];

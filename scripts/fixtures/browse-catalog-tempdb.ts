@@ -39,12 +39,12 @@ const OBJ = [
   ["obj_fee", "ds_trade", "main", "fact_fee", "费用表", "费用", 0],
 ];
 const COL = [
-  ["col_o_amt", "obj_orders", "amount", "ordertrade"],
-  ["col_o_cid", "obj_orders", "customer_id", "ordertrade"],
-  ["col_r_amt", "obj_returns", "return_amount", "return"],
-  ["col_e_id", "obj_emp", "emp_id", "hremp"],
-  ["col_l_amt", "obj_legacy", "amount", ""],
-  ["col_f_amt", "obj_fee", "amount", "fin"],
+  ["col_o_amt", "obj_orders", "amount", "ordertrade", "fld_n_amt"],
+  ["col_o_cid", "obj_orders", "customer_id", "ordertrade", "fld_n_cid"],
+  ["col_r_amt", "obj_returns", "return_amount", "return", "fld_n_ret"],
+  ["col_e_id", "obj_emp", "emp_id", "hremp", "fld_n_emp"],
+  ["col_l_amt", "obj_legacy", "amount", "", null],
+  ["col_f_amt", "obj_fee", "amount", "fin", null],
 ];
 const FIELDS = [
   ["fld_n_amt", "obj_orders", "amount", "native"],
@@ -74,15 +74,22 @@ async function main() {
       "INSERT INTO objects (id,datasource_id,schema_name,name,display_name,description,certified) VALUES (?,?,?,?,?,?,?)",
       [id, ds, schema, name, display, desc, cert],
     );
-  }
-  for (const [id, obj, name, tag] of COL) {
-    await ins("INSERT INTO columns (id,object_id,name,enabled,tags) VALUES (?,?,?,?,?)", [
-      id,
-      obj,
-      name,
-      1,
-      JSON.stringify(tag ? ["tag:" + tag] : []),
+    // 纳入问数召回：没有这条记录的表不参与任何工具，夹具必须显式建
+    await ins("INSERT INTO semantic_tables (id,datasource_id,object_id,name,config,enabled) VALUES (?,?,?,?,?,?)", [
+      "sem_" + id, ds, id, name, "{}", 1,
     ]);
+  }
+  // 原生字段只写 fields + native_fields：columns 表已删除，字段实体是唯一存储。
+  // 有 explicitFieldId 的列复用 FIELDS 里已声明的 id（那些字段被指标引用），
+  // 其余按 sync.ts 的 fieldIdOfColumn 规则由列 id 推导。
+  for (const [id, obj, name, tag, explicitFieldId] of COL) {
+    const tags = JSON.stringify(tag ? ["tag:" + tag] : []);
+    const fieldId = explicitFieldId ?? "fld_" + id.replace(/^col_/, "");
+    await ins(
+      "INSERT INTO fields (id,object_id,key,kind,display_name,enabled,tags) VALUES (?,?,?,?,?,?,?)",
+      [fieldId, obj, name, "native", name, 1, tags],
+    );
+    await ins("INSERT INTO native_fields (field_id,name,is_pk,is_nullable) VALUES (?,?,?,?)", [fieldId, name, 0, 1]);
   }
   // 标签词表由 migrate() 写入基线；这里只补两个自定义标签与一个停用标签
   await ins("INSERT INTO field_tags (id,key,name,domain,enabled) VALUES (?,?,?,?,?)", ["tag_ordertrade", "tag:ordertrade", "交易字段", "销售交易", 1]);
@@ -90,13 +97,14 @@ async function main() {
   await ins("INSERT INTO field_tags (id,key,name,domain,enabled) VALUES (?,?,?,?,?)", ["tag_hremp", "tag:hremp", "员工字段", "人力资源", 1]);
   await ins("INSERT INTO field_tags (id,key,name,domain,enabled) VALUES (?,?,?,?,?)", ["tag_fin", "tag:fin", "费用字段", "财务结算", 0]);
 
+  // 原生字段已在上面的 COL 循环里随列一起写入；这里只补派生字段（指标）
   for (const [id, obj, key, kind] of FIELDS) {
+    if (kind !== "derived") continue;
     await ins("INSERT INTO fields (id,object_id,key,kind,display_name,enabled) VALUES (?,?,?,?,?,?)", [id, obj, key, kind, key, 1]);
   }
   for (const [id, inputs, description, code, status] of DERIVED) {
     await ins("INSERT INTO derived_fields (field_id,inputs,description,code,status) VALUES (?,?,?,?,?)", [id, inputs, description, code, status]);
   }
-  await ins("INSERT INTO glossary (id,term,definition,domain,status) VALUES (?,?,?,?,?)", ["g_deliver", "履约", "发货到签收的过程", "物流履约", "draft"]);
 
   // 账号：管理员 + 分析师（只被授权 fact_orders / fact_returns / legacy_sales / fact_fee）
   await ins("INSERT INTO users (id,email,name,password_hash,is_admin) VALUES (?,?,?,?,?)", ["u_admin", "a@x", "管理员", "x", 1]);

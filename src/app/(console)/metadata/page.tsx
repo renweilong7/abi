@@ -1,6 +1,7 @@
 import { redirect } from "next/navigation";
 import { db } from "@/server/db";
-import { datasources, objects, columns, semanticTables } from "@/server/db/schema";
+import { datasources, objects, semanticTables } from "@/server/db/schema";
+import { loadColumnsOfObjects } from "@/server/fields/read";
 import { eq, inArray } from "drizzle-orm";
 import { can, getSessionUser } from "@/server/auth";
 import { buildAccessPlan, loadGrantsFor, loadScopeRows, tableAllowed, type AccessPlan } from "@/server/policy/access";
@@ -44,7 +45,7 @@ export default async function Page() {
   });
   const visibleIds = visibleObjects.map((o) => o.id);
 
-  const cols = visibleIds.length ? await db.select().from(columns).where(inArray(columns.objectId, visibleIds)) : [];
+  const cols = await loadColumnsOfObjects(visibleIds);
   const tagList = await loadFieldTags();
   const tagMap = new Map(tagList.map((t) => [t.key, t]));
   const semObjects = new Set(semTables.map((s) => s.objectId));

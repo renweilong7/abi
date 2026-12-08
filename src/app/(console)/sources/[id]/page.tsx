@@ -1,6 +1,8 @@
 import { redirect, notFound } from "next/navigation";
 import { db } from "@/server/db";
-import { datasources, objects, columns, qualityRules, semanticTables, metrics } from "@/server/db/schema";
+import { datasources, objects, semanticTables } from "@/server/db/schema";
+import { metricsCountByObject } from "@/server/fields/store";
+import { loadColumnsOfObjects } from "@/server/fields/read";
 import { and, eq, inArray } from "drizzle-orm";
 import { can, getSessionUser } from "@/server/auth";
 import { accessPlanFor, tableAllowed } from "@/server/policy/access";
@@ -28,7 +30,7 @@ export default async function Page({ params }: { params: Promise<{ id: string }>
   /** 业务域：由列标签单向推导（与 browse_catalog / search_assets 同口径） */
   const domainsOf = await domainSummaryForMany(visibleObjects.map((o) => o.id));
 
-  const cols = visibleIds.size ? await db.select().from(columns).where(inArray(columns.objectId, Array.from(visibleIds))) : [];
+  const cols = await loadColumnsOfObjects([...visibleIds]);
   const colCount = new Map<string, { n: number; sensitive: number }>();
   for (const c of cols) {
     const cur = colCount.get(c.objectId) ?? { n: 0, sensitive: 0 };
@@ -37,18 +39,11 @@ export default async function Page({ params }: { params: Promise<{ id: string }>
     colCount.set(c.objectId, cur);
   }
 
-  const rules = await db.select().from(qualityRules).where(eq(qualityRules.datasourceId, ds.id));
-  const ruleCount = new Map<string, number>();
-  for (const r of rules) ruleCount.set(r.tableName, (ruleCount.get(r.tableName) ?? 0) + 1);
 
   const sem = await db.select().from(semanticTables).where(eq(semanticTables.datasourceId, ds.id));
   const semObjects = new Set(sem.map((s) => s.objectId));
-  const metricRows = sem.length ? await db.select().from(metrics).where(inArray(metrics.semanticTableId, sem.map((s) => s.id))) : [];
-  const metricCount = new Map<string, number>();
-  for (const m of metricRows) {
-    const s = sem.find((x) => x.id === m.semanticTableId);
-    if (s) metricCount.set(s.objectId, (metricCount.get(s.objectId) ?? 0) + 1);
-  }
+  /** 每张表涉及多少个指标（按指标的输入字段反推，跨表指标各计一次） */
+  const metricCount = await metricsCountByObject();
 
   const cfg = parseJson<Record<string, unknown>>(ds.config, {});
 
@@ -79,13 +74,11 @@ export default async function Page({ params }: { params: Promise<{ id: string }>
         comment: o.comment,
         description: o.description,
         domain: (domainsOf.get(o.id) ?? []).join("、"),
-        sensitivity: o.sensitivity,
         certified: o.certified === 1,
         rowCount: o.rowCount,
         timeDimension: o.timeDimension,
         columnCount: colCount.get(o.id)?.n ?? 0,
         sensitiveColumns: colCount.get(o.id)?.sensitive ?? 0,
-        qualityRules: ruleCount.get(o.name) ?? 0,
         metricCount: metricCount.get(o.id) ?? 0,
         inSemanticLayer: semObjects.has(o.id),
       }))}

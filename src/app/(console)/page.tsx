@@ -13,7 +13,8 @@ import {
   Activity,
 } from "lucide-react";
 import { db } from "@/server/db";
-import { datasources, objects, metrics, qualityRules, qualityResults, queryRuns, users, semanticTables } from "@/server/db/schema";
+import { datasources, objects, queryRuns, users, semanticTables } from "@/server/db/schema";
+import { loadAllDerivedFields } from "@/server/fields/store";
 import { desc, sql, eq, inArray } from "drizzle-orm";
 import { can, getSessionUser } from "@/server/auth";
 import { PageHeader, StatCard, ProgressBar } from "@/components/ui/primitives";
@@ -31,13 +32,11 @@ export default async function OverviewPage() {
   // `audit:read` 是可单独授予的权限，不等于“可看全部用户”，所以这里按 isAdmin 判定。
   const runScope = user.isAdmin ? undefined : eq(queryRuns.userId, user.id);
 
-  const [dsRows, objCount, metRows, qRules, qRes, recentRuns, , semCount, recentObj] =
+  const [dsRows, objCount, metRows, recentRuns, , semCount, recentObj] =
     await Promise.all([
       db.select().from(datasources),
       db.select({ c: sql<number>`count(*)` }).from(objects).where(eq(objects.missing, 0)),
-      db.select().from(metrics),
-      db.select().from(qualityRules),
-      db.select().from(qualityResults).orderBy(desc(qualityResults.runAt)).limit(300),
+      loadAllDerivedFields(),
       db.select().from(queryRuns).where(runScope).orderBy(desc(queryRuns.createdAt)).limit(8),
       db.select({ c: sql<number>`count(*)` }).from(users),
       db.select({ c: sql<number>`count(*)` }).from(semanticTables),
@@ -55,12 +54,7 @@ export default async function OverviewPage() {
     visible += rows.filter((r) => tableAllowed(plan, `${r.schema}.${r.name}`, r.name)).length;
   }
 
-  const latestByRule = new Map<string, (typeof qRes)[number]>();
-  for (const r of qRes) if (!latestByRule.has(r.ruleId)) latestByRule.set(r.ruleId, r);
-  const pass = Array.from(latestByRule.values()).filter((r) => r.status === "pass").length;
-  const total = latestByRule.size;
-  const qualityScore = total ? Math.round((pass / total) * 100) : 0;
-  const certified = metRows.filter((m) => m.status === "certified").length;
+  const certified = metRows.filter((m) => m.derived?.status === "certified").length;
 
   const recentUsers = recentRuns.length
     ? await db.select().from(users).where(inArray(users.id, Array.from(new Set(recentRuns.map((r) => r.userId)))))
@@ -98,7 +92,6 @@ export default async function OverviewPage() {
           href={can(user, "source:read") ? "/sources" : undefined}
         />
         <StatCard label="认证指标" value={metRows.length} sub={`其中 ${certified} 个已认证口径`} icon={<Ruler className="h-4 w-4" />} tone="amber" href={can(user, "metric:read") ? "/metrics" : undefined} />
-        <StatCard label="质量得分" value={total ? `${qualityScore}` : "—"} sub={total ? `${pass} / ${total} 条规则通过` : "尚未执行质量规则"} icon={<ShieldCheck className="h-4 w-4" />} tone="green" href={can(user, "quality:read") ? "/quality" : undefined} />
       </div>
 
       <div className="mt-4 grid grid-cols-1 gap-4 xl:grid-cols-3">
@@ -136,31 +129,6 @@ export default async function OverviewPage() {
             })}
           </div>
 
-          <div className="border-t border-slate-100 px-4 py-4">
-            <div className="mb-2 flex items-center justify-between">
-              <p className="text-[13px] font-medium text-slate-700">数据质量通过率</p>
-              <p className="num text-[12px] text-slate-500">
-                {pass} / {total} 条规则通过{qRules.length > total ? `（${qRules.length - total} 条未运行）` : ""}
-              </p>
-            </div>
-            <ProgressBar value={qualityScore} tone={qualityScore >= 90 ? "green" : qualityScore >= 70 ? "amber" : "red"} />
-            <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
-              {["completeness", "uniqueness", "validity", "timeliness"].map((dim) => {
-                const rs = qRules.filter((r) => r.dimension === dim);
-                const done = rs.map((r) => latestByRule.get(r.id)).filter(Boolean);
-                const ok = done.filter((r) => r!.status === "pass").length;
-                const label = { completeness: "完整性", uniqueness: "唯一性", validity: "有效性", timeliness: "及时性" }[dim];
-                return (
-                  <div key={dim} className="rounded-lg bg-slate-50 px-2.5 py-2">
-                    <p className="text-[11.5px] text-slate-500">{label}</p>
-                    <p className="num mt-0.5 text-[13px] font-medium text-slate-800">
-                      {done.length ? `${ok}/${done.length}` : "—"}
-                    </p>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
         </section>
 
         {/* 问数概况 */}

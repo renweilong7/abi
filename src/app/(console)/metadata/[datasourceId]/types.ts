@@ -6,7 +6,6 @@
  */
 import type { PredicateGroup } from "@/server/govern/predicate";
 import type { MetadataMatchReason } from "@/server/search/lexicon";
-import type { QualityRule } from "@/components/govern/quality-rule-modal";
 
 export type TagOption = { id: string; key: string; name: string; domain: string; enabled: boolean };
 
@@ -40,7 +39,6 @@ export type TableNode = {
   comment: string;
   description: string;
   owner: string;
-  sensitivity: string;
   certified: boolean;
   rowCount: number | null;
   sizeBytes: number | null;
@@ -60,7 +58,10 @@ export type TableNode = {
   /** 搜索命中理由（仅搜索时有值，供左树高亮） */
   matchTableReasons?: MetadataMatchReason[];
   matchColumnReasons?: Map<string, MetadataMatchReason[]>;
-  metrics: { id: string; code: string; name: string; agg: string; metricColumn: string; status: string; unit: string }[];
-  synonyms: { id: string; term: string; targetType: string; targetRef: string }[];
-  quality: QualityRule[];
+  /** 该表涉及的指标（派生字段）；归属由指标的输入字段反推，跨表指标会在每张涉及的表上出现 */
+  metrics: { id: string; code: string; name: string; dataType: string; status: string; unit: string }[];
+  /** 表级别名：这张表的其他叫法（保义，与表名可互换） */
+  aliases: string[];
+  /** 表级关键词：检索线索（不保义） */
+  keywords: string[];
 };

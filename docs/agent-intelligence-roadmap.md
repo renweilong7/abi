@@ -309,8 +309,8 @@ LLM 摘要不可复现、有延迟、可能在摘要里引入幻觉，而 SQL �
 
 | 优先级 | 内容 | 说明 |
 | --- | --- | --- |
-| P0 | **数据模型**：复用 `glossary`（术语表，已存在且尚未进入召回）作为 M-B 的载体：`term` + `definition` + `bindings[]` | 不新建表：团队记忆与「业务术语」在概念上是同一件事，分开建会造成两套口径 |
-| P0 | **进召回**：`semantic_terms` / `glossary` 目前**在 `search_assets` 里没有任何下发**——记忆写了模型也看不到 | 与 §2 的 S-1 同批做 |
+| P0 | **数据模型**：~~复用 `glossary`~~ → **`glossary` 表已删除**（见下方修订），M-B 需**新建** `team_memory` 表承载「不是事实的知识」：`subject` + `content` + `scopeRef` | 原计划复用 `glossary`，但该表无任何读取方、属死链路，已在优化前删除。团队记忆与「业务术语」也不再视为同一件事：术语是**解释**（应写在字段注释上），记忆是**跨轮次的经验** |
+| P0 | **进召回**：`semantic_terms` 目前**在 `search_assets` 里的处理有缺陷**（三段式 ref 永远匹配不上、`targetType="metric"` 无分支），需与 §2 的 S-1 同批修 | 记忆/同义词写了模型看不到，等于没写 |
 | P1 | **来源与可信度**：每条记忆带 `source: "user" \| "ai-suggested" \| "derived"` 与 `confirmedBy` | `ai-suggested` 的**不得进入 system prompt 硬约束**，只能作为参考 |
 | P1 | **自动提议**：从历史轮次中抽取重复出现的口径（同一条约束被 ≥ 3 个不同会话提到），生成待审提议 | 这是记忆中**唯一需要模型参与**的部分，且输出是「提议」，不是「事实」 |
 | P2 | **冲突检测**：新记忆与已有指标口径 / 术语定义矛盾时标红（与 `metric-roadmap.md` K-9 同一机制） | 宁可两条都留给人工判，也不要自动覆盖 |
@@ -496,9 +496,43 @@ LLM 摘要不可复现、有延迟、可能在摘要里引入幻觉，而 SQL �
 
 1. **语义检索的 embedding 来源**：复用现有 `model_configs` 加一类，还是允许独立配置一个 embedding 端点？
    影响 S-2 的接入复杂度。
-2. **团队记忆（M-B）的载体**：复用 `glossary` 术语表，还是新建 `team_memory` 表？
-   本文倾向复用（概念同一），但如果后续术语表要做成「业务字典」对外发布，可能需要分开。
+2. **团队记忆（M-B）的载体**：~~复用 `glossary` 术语表，还是新建 `team_memory` 表？~~
+   **已决**：`glossary` 表已删除（无读取方、死链路），M-B **新建 `team_memory` 表**。
 3. **治理写工具是否也要给外部 MCP 开放**（带审批）？
    本文默认**不给**；如果你希望 Claude Code 里也能配治理资产，需要额外设计「审批在谁那边」。
 4. **Pi 的 compaction 是否重新开启**：本文建议 C-1 落地后开启、仅作兜底。开启前需要在
    `settings.json` 里明确 `reserveTokens`，否则会和 C-1 的预算打架。
+
+---
+
+## 9. 修订记录
+
+### 2026-12-07 · 删除 `glossary` 表
+
+**结论**：`glossary` 表已从代码与库中删除，术语链路正式下线。
+
+**依据**（删除前的核查）：
+
+| 项 | 结论 |
+| --- | --- |
+| 读取方 | **0 处**：`search_assets` / `browse_catalog` / 所有 API 路由 / 所有前端组件均不读 |
+| 写入方 | 仅 `scripts/seed.ts` 插入 4 行，无任何治理 UI / API 写入口 |
+| 权限键 | `glossary:read/write` 早已下线，`test-permissions.ts` 至今在**守护它不得回流** |
+| `SearchAssetsOutput` | 类型里**从未有过** `glossary` 字段 |
+
+即它属于「写了没人看」的死链路，而非「待接入」的资产。
+
+**术语职责的去向**（不丢失语义，只是换载体）：
+
+| 术语原本承载 | 现在的去向 |
+| --- | --- |
+| 计算口径（GMV、客单价） | 派生字段 `derived_fields`（指标中心） |
+| 同一件事的另一种叫法 | `semantic_terms`（同义词表，直接驱动检索） |
+| 只是解释（履约、SKU、软删除） | `columns.comment` / `objects.description`，随字段进入召回词表 |
+
+**删除清单**：`schema.ts`（表定义 + `GlossaryTerm` 类型）、`ddl.ts`（建表语句）、
+`seed.ts`（4 条插入 + 计数播报）、`migrate.ts`（新增幂等的 `dropGlossaryTable()`，老库启动即删表）、
+`fixtures/browse-catalog-tempdb.ts`、`test-task-stream.ts`、`db/ecom/eval/setup.ts`（2 条术语改写为列注释）。
+
+**对 M-B 团队记忆的影响**：本文 §4 原本计划复用 `glossary` 承载团队记忆，该前提已不成立，
+改为新建 `team_memory` 表（见 §8 决策点 2 的修订）。

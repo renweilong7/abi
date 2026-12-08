@@ -1,6 +1,7 @@
 import { redirect } from "next/navigation";
 import { db } from "@/server/db";
-import { columns, fieldTags } from "@/server/db/schema";
+import { fieldTags } from "@/server/db/schema";
+import { loadAllColumns } from "@/server/fields/read";
 import { can, getSessionUser } from "@/server/auth";
 import { parseJson } from "@/lib/utils";
 import { TagManager } from "./tag-client";
@@ -12,7 +13,7 @@ export default async function Page() {
   if (!user) redirect("/login");
   if (!can(user, "catalog:read")) redirect("/");
 
-  const [tags, cols] = await Promise.all([db.select().from(fieldTags), db.select().from(columns)]);
+  const [tags, cols] = await Promise.all([db.select().from(fieldTags), loadAllColumns()]);
 
   // 每个标签被多少个字段使用（用于删除前的风险评估）
   const usage = new Map<string, number>();

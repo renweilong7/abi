@@ -1,11 +1,10 @@
 import {
-  Clock, Loader2, Pencil, Play, Plus, Ruler, ShieldAlert, Wand2,
+  Clock, Ruler, ShieldAlert, Wand2,
 } from "lucide-react";
 import { useState, useEffect } from "react";
 import Link from "next/link";
 import { Field } from "@/components/ui/primitives";
 import { Select, Switch } from "@/components/ui/select";
-import { type QualityRule, RULE_TYPES } from "@/components/govern/quality-rule-modal";
 import { RelationsCard } from "@/components/govern/relations-card";
 import { LookupCard } from "@/components/govern/lookup-card";
 import { DefaultFilterCard } from "@/components/govern/default-filter-card";
@@ -14,10 +13,28 @@ import { cn } from "@/components/ui/cn";
 import { formatNumber } from "@/lib/utils";
 import { hasAssets, isTimeLike } from "../fields-config-logic";
 import { SampleData } from "./sample-data";
-import { CLASS_LABEL, ROLE_LABEL, SENS, SEMANTIC_LABEL } from "../labels";
+import { CLASS_LABEL, ROLE_LABEL, SEMANTIC_LABEL } from "../labels";
 import type { DefaultFilterTree, TableNode, TagOption } from "../types";
 
 /* ------------------------------------------------------------------ 表配置面板组 */
+
+/**
+ * 把「逗号分隔的字符串」拆成词数组。
+ * 中英文逗号、顿号都当分隔符——治理人员写「订单表、订单主表」和「订单表,订单主表」都该生效。
+ */
+function splitWords(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(/[,，、;；\n]+/)) {
+    const w = part.trim().slice(0, 32);
+    if (!w) continue;
+    const k = w.toLowerCase();
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(w);
+  }
+  return out;
+}
 
 export function TablePanels({
   datasource,
@@ -28,16 +45,12 @@ export function TablePanels({
   canWrite,
   canSyncFk,
   saving,
-  runningRule,
   onPatchTable,
   onTableSaved,
   onToggleSemantic,
   onToggleAllColumns,
   onPatchColumn,
   onInferAll,
-  onOpenSynonym,
-  onOpenRule,
-  onRunRule,
   onPickColumn,
 }: {
   datasource: { id: string; name: string };
@@ -48,12 +61,12 @@ export function TablePanels({
   canWrite: boolean;
   canSyncFk: boolean;
   saving: boolean;
-  runningRule: string | null;
   onPatchTable: (patch: {
     displayName?: string;
+    aliases?: string[];
+    keywords?: string[];
     description?: string;
     owner?: string;
-    sensitivity?: string;
     certified?: boolean;
     timeDimension?: string;
     defaultFilter?: DefaultFilterTree;
@@ -64,9 +77,6 @@ export function TablePanels({
   onToggleAllColumns: (enabled: boolean) => void;
   onPatchColumn: (columnId: string, patch: Record<string, string | boolean>) => void;
   onInferAll: () => void;
-  onOpenSynonym: () => void;
-  onOpenRule: (rule: QualityRule | null, columnName?: string) => void;
-  onRunRule: (id: string) => void;
   onPickColumn: (columnId: string) => void;
 }) {
   const [displayName, setDisplayName] = useState(table.displayName);
@@ -111,14 +121,6 @@ export function TablePanels({
               disabled={!canWrite}
               onBlur={(e) => e.target.value !== table.owner && onPatchTable({ owner: e.target.value })}
               placeholder="负责人"
-            />
-          </Field>
-          <Field label="敏感级别">
-            <Select
-              value={table.sensitivity}
-              onChange={(v) => onPatchTable({ sensitivity: v })}
-              disabled={!canWrite}
-              options={Object.entries(SENS).map(([v, l]) => ({ value: v, label: l.label }))}
             />
           </Field>
           <Field label="描述" className="sm:col-span-2">
@@ -312,19 +314,6 @@ export function TablePanels({
                     </td>
                     <td className="num text-right text-slate-600">{typeof stats.nullRatio === "number" ? `${(stats.nullRatio * 100).toFixed(1)}%` : "—"}</td>
                     <td className="num text-right text-slate-600">{typeof stats.distinct === "number" ? formatNumber(stats.distinct) : "—"}</td>
-                    {canWrite && (
-                      <td className="text-right">
-                        <button
-                          type="button"
-                          className="btn-ghost btn-sm px-1.5"
-                          onClick={() => onOpenRule(null, c.name)}
-                          title="为该字段新增质量规则"
-                          aria-label={`为 ${c.name} 新增质量规则`}
-                        >
-                          <Plus className="h-3.5 w-3.5" />
-                        </button>
-                      </td>
-                    )}
                   </tr>
                 );
               })}
@@ -333,91 +322,46 @@ export function TablePanels({
         </div>
       </section>
 
+      {/*
+        表级别名 / 关键词：与字段的 aliases / keywords 完全同构，只是作用在表上。
+        这里取代了原来的「同义词」卡片——同一件事（表有多个叫法）不该有两套存储。
+        多个值用逗号分隔，失焦时保存。
+      */}
       <section className="card">
         <div className="card-header">
           <div>
-            <h2 className="card-title">质量规则</h2>
-            <p className="mt-0.5 text-[11.5px] text-slate-500">字段级规则（非空 / 唯一 / 枚举 / 正则 / 范围）与表级规则（行数 / 新鲜度）</p>
+            <h2 className="card-title">别名与关键词</h2>
+            <p className="mt-0.5 text-[11.5px] text-slate-500">
+              别名是这张表的其他叫法（保义，多个用逗号分隔）；关键词只提升检索命中，不保义
+            </p>
           </div>
-          {canWrite && (
-            <button type="button" className="btn-secondary btn-sm" onClick={() => onOpenRule(null)}>
-              <Plus className="h-3.5 w-3.5" />
-              新增规则
-            </button>
-          )}
         </div>
-        {table.quality.length === 0 ? (
-          <p className="px-4 py-6 text-center text-[12.5px] text-slate-400">尚未为该表建立质量规则</p>
-        ) : (
-          <ul className="divide-y divide-slate-100">
-            {table.quality.map((r) => (
-              <li key={r.id} className="flex items-start gap-2.5 px-4 py-2.5">
-                <span
-                  className={cn(
-                    "mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full",
-                    !r.lastResult ? "bg-slate-300" : r.lastResult.status === "pass" ? "bg-emerald-500" : "bg-red-500",
-                  )}
-                />
-                <div className="min-w-0 flex-1">
-                  <p className="flex flex-wrap items-center gap-1.5 text-[12.5px] font-medium text-slate-800">
-                    {r.name}
-                    {r.columnName ? <span className="badge-slate font-mono">{r.columnName}</span> : <span className="badge-blue">表级</span>}
-                    {!r.enabled && <span className="badge-slate">已停用</span>}
-                    <span className="badge-slate">{RULE_TYPES.find((t) => t.value === r.type)?.label ?? r.type}</span>
-                  </p>
-                  <p className="mt-0.5 text-[11.5px] text-slate-500">{r.lastResult ? r.lastResult.message : "尚未执行"}</p>
-                </div>
-                {canWrite && (
-                  <div className="flex shrink-0 items-center gap-1">
-                    <button
-                      type="button"
-                      className="btn-ghost btn-sm px-1.5"
-                      onClick={() => onRunRule(r.id)}
-                      disabled={runningRule === r.id}
-                      aria-label="执行规则"
-                      title="执行规则"
-                    >
-                      {runningRule === r.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
-                    </button>
-                    <button type="button" className="btn-ghost btn-sm px-1.5" onClick={() => onOpenRule(r)} aria-label="编辑规则">
-                      <Pencil className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                )}
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-
-
-      <section className="card">
-        <div className="card-header">
-          <div>
-            <h2 className="card-title">同义词</h2>
-            <p className="mt-0.5 text-[11.5px] text-slate-500">业务叫法映射到本表或本表字段，问数时用于召回</p>
-          </div>
-          {canWrite && (
-            <button type="button" className="btn-secondary btn-sm" onClick={onOpenSynonym}>
-              <Plus className="h-3.5 w-3.5" />
-              新增同义词
-            </button>
-          )}
+        <div className="grid gap-3 px-4 py-3 sm:grid-cols-2">
+          <Field label="别名" hint="用户对这张表的另一种说法，如「订单表、订单主表」">
+            <input
+              className="input"
+              defaultValue={table.aliases.join("，")}
+              disabled={!canWrite}
+              placeholder="订单表，订单主表"
+              onBlur={(e) => {
+                const next = splitWords(e.target.value);
+                if (next.join("|") !== table.aliases.join("|")) onPatchTable({ aliases: next });
+              }}
+            />
+          </Field>
+          <Field label="关键词" hint="检索线索，不参与口径说明，如「流水、交易」">
+            <input
+              className="input"
+              defaultValue={table.keywords.join("，")}
+              disabled={!canWrite}
+              placeholder="流水，交易"
+              onBlur={(e) => {
+                const next = splitWords(e.target.value);
+                if (next.join("|") !== table.keywords.join("|")) onPatchTable({ keywords: next });
+              }}
+            />
+          </Field>
         </div>
-        {table.synonyms.length === 0 ? (
-          <p className="px-4 py-6 text-center text-[12.5px] text-slate-400">尚未为本表或本表字段添加同义词</p>
-        ) : (
-          <ul className="divide-y divide-slate-100">
-            {table.synonyms.map((s) => (
-              <li key={s.id} className="flex items-center justify-between gap-2 px-4 py-2">
-                <span className="text-[12.5px] text-slate-800">{s.term}</span>
-                <span className="badge-slate font-mono">
-                  {s.targetType === "table" ? table.name : `${table.name}.${s.targetRef.split(".")[1] ?? ""}`}
-                </span>
-              </li>
-            ))}
-          </ul>
-        )}
       </section>
 
       <section className="card">
@@ -437,8 +381,8 @@ export function TablePanels({
                 <div className="min-w-0">
                   <p className="truncate text-[12.5px] font-medium text-slate-800">{m.name}</p>
                   <p className="font-mono text-[11px] text-slate-400">
-                    {m.agg}
-                    {m.metricColumn ? `(${m.metricColumn})` : ""} {m.unit ? `· ${m.unit}` : ""}
+                    {m.dataType}
+                    {m.unit ? ` · ${m.unit}` : ""}
                   </p>
                 </div>
                 {m.status === "certified" ? <span className="badge-amber shrink-0">已认证</span> : <span className="badge-slate shrink-0">草稿</span>}

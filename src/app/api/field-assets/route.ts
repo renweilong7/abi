@@ -1,6 +1,8 @@
 import { NextRequest } from "next/server";
 import { db } from "@/server/db";
-import { columns, fieldTags } from "@/server/db/schema";
+import { fields, fieldTags } from "@/server/db/schema";
+import { loadAllColumns } from "@/server/fields/read";
+import { fieldIdOfColumn } from "@/server/fields/sync";
 import { and, eq } from "drizzle-orm";
 import { requireUser, requirePermission, can } from "@/server/auth";
 import { handle, json, fail } from "@/server/http";
@@ -100,15 +102,16 @@ export async function POST(req: NextRequest) {
       }
 
       if (Object.keys(patch).length === 0) return fail(400, "没有需要更新的属性");
-      await db.update(columns).set(patch).where(eq(columns.id, body.columnId));
-      const [col] = await db.select().from(columns).where(eq(columns.id, body.columnId)).limit(1);
+      // 治理属性写 `fields`（唯一权威源）；入参仍是列 id（前端与权限规则都以它为准）
+      await db.update(fields).set(patch).where(eq(fields.id, fieldIdOfColumn(body.columnId)));
+      const [col] = await db.select().from(fields).where(eq(fields.id, fieldIdOfColumn(body.columnId))).limit(1);
       await logAudit({
         userId: user.id,
         actorName: user.name,
         action: "column.assets.update",
         targetType: "column",
         targetId: body.columnId,
-        detail: `${body.objectId}/${col?.name ?? ""} ${Object.keys(patch).join(",")}`,
+        detail: `${body.objectId}/${col?.key ?? ""} ${Object.keys(patch).join(",")}`,
       });
       return Response.json({ ok: true, warnings });
     }
@@ -132,7 +135,7 @@ export async function POST(req: NextRequest) {
       for (const id of ids) {
         const cur = siblings.find((s) => s.id === id)!;
         const next = mode === "replace" ? keys : Array.from(new Set([...cur.tags, ...keys]));
-        await db.update(columns).set({ tags: toJson(next) }).where(and(eq(columns.id, id), eq(columns.objectId, body.objectId)));
+        await db.update(fields).set({ tags: toJson(next) }).where(eq(fields.id, fieldIdOfColumn(id)));
       }
       await logAudit({
         userId: user.id,
@@ -194,16 +197,16 @@ export async function POST(req: NextRequest) {
       if (!body.id) return fail(400, "缺少 id");
       const [cur] = await db.select().from(fieldTags).where(eq(fieldTags.id, body.id)).limit(1);
       if (!cur) return fail(404, "标签不存在");
-      // 删除词表项后，必须把该 key 从所有列的 tags 里摘掉，避免悬挂引用
-      const affected = await db.select().from(columns);
+      // 删除词表项后，必须把该 key 从所有字段的 tags 里摘掉，避免悬挂引用
+      const affected = await loadAllColumns();
       let touched = 0;
       for (const c of affected) {
         const arr = JSON.parse(c.tags || "[]") as string[];
         if (!arr.includes(cur.key)) continue;
         await db
-          .update(columns)
+          .update(fields)
           .set({ tags: toJson(arr.filter((k) => k !== cur.key)) })
-          .where(eq(columns.id, c.id));
+          .where(eq(fields.id, fieldIdOfColumn(c.id)));
         touched++;
       }
       await db.delete(fieldTags).where(eq(fieldTags.id, body.id));

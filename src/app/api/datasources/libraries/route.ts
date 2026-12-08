@@ -131,9 +131,41 @@ export async function DELETE(req: NextRequest) {
       .from(objects)
       .where(and(eq(objects.datasourceId, id), eq(objects.schemaName, library)));
     if (rows.length > 0) {
-      const { columns } = await import("@/server/db/schema");
+      /**
+       * 级联删字段：原生字段实体在 `fields` + `native_fields`。
+       * 派生字段不归属单张表（`objectId` 为 null），不受影响。
+       * 仍被某个派生字段引用的原生字段保留（标记停用），避免指标输入悬空——
+       * 与扫描删列的 `deleteNativeFieldOfColumn` 同口径。
+       */
+      const { fields, nativeFields, derivedFields, semanticRelations, semanticTables } = await import("@/server/db/schema");
+      const { inArray } = await import("drizzle-orm");
+      /**
+       * 先清依附于这些表的记录，再删字段与表本身（与 `/api/datasources` DELETE 同口径）。
+       * 之前只删了字段和表，关联关系与「纳入问数」记录会留下指向不存在表的悬挂引用。
+       */
+      const tableIds = rows.map((r) => r.id);
+      await db.delete(semanticRelations).where(inArray(semanticRelations.leftTableId, tableIds));
+      await db.delete(semanticRelations).where(inArray(semanticRelations.rightTableId, tableIds));
+      await db.delete(semanticTables).where(inArray(semanticTables.objectId, tableIds));
+      const derivedRows = await db.select({ inputs: derivedFields.inputs }).from(derivedFields);
+      const referenced = new Set<string>();
+      for (const d of derivedRows) {
+        for (const inp of parseJson<{ fieldId?: string }[]>(d.inputs, [])) {
+          if (inp.fieldId) referenced.add(inp.fieldId);
+        }
+      }
       for (const r of rows) {
-        await db.delete(columns).where(eq(columns.objectId, r.id));
+        const owned = await db.select({ id: fields.id }).from(fields).where(eq(fields.objectId, r.id));
+        if (owned.length > 0) {
+          const ids = owned.map((f) => f.id);
+          const removable = ids.filter((fid) => !referenced.has(fid));
+          const keep = ids.filter((fid) => referenced.has(fid));
+          if (keep.length) await db.update(fields).set({ enabled: 0 }).where(inArray(fields.id, keep));
+          if (removable.length) {
+            await db.delete(nativeFields).where(inArray(nativeFields.fieldId, removable));
+            await db.delete(fields).where(inArray(fields.id, removable));
+          }
+        }
         await db.delete(objects).where(eq(objects.id, r.id));
       }
     }

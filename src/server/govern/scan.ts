@@ -8,10 +8,11 @@
  * - 可选开启画像（profile），对每张表做 LIMIT 采样，补充空值率、基数、样例值
  */
 import { db } from "@/server/db";
-import { objects, columns, scanRuns, datasources } from "@/server/db/schema";
+import { objects, nativeFields, scanRuns, datasources } from "@/server/db/schema";
 import { and, eq, inArray } from "drizzle-orm";
 import { newId, nowSeconds, parseJson, toJson } from "@/lib/utils";
-import { upsertNativeField, deleteNativeFieldOfColumn } from "@/server/fields/sync";
+import { upsertNativeField, deleteNativeFieldOfColumn, fieldIdOfColumn } from "@/server/fields/sync";
+import { loadColumnsOfObjects } from "@/server/fields/read";
 import { isNoiseTable, qualify, type Dialect, type TableMeta } from "@/server/connectors";
 import { getDriver } from "@/server/connectors/pool";
 import { classifyColumn, guessColumnRole, guessSemanticType, nameFromComment, type SemanticType } from "./profile";
@@ -71,7 +72,6 @@ export async function scanDatasource(datasourceId: string, opts: ScanOptions = {
     for (const t of tables.slice(0, 500)) {
       const key = `${t.schema}.${t.name}`;
       const prev = existingKey.get(key);
-      const sensitivity = deriveTableSensitivity(t);
       let objectId = prev?.id;
       const base = {
         schemaName: t.schema,
@@ -94,7 +94,6 @@ export async function scanDatasource(datasourceId: string, opts: ScanOptions = {
             ...base,
             // 显示名只来自人工填写，或引擎注释里的业务名；绝不对表名做「机翻」
             displayName: prev.displayName || nameFromComment(base.comment),
-            sensitivity: prev.sensitivity === "internal" ? sensitivity : prev.sensitivity,
           })
           .where(eq(objects.id, prev.id));
         existingKey.delete(key);
@@ -106,14 +105,18 @@ export async function scanDatasource(datasourceId: string, opts: ScanOptions = {
           ...base,
           // 首次扫描：优先使用引擎注释中的业务名，没有则留空（表名原样展示）
           displayName: nameFromComment(base.comment),
-          sensitivity,
           description: "",
           popularity: 0,
         });
         added++;
       }
 
-      const prevCols = await db.select().from(columns).where(eq(columns.objectId, objectId!));
+      /**
+       * 上一版扫描结果从**权威源** `fields` 读，不再读 `columns`。
+       * `columns` 已退出历史（见 db/migrate.ts 的 dropColumnsTable），
+       * 原生字段的唯一存储是 `fields` + `native_fields`。
+       */
+      const prevCols = await loadColumnsOfObjects([objectId!]);
       const prevColMap = new Map(prevCols.map((c) => [c.name, c]));
       for (const c of t.columns) {
         const prevCol = prevColMap.get(c.name);
@@ -134,24 +137,15 @@ export async function scanDatasource(datasourceId: string, opts: ScanOptions = {
           isPk: c.isPk ? 1 : 0,
           isNullable: c.nullable ? 1 : 0,
         };
-        let colId = prevCol?.id;
-        if (prevCol) {
-          await db.update(columns).set(values).where(eq(columns.id, prevCol.id));
-        } else {
-          colId = newId("col");
-          await db.insert(columns).values({ id: colId, objectId: objectId!, stats: "{}", ...values });
-        }
-        // 同步到统一字段实体（fields + native_fields）：派生字段依赖它存在
-        if (colId) await upsertNativeField(objectId!, colId, values);
+        /** 列 id 由物理位置以外的稳定规则推导，见 fields/sync.ts 的 fieldIdOfColumn */
+        const colId = prevCol?.id ?? newId("col");
+        await upsertNativeField(objectId!, colId, values);
         colCount++;
       }
       // 源端已删除的字段
       const currentNames = new Set(t.columns.map((c) => c.name));
       for (const pc of prevCols) {
-        if (!currentNames.has(pc.name)) {
-          await db.delete(columns).where(eq(columns.id, pc.id));
-          await deleteNativeFieldOfColumn(pc.id);
-        }
+        if (!currentNames.has(pc.name)) await deleteNativeFieldOfColumn(pc.id);
       }
     }
 
@@ -242,14 +236,6 @@ export async function scanDatasource(datasourceId: string, opts: ScanOptions = {
   }
 }
 
-function deriveTableSensitivity(t: TableMeta): "public" | "internal" | "confidential" | "restricted" {
-  const hits = t.columns.filter((c) => classifyColumn(c.name, c.comment).classification !== "none");
-  if (hits.some((c) => classifyColumn(c.name, c.comment).classification === "pii")) return "confidential";
-  if (hits.some((c) => classifyColumn(c.name, c.comment).classification === "financial")) return "confidential";
-  if (hits.length > 0) return "internal";
-  return "internal";
-}
-
 /** 采样画像：空值率 / 基数 / 最小最大值 / 样例值 */
 async function profileTable(datasourceId: string, dialect: string, t: TableMeta) {
   const src = await getDriver(datasourceId);
@@ -258,7 +244,12 @@ async function profileTable(datasourceId: string, dialect: string, t: TableMeta)
   const sample = await src.driver.execute(sampleSql, { timeoutMs: 30_000, maxRows: 200 });
   const rows = sample.rows;
   const total = rows.length || 1;
-  const dbCols = await db.select().from(columns).where(eq(columns.objectId, (await findObjectId(datasourceId, t)) ?? ""));
+  /**
+   * 采样统计写到 `native_fields.stats`（原生字段的物理事实之一）。
+   * 历史实现写的是 `columns.stats`——而 `native_fields.stats` 从建表起就没有任何写入方，
+   * 一直是 `"{}"`，于是「样例值命中加分」在切到 `fields` 之后会静默失效。
+   */
+  const dbCols = await loadColumnsOfObjects([(await findObjectId(datasourceId, t)) ?? ""]);
   for (const c of dbCols) {
     const values = rows.map((r) => Object.entries(r).find(([k]) => k.toLowerCase() === c.name.toLowerCase())?.[1]);
     const present = values.filter((v) => v !== null && v !== undefined);
@@ -273,7 +264,10 @@ async function profileTable(datasourceId: string, dialect: string, t: TableMeta)
       max: numeric.length === present.length && numeric.length ? Math.max(...numeric) : present.length ? String(sortMax(present)) : null,
       samples: Array.from(new Set(present.map((v) => String(v)))).slice(0, 5),
     };
-    await db.update(columns).set({ stats: toJson(stats) }).where(eq(columns.id, c.id));
+    await db
+      .update(nativeFields)
+      .set({ stats: toJson(stats) })
+      .where(eq(nativeFields.fieldId, fieldIdOfColumn(c.id)));
   }
 }
 

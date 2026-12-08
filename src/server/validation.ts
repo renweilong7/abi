@@ -8,8 +8,6 @@ export const PERMISSIONS = {
   "scan:run": "触发元数据扫描与探查",
   "metric:read": "查看指标",
   "metric:write": "维护指标口径",
-  "quality:read": "查看质量规则与结果",
-  "quality:write": "维护质量规则并执行",
   "ask:use": "使用智能问数",
   "data:export": "导出数据（把查询结果下载成文件）",
   "user:read": "查看用户与角色",
@@ -112,22 +110,6 @@ export const metricInput = z.object({
   status: z.enum(["draft", "certified", "deprecated"]).default("draft"),
 });
 
-export const qualityRuleInput = z.object({
-  name: z.string().min(1, "请填写规则名称"),
-  datasourceId: z.string().min(1),
-  schemaName: z.string().default(""),
-  tableName: z.string().min(1, "请填写表名"),
-  columnName: z.string().default(""),
-  dimension: z.enum(["completeness", "uniqueness", "validity", "timeliness", "accuracy"]).default("completeness"),
-  type: z.enum(["not_null", "unique", "range", "enum", "regex", "freshness", "custom", "row_count"]),
-  threshold: z.coerce.number().default(0),
-  expression: z.string().default(""),
-  severity: z.enum(["low", "medium", "high"]).default("medium"),
-  enabled: z.coerce.boolean().default(true),
-  schedule: z.enum(["hourly", "daily", "weekly", "manual"]).default("daily"),
-  owner: z.string().default(""),
-});
-
 export const modelInput = z.object({
   name: z.string().min(1, "请填写名称"),
   baseUrl: z.string().min(1, "请填写 Base URL"),
@@ -187,7 +169,6 @@ export const settingsInput = z.object({
 
 export type ScopeInput = z.infer<typeof scopeInput>;
 export type MetricInput = z.infer<typeof metricInput>;
-export type QualityRuleInput = z.infer<typeof qualityRuleInput>;
 export type ModelInput = z.infer<typeof modelInput>;
 export type UserInput = z.infer<typeof userInput>;
 export type RoleInput = z.infer<typeof roleInput>;

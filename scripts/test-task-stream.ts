@@ -289,7 +289,6 @@ test("检索结果只登记一条线索，不把全部候选当成「用到的�
         { objectId: "o3", name: "noise_table", schemaName: "public" },
       ],
       metrics: [{ id: "m1", name: "退货率", agg: "ratio" }],
-      glossary: [{ term: "退货", definition: "已退款订单" }],
       unmatchedTokens: ["门店"],
     }),
   );

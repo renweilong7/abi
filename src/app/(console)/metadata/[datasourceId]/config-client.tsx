@@ -18,9 +18,7 @@ import {
 } from "lucide-react";
 import { PageHeader, ProgressBar } from "@/components/ui/primitives";
 import { Select, Switch } from "@/components/ui/select";
-import { QualityRuleModal, type QualityRule } from "@/components/govern/quality-rule-modal";
-import { SynonymModal } from "@/components/govern/synonym-modal";
-import { CLASS_LABEL, KIND_LABEL, ROLE_LABEL, SENS, SEMANTIC_LABEL } from "./labels";
+import { CLASS_LABEL, KIND_LABEL, ROLE_LABEL, SEMANTIC_LABEL } from "./labels";
 import type { Column, DefaultFilterTree, TagOption, TableNode } from "./types";
 import { Crumb } from "./_components/crumb";
 import { ColumnForm } from "./_components/column-form";
@@ -99,9 +97,6 @@ export function FieldsConfig({
   const [onlyConfigured, setOnlyConfigured] = useState<"all" | "configured" | "empty">("all");
   const [saving, setSaving] = useState(false);
   const [tableModal, setTableModal] = useState(false);
-  const [synonymModal, setSynonymModal] = useState(false);
-  const [ruleModal, setRuleModal] = useState<{ rule: QualityRule | null; columnName?: string } | null>(null);
-  const [runningRule, setRunningRule] = useState<string | null>(null);
 
   // 左侧本地的表/字段副本（保存后即时回显，无需整页刷新）
   const [local, setLocal] = useState<TableNode[]>(tables);
@@ -230,7 +225,6 @@ export function FieldsConfig({
     displayName?: string;
     description?: string;
     owner?: string;
-    sensitivity?: string;
     certified?: boolean;
     timeDimension?: string;
     /** 业务粒度键：选哪些列唯一定位一行 */
@@ -292,20 +286,6 @@ export function FieldsConfig({
     } catch (e) {
       setLocal(prev);
       toast.push({ kind: "error", title: "保存失败", description: (e as Error).message });
-    }
-  }
-
-  /** 执行单条质量规则（接口约定：POST { action: "run", id }） */
-  async function runRule(ruleId: string) {
-    setRunningRule(ruleId);
-    try {
-      await api(`/api/quality`, { method: "POST", body: JSON.stringify({ action: "run", id: ruleId }) });
-      toast.push({ kind: "success", title: "规则已执行" });
-      router.refresh();
-    } catch (e) {
-      toast.push({ kind: "error", title: "执行失败", description: (e as Error).message });
-    } finally {
-      setRunningRule(null);
     }
   }
 
@@ -640,7 +620,6 @@ export function FieldsConfig({
                         <>
                           <span className="badge-slate">{selTable.kind === "view" ? "视图" : "表"}</span>
                           <span className="badge-slate font-mono">{selTable.schema}</span>
-                          <span className={SENS[selTable.sensitivity]?.tone ?? "badge-slate"}>{SENS[selTable.sensitivity]?.label ?? selTable.sensitivity}</span>
                           {selTable.certified && <span className="badge-amber">已认证</span>}
                           <span className="badge-slate">{selTable.columns.length} 字段</span>
                           <span className="num text-[11.5px] text-slate-400">
@@ -687,16 +666,12 @@ export function FieldsConfig({
                   canWrite={canWrite}
                   canSyncFk={canSyncFk}
                   saving={saving}
-                  runningRule={runningRule}
                   onPatchTable={(patch) => void patchTable(patch)}
                   onTableSaved={(patch) => patchLocalTable(selTable.id, patch)}
                   onToggleSemantic={(next) => void toggleSemantic(next)}
                   onToggleAllColumns={(v) => void toggleAllColumns(v)}
                   onPatchColumn={(columnId, patch) => void patchColumn(columnId, patch)}
                   onInferAll={() => void inferAll()}
-                  onOpenSynonym={() => setSynonymModal(true)}
-                  onOpenRule={(rule, columnName) => setRuleModal({ rule, columnName })}
-                  onRunRule={(id) => void runRule(id)}
                   onPickColumn={(columnId) => setSel({ tableId: selTable.id, columnId })}
                 />
               )}
@@ -714,30 +689,6 @@ export function FieldsConfig({
             onSaved={(patch) => {
               setTableModal(false);
               if (patch) patchLocalTable(selTable.id, patch);
-              router.refresh();
-            }}
-          />
-          <SynonymModal
-            open={synonymModal}
-            onClose={() => setSynonymModal(false)}
-            onSaved={() => {
-              setSynonymModal(false);
-              router.refresh();
-            }}
-            datasourceId={datasource.id}
-            tableId={selTable.id}
-            tableName={selTable.name}
-            columns={selTable.columns.map((c) => ({ name: c.name, displayName: c.displayName, comment: c.comment }))}
-          />
-          <QualityRuleModal
-            open={Boolean(ruleModal)}
-            table={{ id: selTable.id, datasourceId: datasource.id, schema: selTable.schema, name: selTable.name }}
-            columns={selTable.columns.map((c) => ({ name: c.name, comment: c.comment, dataType: c.dataType }))}
-            rule={ruleModal?.rule ?? null}
-            presetColumn={ruleModal?.columnName}
-            onClose={() => setRuleModal(null)}
-            onSaved={() => {
-              setRuleModal(null);
               router.refresh();
             }}
           />
