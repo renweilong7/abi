@@ -359,10 +359,22 @@ export const semanticRelations = sqliteTable(
   "semantic_relations",
   {
     id: id(),
-    datasourceId: text("datasource_id").notNull(),
+    /**
+     * **左端表所属的数据源**。
+     *
+     * 与 `rightDatasourceId` 一起构成这条边的两个端点。绝大多数关系两端同库
+     * （`leftDatasourceId === rightDatasourceId`），此时它就是过去那个
+     * 「这条边属于哪个库」的含义。
+     *
+     * 两端分开存（而不是「归属库 + 可选的另一端」）是为了让边**本身对称**：
+     * 一个查询无论从哪一端进来，都能用同一个条件找到它，不必区分「主端/从端」。
+     */
+    leftDatasourceId: text("left_datasource_id").notNull(),
     leftTableId: text("left_table_id").notNull(),
     /** JSON string[]，与 rightColumn 按下标配对 */
     leftColumn: text("left_column").notNull(),
+    /** **右端表所属的数据源**。跨库关系时与 `leftDatasourceId` 不同 */
+    rightDatasourceId: text("right_datasource_id").notNull(),
     rightTableId: text("right_table_id").notNull(),
     /** JSON string[] */
     rightColumn: text("right_column").notNull(),

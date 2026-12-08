@@ -289,7 +289,7 @@ const reader = await openDriver("postgresql", {
 });
 const rows = await reader.execute("SELECT count(*)::int AS n FROM fact_orders WHERE is_deleted = false");
 reader.close();
-const relCount = await db.select().from(semanticRelations).where(eq(semanticRelations.datasourceId, dsId)).all();
+const relCount = await db.select().from(semanticRelations).where(eq(semanticRelations.leftDatasourceId, dsId)).all();
 console.log(`冒烟：关联关系 ${relCount.length} 条，fact_orders.is_deleted=false ${rows.rows[0]?.n} 行`);
 if (relCount.length < 15) throw new Error(`外键关系只有 ${relCount.length} 条，期望 >= 15`);
 console.log("\n✓ 评测环境就绪");

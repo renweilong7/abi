@@ -146,9 +146,10 @@ export const DDL: string[] = [
   )`,
   `CREATE TABLE IF NOT EXISTS semantic_relations (
     id TEXT PRIMARY KEY,
-    datasource_id TEXT NOT NULL,
+    left_datasource_id TEXT NOT NULL,
     left_table_id TEXT NOT NULL,
     left_column TEXT NOT NULL DEFAULT '[]',
+    right_datasource_id TEXT NOT NULL,
     right_table_id TEXT NOT NULL,
     right_column TEXT NOT NULL DEFAULT '[]',
     join_type TEXT NOT NULL DEFAULT 'left',

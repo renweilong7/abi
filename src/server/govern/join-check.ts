@@ -23,7 +23,7 @@
  */
 import { db } from "@/server/db";
 import { objects, semanticRelations } from "@/server/db/schema";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, or } from "drizzle-orm";
 import { parseCols } from "@/server/govern/relation-cols";
 import { scanFromTables, cteNames } from "@/server/policy/scope";
 import { parseSql } from "@/server/sql/ast";
@@ -82,9 +82,17 @@ function norm(name: string): string {
  * 返回的是**表名**而不是 objectId：它要出现在给模型看的 warning 里，id 对模型没有意义。
  * 不是目录里的表（CTE / 子查询别名）返回 null。
  */
-function resolveTable(raw: string, byName: Map<string, true>): string | null {
-  const bare = norm(raw).split(".").pop() ?? "";
-  return byName.has(bare) ? bare : null;
+function resolveTable(raw: string, byName: Map<string, string>): string | null {
+  const n = norm(raw);
+  /** ① 整串命中：SQL 里写了 `ds_id.table` 这种限定名（跨库场景的写法） */
+  if (byName.has(n)) {
+    const v = byName.get(n)!;
+    // 限定名条目直接返回自身；裸名条目返回它映射到的节点
+    return v;
+  }
+  /** ② 退化为最后一段：同库场景的裸表名（含 schema 前缀时取表名） */
+  const bare = n.split(".").pop() ?? "";
+  return byName.has(bare) ? byName.get(bare)! : null;
 }
 
 /**
@@ -178,7 +186,8 @@ type GovEdge = {
  */
 export type JoinGovernance = {
   /** 表名（小写）→ 是否存在（用于判断 SQL 里的引用是不是一张真表） */
-  byName: Map<string, true>;
+  /** 可解析的表名（限定名 + 裸名）→ 节点名 */
+  byName: Map<string, string>;
   adj: Map<string, { edge: GovEdge; otherId: string }[]>;
   /**
    * 可选的**表名预解析**：把 SQL 里的原始引用翻译成一个或多个治理表名。
@@ -229,10 +238,42 @@ async function loadGovernanceForDatasources(datasourceIds: string[]): Promise<Jo
     db
       .select()
       .from(semanticRelations)
-      .where(and(inArray(semanticRelations.datasourceId, datasourceIds), eq(semanticRelations.enabled, 1))),
+      .where(
+        and(
+          or(
+            inArray(semanticRelations.leftDatasourceId, datasourceIds),
+            inArray(semanticRelations.rightDatasourceId, datasourceIds),
+          ),
+          eq(semanticRelations.enabled, 1),
+        ),
+      ),
   ]);
-  const idToName = new Map(objs.map((o) => [o.id, o.name.toLowerCase()]));
-  const byName = new Map(objs.map((o) => [o.name.toLowerCase(), true as const]));
+  /**
+   * 节点命名：**多库场景用「库.表」限定名**，单库场景保持裸表名。
+   *
+   * 为什么区分：`byName` / `adj` 都以表名为键。若两个库都有 `orders`，
+   * 裸名会把它们合并成同一个节点——跨库边 A.orders ↔ B.orders 会被当成自关联
+   * 直接跳过，无关的边也可能张冠李戴。
+   *
+   * 只在**确实涉及多个数据源**时才加前缀：同库场景 SQL 写裸表名，
+   * 加前缀会让 `keysBetween` 的前缀匹配全部失效。
+   */
+  const qualified = new Set(objs.map((o) => o.datasourceId)).size > 1;
+  const nodeName = (o: { datasourceId: string; name: string }) =>
+    qualified ? `${o.datasourceId}.${o.name.toLowerCase()}` : o.name.toLowerCase();
+  const idToName = new Map(objs.map((o) => [o.id, nodeName(o)]));
+  /**
+   * 可解析的节点名 → 节点名（值就是节点名本身）。
+   *
+   * 同时登记**限定名**与**裸名**：多库时裸名可能对应多个节点，
+   * 只保留第一个作为兜底（真正精确的解析走限定名，见 `resolveTable`）。
+   */
+  const byName = new Map<string, string>();
+  for (const o of objs) {
+    const full = nodeName(o);
+    byName.set(full, full);
+    if (!byName.has(o.name.toLowerCase())) byName.set(o.name.toLowerCase(), full);
+  }
   const adj = new Map<string, { edge: GovEdge; otherId: string }[]>();
   const link = (a: string, b: string, e: GovEdge) => {
     const list = adj.get(a) ?? [];
@@ -242,7 +283,8 @@ async function loadGovernanceForDatasources(datasourceIds: string[]): Promise<Jo
   for (const r of rels) {
     const left = idToName.get(r.leftTableId);
     const right = idToName.get(r.rightTableId);
-    if (!left || !right || left === right) continue;
+    // 判「同一张表」而非「同名」：多库模式下 A.orders ↔ B.orders 是合法的跨库边
+    if (!left || !right || r.leftTableId === r.rightTableId) continue;
     const leftCols = parseCols(r.leftColumn);
     const rightCols = parseCols(r.rightColumn);
     const edge: GovEdge = {
@@ -430,7 +472,17 @@ function keysBetween(onKeys: [string, string][], a: string, b: string): string[]
 function toOrderedPairs(sqlKeys: string[], _a: string): [string, string][] {
   return sqlKeys.map((k) => {
     const [l, r] = k.split(" = ").map((s) => s.trim()) as [string, string];
-    return [l.split(".")[1] ?? l, r.split(".")[1] ?? r];
+    /**
+     * 取**最后一段**作为列名，不能用 `split(".")[1]`：
+     * 多库场景的节点名是「库.表」（`ds_x.fact_orders`），
+     * 拼出来的键是 `ds_x.fact_orders.order_id`，索引 1 拿到的是表名而不是列名，
+     * 于是正确键也会被判成 `key_mismatch`。
+     */
+    const col = (s: string) => {
+      const parts = s.split(".");
+      return parts[parts.length - 1] ?? s;
+    };
+    return [col(l), col(r)];
   });
 }
 

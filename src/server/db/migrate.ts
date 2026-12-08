@@ -52,6 +52,10 @@ const COLUMNS: { table: string; column: string; ddl: string }[] = [
   { table: "semantic_relations", column: "description", ddl: "ALTER TABLE semantic_relations ADD COLUMN description TEXT NOT NULL DEFAULT ''" },
   { table: "semantic_relations", column: "created_by", ddl: "ALTER TABLE semantic_relations ADD COLUMN created_by TEXT NOT NULL DEFAULT ''" },
   { table: "semantic_relations", column: "created_at", ddl: "ALTER TABLE semantic_relations ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0" },
+  // 跨库关联：两端各自记数据源。老库的 `datasource_id` 由 migrateRelationDatasourceIds() 重命名而来，
+  // 所以这两条只对新库/缺列场景生效。
+  { table: "semantic_relations", column: "left_datasource_id", ddl: "ALTER TABLE semantic_relations ADD COLUMN left_datasource_id TEXT NOT NULL DEFAULT ''" },
+  { table: "semantic_relations", column: "right_datasource_id", ddl: "ALTER TABLE semantic_relations ADD COLUMN right_datasource_id TEXT NOT NULL DEFAULT ''" },
   { table: "semantic_relations", column: "updated_at", ddl: "ALTER TABLE semantic_relations ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0" },
   // 轨迹：模型与工具调用的完整记录（DSH 风格轨迹面板的数据源）
   { table: "turns", column: "trace", ddl: "ALTER TABLE turns ADD COLUMN trace TEXT NOT NULL DEFAULT '[]'" },
@@ -126,6 +130,14 @@ export async function migrate(): Promise<string[]> {
    * `no such table`。用一个集合显式声明，避免每加一张删除表都要改这里。
    */
   const DROPPED_TABLES = new Set(["columns", "glossary", "metrics", "semantic_terms", "quality_rules", "quality_results"]);
+
+  /**
+   * 必须先做：把老的 `datasource_id` 改名为 `left_datasource_id` 并回填 right。
+   * 否则下面的补列循环会用空串默认值新增同义列，导致数据分居两列。
+   */
+  const relDs = await migrateRelationDatasourceIds();
+  if (relDs) applied.push(`semantic_relations(${relDs} 条关联改为双端数据源，同库关系 right=left)`);
+
   for (const c of COLUMNS) {
     if (DROPPED_TABLES.has(c.table)) continue;
     const info = await client.execute(`PRAGMA table_info(${c.table})`);
@@ -417,6 +429,51 @@ async function dropSemanticTermsTable(): Promise<{ dropped: boolean; moved: numb
   await client.execute("DROP INDEX IF EXISTS st_term_idx");
   await client.execute("DROP TABLE semantic_terms");
   return { dropped: true, moved, total: terms.rows.length };
+}
+
+/**
+ * 关联关系的 `datasource_id` → 双端 `left_datasource_id` / `right_datasource_id`。
+ *
+ * 为什么改成对称双端：一条边天然有两个端点。只记「归属库」时，跨库关系会出现
+ * 「挂在左库上、从右库看不见」的不对称，查询必须区分主端/从端。两端各记一个，
+ * 查询条件统一为「任一端命中」，边本身也就对称了。
+ *
+ * 老数据全都是同库关系（此前 API 直接拒绝跨库），所以 right = left 是安全的。
+ *
+ * 幂等：`datasource_id` 不存在时返回 null。
+ */
+async function migrateRelationDatasourceIds(): Promise<number | null> {
+  const info = await client.execute("PRAGMA table_info(semantic_relations)");
+  const cols = new Set(info.rows.map((r) => String(r.name)));
+  if (cols.size === 0) return null; // 表还不存在（全新库，由 DDL 直接建新结构）
+  if (!cols.has("datasource_id")) return null; // 已经迁移过
+
+  /** ① 若新列还不存在，先按旧名改名（SQLite 3.25+ 支持 RENAME COLUMN，且保留数据与索引） */
+  if (!cols.has("left_datasource_id")) {
+    await client.execute("ALTER TABLE semantic_relations RENAME COLUMN datasource_id TO left_datasource_id");
+  } else {
+    // 新列已存在（理论上不该出现）：把老列的值并过去，避免数据分居两列
+    await client.execute(
+      "UPDATE semantic_relations SET left_datasource_id = datasource_id WHERE left_datasource_id = ''",
+    );
+  }
+
+  if (!cols.has("right_datasource_id")) {
+    await client.execute(
+      "ALTER TABLE semantic_relations ADD COLUMN right_datasource_id TEXT NOT NULL DEFAULT ''",
+    );
+  }
+  /** ② 老数据一律同库：right = left */
+  const filled = await client.execute(
+    "UPDATE semantic_relations SET right_datasource_id = left_datasource_id WHERE right_datasource_id = ''",
+  );
+  const n = Number(filled.rowsAffected ?? 0);
+
+  /** ③ 清掉旧列（新结构里没有它的位置；留着会与 left 形成两份真相） */
+  if (cols.has("datasource_id")) {
+    await client.execute("ALTER TABLE semantic_relations DROP COLUMN datasource_id");
+  }
+  return n;
 }
 
 /**

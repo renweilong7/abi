@@ -12,7 +12,7 @@ import { checkJoins, extractOnKeys, type JoinGovernance } from "../src/server/go
 /* ---------------------------------------------------------------- 桩数据 */
 
 function gov(edges: { left: string; right: string; pairs: [string, string][] }[]): JoinGovernance {
-  const byName = new Map<string, true>();
+  const byName = new Map<string, string>();
   const adj = new Map<string, { edge: any; otherId: string }[]>();
   const link = (a: string, b: string, e: any) => {
     const list = adj.get(a) ?? [];
@@ -20,8 +20,8 @@ function gov(edges: { left: string; right: string; pairs: [string, string][] }[]
     adj.set(a, list);
   };
   edges.forEach((e, i) => {
-    byName.set(e.left, true);
-    byName.set(e.right, true);
+    byName.set(e.left, e.left);
+    byName.set(e.right, e.right);
     const edge = { id: `r${i}`, leftId: e.left, rightId: e.right, pairs: e.pairs, cardinality: "many_to_one" };
     link(e.left, e.right, edge);
     link(e.right, e.left, edge);
@@ -93,7 +93,7 @@ test("经中转表连上 → indirect，并给出中转表", () => {
 
 test("完全没有治理关联 → ungoverned", () => {
   const g2 = gov([{ left: "a", right: "b", pairs: [["x", "x"]] }]);
-  g2.byName.set("c", true);
+  g2.byName.set("c", "c");
   const r = checkJoins(`SELECT * FROM a JOIN c ON a.x = c.y`, g2);
   assert.equal(r.checks[0].status, "ungoverned");
   assert.match(r.warnings[0], /未经治理校验/);
