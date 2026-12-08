@@ -13,9 +13,9 @@ import {
   Activity,
 } from "lucide-react";
 import { db } from "@/server/db";
-import { datasources, objects, queryRuns, users, semanticTables } from "@/server/db/schema";
+import { datasources, objects, queryRuns, users } from "@/server/db/schema";
 import { loadAllDerivedFields } from "@/server/fields/store";
-import { desc, sql, eq, inArray } from "drizzle-orm";
+import { and, desc, sql, eq, inArray } from "drizzle-orm";
 import { can, getSessionUser } from "@/server/auth";
 import { PageHeader, StatCard, ProgressBar } from "@/components/ui/primitives";
 import { formatNumber, formatRelative } from "@/lib/utils";
@@ -39,7 +39,7 @@ export default async function OverviewPage() {
       loadAllDerivedFields(),
       db.select().from(queryRuns).where(runScope).orderBy(desc(queryRuns.createdAt)).limit(8),
       db.select({ c: sql<number>`count(*)` }).from(users),
-      db.select({ c: sql<number>`count(*)` }).from(semanticTables),
+      db.select({ c: sql<number>`count(*)` }).from(objects).where(and(eq(objects.missing, 0), eq(objects.enabled, 1))),
       db.select().from(objects).where(eq(objects.missing, 0)).orderBy(desc(objects.popularity), desc(objects.certified)).limit(6),
     ]);
 

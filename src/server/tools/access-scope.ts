@@ -11,7 +11,7 @@
  */
 import { and, eq, inArray } from "drizzle-orm";
 import { db } from "@/server/db";
-import { datasources, objects, semanticTables } from "@/server/db/schema";
+import { datasources, objects } from "@/server/db/schema";
 import { loadColumnsOfObjects, type ColumnView } from "@/server/fields/read";
 import { parseJson } from "@/lib/utils";
 import { tableAllowed, type AccessPlan } from "@/server/policy/access";
@@ -58,10 +58,11 @@ export async function loadVisibleScope(ctx: ToolContext, datasourceId?: string):
   const allObjects = datasourceIds.length ? await db.select().from(objects).where(inArray(objects.datasourceId, datasourceIds)) : [];
 
   /**
-   * 「纳入问数」开关（`semantic_tables.enabled`）。
+   * 「纳入问数」开关（`objects.enabled`，默认 1）。
    *
-   * 治理人员在元数据配置页点「移出问数召回」会删除该表的语义层记录，
-   * 因此规则是：**有启用记录才纳入**。这与 UI 上「纳入问数召回」的字面含义一致。
+   * 治理人员在元数据配置页取消勾选「纳入问数」会把它置 0；新扫描进来的表默认参与召回。
+   * 与 `fields.enabled` 对称：**默认召回，显式排除**——目的是过滤对业务无意义的对象，
+   * 而不是「人工审核通过才能用」。
    *
    * 这个约束放在这里、而不是各工具里，是因为它必须和授权同一口径：
    * `search_assets` / `browse_catalog` / `get_table_detail` / `execute_sql` /
@@ -99,20 +100,26 @@ export async function loadVisibleScope(ctx: ToolContext, datasourceId?: string):
 }
 
 /**
- * 取「已纳入问数召回」的表 id 集合（`semantic_tables.enabled = 1`）。
+ * 取「参与问数召回」的表 id 集合（`objects.enabled = 1`）。
  *
- * 语义：**没有启用记录的表不参与问数**。开关由 `/api/semantic` 的 `toggle` 维护：
- * 开启 = 插入一条 `enabled=1` 的记录，关闭 = 删除该记录。
+ * 语义：**默认召回，显式排除**。治理人员在元数据配置页取消勾选「纳入问数」才置 `enabled = 0`，
+ * 用来过滤掉对业务问数没有意义的表（纯技术日志表等）。与 `fields.enabled` 完全对称。
  *
- * 注意记录可能指向已删除的数据源（历史残留），这里按当前数据源范围过滤，
- * 避免脏记录把无意义的 id 带进集合。
+ * 历史（务必别再改回去）：这个开关原先存在 `semantic_tables.enabled` 上，且**语义相反**——
+ * 有记录才算召回，新扫描的表默认不参与（fail-closed）。那张表已经被删掉，
+ * 见 `db/schema.ts` 语义层一节与 `db/migrate.ts` 的 `mergeSemanticTablesIntoObjects`。
+ *
+ * 调用方一律经本函数取「能问哪些表」，改一处即全部生效：
+ * `search_assets` / `browse_catalog` / `get_table_detail` / `execute_sql` /
+ * `get_table_relations` / `list_datasources` 全部经由
+ * `loadVisibleScope`（或直接调本函数）取这个集合。两边各写一份必然漂移。
  */
 export async function loadRecallEnabledIds(datasourceIds: string[]): Promise<Set<string>> {
   if (datasourceIds.length === 0) return new Set();
   const rows = await db
-    .select({ objectId: semanticTables.objectId })
-    .from(semanticTables)
-    .where(and(inArray(semanticTables.datasourceId, datasourceIds), eq(semanticTables.enabled, 1)));
+    .select({ objectId: objects.id })
+    .from(objects)
+    .where(and(inArray(objects.datasourceId, datasourceIds), eq(objects.enabled, 1)));
   return new Set(rows.map((r) => r.objectId));
 }
 

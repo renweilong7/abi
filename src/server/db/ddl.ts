@@ -96,7 +96,8 @@ export const DDL: string[] = [
     default_filter TEXT NOT NULL DEFAULT '[]',
     grain TEXT NOT NULL DEFAULT '[]',
     grain_note TEXT NOT NULL DEFAULT '',
-    missing INTEGER NOT NULL DEFAULT 0
+    missing INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1
   )`,
   `CREATE UNIQUE INDEX IF NOT EXISTS objects_uq ON objects(datasource_id, schema_name, name)`,
 
@@ -142,16 +143,6 @@ export const DDL: string[] = [
     folder TEXT NOT NULL DEFAULT '',
     owner TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'draft'
-  )`,
-  `CREATE TABLE IF NOT EXISTS semantic_tables (
-    id TEXT PRIMARY KEY,
-    datasource_id TEXT NOT NULL,
-    object_id TEXT NOT NULL,
-    name TEXT NOT NULL,
-    config TEXT NOT NULL DEFAULT '{}',
-    enabled INTEGER NOT NULL DEFAULT 1,
-    note TEXT NOT NULL DEFAULT '',
-    created_at INTEGER NOT NULL DEFAULT (unixepoch())
   )`,
   `CREATE TABLE IF NOT EXISTS semantic_relations (
     id TEXT PRIMARY KEY,

@@ -217,7 +217,7 @@ type ListDatasourcesOutput = {
 - 查 `datasources` 表 + `datasource_grants` 做权限过滤
 - `accessibleTableCount` = 该数据源下 `objects` 中 `missing=0` 且用户有权限的表数
   （**不是** `certified=1`：认证是「资产质量等级」，与「能不能访问」无关）
-- `askableTableCount` = 上者 ∩ `semantic_tables.enabled=1`，与 [access-scope.ts](../src/server/tools/access-scope.ts) 的可见范围同口径
+- `askableTableCount` = 上者 ∩ `objects.enabled=1`（**默认 1**，治理人员取消勾选才置 0），与 [access-scope.ts](../src/server/tools/access-scope.ts) 的可见范围同口径
 - 性能：全部数据源的 `objects` 与「纳入问数」记录**各查一次**后在内存分组，不随数据源数量线性增加往返
 
 ---

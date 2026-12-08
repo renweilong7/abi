@@ -1,6 +1,6 @@
 import { NextRequest } from "next/server";
 import { db } from "@/server/db";
-import { objects, fields, datasources, semanticTables } from "@/server/db/schema";
+import { objects, fields, datasources } from "@/server/db/schema";
 import { loadAllDerivedFields } from "@/server/fields/store";
 import { and, desc, eq, inArray } from "drizzle-orm";
 import { requireUser, requirePermission, can } from "@/server/auth";
@@ -41,8 +41,6 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
      */
     const colIdSet = new Set(cols.map((c) => c.id));
     const derivedAll = await loadAllDerivedFields();
-    /** 该表在语义层里的记录（用于判断「是否已纳入问数」与时间维度等配置） */
-    const semTables = await db.select().from(semanticTables).where(eq(semanticTables.objectId, id));
 
     const maskRules = plan.scope.scopes.flatMap((s) => s.columnRules.filter((r) => r.datasourceId === ds.id));
 
@@ -126,10 +124,13 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
           policy: rule ? rule.action : null,
         };
       }),
-      // 表级治理配置（时间维度与语义模型开关存放在语义层表上）
-      semanticConfig: semTables.length
-        ? { id: semTables[0].id, enabled: semTables[0].enabled === 1, timeDimension: obj.timeDimension }
-        : null,
+      /**
+       * 表级治理配置：时间维度与「纳入问数」开关都在 `objects` 上（语义层表已删除）。
+       *
+       * 保留这个字段名是为了不打断已有前端；`enabled` 现在是 `objects.enabled`，
+       * **默认 true**（默认召回、显式排除），所以它不再可能为 `null`。
+       */
+      semanticConfig: { id: obj.id, enabled: obj.enabled === 1, timeDimension: obj.timeDimension },
       tableConfig: {
         timeDimension: obj.timeDimension,
         /**
@@ -143,7 +144,7 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
           const c = cols.find((x) => x.name === name);
           return { name, enabled: c ? c.enabled === 1 : false, exists: Boolean(c) };
         }),
-        inSemanticLayer: semTables.length > 0,
+        inSemanticLayer: obj.enabled === 1,
         /** 表级默认筛选：条件树（AND / OR / NOT + 括号），下游使用这张表时必须带上 */
         defaultFilter: normalizeDefaultFilter(obj.defaultFilter),
         defaultFilterSql: groupSize(normalizeDefaultFilter(obj.defaultFilter))
@@ -161,7 +162,7 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
           status: f.derived?.status ?? "draft",
           unit: f.derived?.unit ?? "",
         })),
-      inSemanticLayer: semTables.length > 0,
+      inSemanticLayer: obj.enabled === 1,
       sample,
       policy: {
         unrestricted: user.isAdmin || can(user, "catalog:write"),

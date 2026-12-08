@@ -1,7 +1,7 @@
 import { NextRequest } from "next/server";
 import { loadAllColumns } from "@/server/fields/read";
 import { db } from "@/server/db";
-import { datasources, datasourceGrants, objects, semanticTables, semanticRelations, fields, nativeFields, derivedFields } from "@/server/db/schema";
+import { datasources, datasourceGrants, objects, semanticRelations, fields, nativeFields, derivedFields } from "@/server/db/schema";
 import { metricsCountByObject } from "@/server/fields/store";
 import { eq, inArray } from "drizzle-orm";
 import { requirePermission, requireUser, can } from "@/server/auth";
@@ -38,7 +38,6 @@ export async function GET() {
     const tagMap = new Map(tagList.map((t) => [t.key, t]));
     const domainsByTable = domainsByObject(cols, tagMap);
 
-    const sem = await db.select().from(semanticTables);
     /** 每张表涉及多少个指标（按指标输入字段反推，跨表指标各计一次） */
     const metricByObject = await metricsCountByObject();
 
@@ -52,7 +51,6 @@ export async function GET() {
         arr.push(lib);
         treeByDs.set(o.datasourceId, arr);
       }
-      const st = sem.find((x) => x.objectId === o.id);
       lib.tables.push({
         id: o.id,
         name: o.name,
@@ -60,7 +58,7 @@ export async function GET() {
         columns: colInfo.get(o.id)?.n ?? 0,
         sensitive: colInfo.get(o.id)?.sensitive ?? 0,
         metrics: metricByObject.get(o.id) ?? 0,
-        inSemantic: Boolean(st),
+        inSemantic: o.enabled === 1,
         /** 推导出的首个业务域；空串 = 未分类 */
         domain: (domainsByTable.get(o.id) ?? [])[0] ?? "",
       });
@@ -216,11 +214,11 @@ export async function DELETE(req: NextRequest) {
      * 为什么必须显式做：SQLite 里这些表之间**没有外键约束**（全部是应用层约定），
      * 只删 `datasources` 那一行不会带走任何东西，于是留下：
      *   objects 18 张表（含中文名等治理数据）、fields 对应字段、
-     *   semantic_relations 关联、semantic_tables「纳入问数」记录。
+     *   semantic_relations 关联（「纳入问数」开关现在在 objects.enabled 上，随 objects 一起删）。
      * 这些表此后**任何工具都访问不到**（连不上源库、也不可检索），是纯死数据；
      * 而删除确认框写的是「已扫描的表与授权会一并移除」——之前只有授权真的被删了。
      *
-     * 顺序：先删依附于表的记录（关联 / 语义表 / 字段），最后删表本身。
+     * 顺序：先删依附于表的记录（关联 / 字段），最后删表本身。
      * 口令与源库数据**不受影响**：这里只清平台内的目录与治理记录。
      */
     const ownedTables = await db.select({ id: objects.id }).from(objects).where(eq(objects.datasourceId, id));
@@ -234,8 +232,7 @@ export async function DELETE(req: NextRequest) {
       await db
         .delete(semanticRelations)
         .where(inArray(semanticRelations.rightTableId, tableIds));
-      // ② 「纳入问数」记录
-      await db.delete(semanticTables).where(eq(semanticTables.datasourceId, id));
+      // ② 「纳入问数」开关随表一起删（objects.enabled 与 objects 同生共死，无需单独清理）
       // ③ 字段实体：被指标引用的**保留并停用**（与 deleteNativeFieldOfColumn 同口径），
       //    否则派生字段的输入会悬空，类型推导与编译都会失败
       const ownedFields = await db.select({ id: fields.id }).from(fields).where(inArray(fields.objectId, tableIds));

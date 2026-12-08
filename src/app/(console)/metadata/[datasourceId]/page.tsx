@@ -1,6 +1,6 @@
 import { redirect, notFound } from "next/navigation";
 import { db } from "@/server/db";
-import { datasources, objects, semanticTables } from "@/server/db/schema";
+import { datasources, objects } from "@/server/db/schema";
 import { loadAllDerivedFields } from "@/server/fields/store";
 import { loadColumnsOfObjects } from "@/server/fields/read";
 import { and, desc, eq, inArray } from "drizzle-orm";
@@ -55,12 +55,7 @@ export default async function Page({
   const visible = allObjects.filter((o) => seeAll || tableAllowed(plan, `${o.schemaName}.${o.name}`, o.name));
   const visibleIds = visible.map((o) => o.id);
 
-  const [cols, semTables] = await Promise.all([
-    loadColumnsOfObjects(visibleIds),
-    db.select().from(semanticTables).where(eq(semanticTables.datasourceId, dsId)),
-  ]);
-
-  const semByObject = new Map(semTables.map((s) => [s.objectId, s]));
+  const cols = await loadColumnsOfObjects(visibleIds);
 
   const tagList = await loadFieldTags();
   const tagMap = new Map(tagList.map((t) => [t.key, t]));
@@ -112,8 +107,6 @@ export default async function Page({
           objCols.map((c) => ({ enabled: c.enabled === 1, tags: parseJson<string[]>(c.tags, []) })),
           tagMap,
         );
-        const sem = semByObject.get(o.id);
-        const tc = sem ? parseJson<{ showColumns?: string[] }>(sem.config, {}) : {};
         return {
           id: o.id,
           schema: o.schemaName,
@@ -134,8 +127,8 @@ export default async function Page({
           // 表级默认筛选：下游使用这张表时必须带上的条件
           defaultFilter: normalizeDefaultFilter(o.defaultFilter),
           domains,
-          inSemanticLayer: Boolean(sem),
-          showColumnsCount: tc.showColumns?.length ?? 0,
+          inSemanticLayer: o.enabled === 1,
+          showColumnsCount: 0,
           columns: objCols.map((c) => ({
             id: c.id,
             name: c.name,

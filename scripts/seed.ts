@@ -517,23 +517,15 @@ async function seedPlatform(demoTables: number, demoOrders: number) {
   // 后两条本质是谓词。这正是"同一件事填两处、模型不知道按哪个算"的来源，已按新定义清理。
   // `glossary` 表随后被整体删除：它没有任何读取方（见 db/migrate.ts 的 dropGlossaryTable）。
 
-  /* 语义层：表 + 关联 + 同义词 */
-  const semId: Record<string, string> = {};
-  const semTables = [
-    ["fact_orders", "订单"],
-    ["dim_customer", "客户"],
-    ["dim_product", "商品"],
-    ["dim_region", "区域"],
-    ["fact_visits", "访问"],
-  ];
-  for (const [tbl, alias] of semTables) {
-    const sid = id();
-    semId[tbl] = sid;
-    await db.execute({
-      sql: "INSERT INTO semantic_tables SELECT ?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM semantic_tables WHERE object_id = ?)",
-      args: [sid, dsId, objId[tbl], alias, JSON.stringify(tbl === "fact_orders" ? { timeDimension: "order_date" } : {}), 1, "", t, objId[tbl]],
-    });
+  /* 召回范围 + 语义配置（semantic_tables 已删除：开关在 objects.enabled，时间维度在 objects.time_dimension） */
+  const recallTables = ["fact_orders", "dim_customer", "dim_product", "dim_region", "fact_visits"];
+  for (const tbl of recallTables) {
+    await db.execute({ sql: "UPDATE objects SET enabled = 1 WHERE id = ?", args: [objId[tbl]] });
   }
+  await db.execute({
+    sql: "UPDATE objects SET time_dimension = ? WHERE id = ?",
+    args: ["order_date", objId.fact_orders],
+  });
   const syns: [string, string, string][] = [
     ["订单表", "table", objId.fact_orders],
     ["客户表", "table", objId.dim_customer],

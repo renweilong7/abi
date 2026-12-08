@@ -1,7 +1,7 @@
 import { NextRequest } from "next/server";
 import { z } from "zod";
 import { db } from "@/server/db";
-import { fields, derivedFields, objects, datasources, semanticTables } from "@/server/db/schema";
+import { fields, derivedFields, objects, datasources } from "@/server/db/schema";
 import { eq, inArray } from "drizzle-orm";
 import { requirePermission, can, requireUser } from "@/server/auth";
 import { handle, json, fail } from "@/server/http";
@@ -391,7 +391,6 @@ export async function PUT(req: NextRequest) {
       const sub = await resolveNativeInputs(f.id);
       for (const n of sub.natives) if (n.objectId) tables.add(n.objectId);
     }
-    void semanticTables;
     void json;
     return Response.json({ ok: true, type, format: formatOfType(type), crossTable: tables.size > 1, tableCount: tables.size });
   });

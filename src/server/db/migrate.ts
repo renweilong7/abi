@@ -28,6 +28,9 @@ const COLUMNS: { table: string; column: string; ddl: string }[] = [
   // 加这两个字段是为了让 semantic_terms（同义词表）整体下线——「表有多个叫法」不再是独立实体。
   { table: "objects", column: "aliases", ddl: "ALTER TABLE objects ADD COLUMN aliases TEXT NOT NULL DEFAULT '[]'" },
   { table: "objects", column: "keywords", ddl: "ALTER TABLE objects ADD COLUMN keywords TEXT NOT NULL DEFAULT '[]'" },
+  // 表级召回开关：默认纳入问数，治理人员显式取消才置 0。
+  // 与 fields.enabled 对称；原先由 semantic_tables.enabled（有记录=召回，fail-closed）承担。
+  { table: "objects", column: "enabled", ddl: "ALTER TABLE objects ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1" },
   { table: "messages", column: "seq", ddl: "ALTER TABLE messages ADD COLUMN seq INTEGER NOT NULL DEFAULT 0" },
   // 澄清 checkpoint：独立于 conversations.context，避免被成功轮的 bumpConversation 覆盖
   { table: "conversations", column: "clarify_checkpoint", ddl: "ALTER TABLE conversations ADD COLUMN clarify_checkpoint TEXT NOT NULL DEFAULT ''" },
@@ -193,6 +196,17 @@ export async function migrate(): Promise<string[]> {
   if (droppedQuality) {
     applied.push(
       `quality_rules / quality_results(表已删除：无任何工具消费，丢弃 ${droppedQuality.rules} 条规则、${droppedQuality.results} 条结果)`,
+    );
+  }
+
+  /**
+   * 必须排在 `purgeOrphanObjects` 之前：那个函数还在读 `semantic_tables` 统计孤儿语义记录，
+   * 表删掉之后它的 SQL 会直接报错。
+   */
+  const mergedSemantic = await mergeSemanticTablesIntoObjects();
+  if (mergedSemantic) {
+    applied.push(
+      `semantic_tables(表已删除：召回开关并入 objects.enabled；${mergedSemantic.total} 条记录中 ${mergedSemantic.excluded} 条为显式排除)`,
     );
   }
 
@@ -403,6 +417,47 @@ async function dropSemanticTermsTable(): Promise<{ dropped: boolean; moved: numb
 }
 
 /**
+ * 把 `semantic_tables.enabled` 并入 `objects.enabled`，然后删除整张表。
+ *
+ * 为什么删（而不是留着当「表级召回配置」）：
+ *   这张表原本是「语义模型成员表」——有记录才参与问数（fail-closed）。`e7bdae1`
+ *   把召回改成页面开关后，「移出召回」的实现变成**删行**，于是它退化成
+ *   「用行存在与否表达一个布尔值」。它的其余字段逐项搬走或从未落地：
+ *   `timeDimension` / `defaultFilter` / `aliases` 都已在 `objects` 上，
+ *   `config.defaultFilters` 与 `config.columnOverrides` 没有任何读取方
+ *   （库里的 `config` 实际全是 `{}`）。
+ *
+ * 为什么保留语义是「有记录才召回」会更好（**但本迁移不这么做**）：
+ *   那等于把 437 张从未被人工确认过的表默认放进召回。本次统一按产品决策走
+ *   「默认召回、显式排除」（与 `fields.enabled` 对称），因此：
+ *     - `semantic_tables` 里 `enabled = 0` 的表 → `objects.enabled = 0`（保留显式排除）
+ *     - 没有记录的其余表 → `objects.enabled` 保持默认 1（纳入召回）
+ *
+ * 幂等：表不存在时返回 null（已迁移过）。
+ */
+async function mergeSemanticTablesIntoObjects(): Promise<{ total: number; excluded: number } | null> {
+  const exists = await client.execute(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'semantic_tables'",
+  );
+  if (exists.rows.length === 0) return null;
+
+  const rows = await client.execute("SELECT object_id, enabled FROM semantic_tables");
+  let excluded = 0;
+  for (const r of rows.rows) {
+    if (Number(r.enabled) === 1) continue;
+    // 只有显式排除（enabled=0）才需要落库；enabled=1 与 objects 的默认值一致，无需写
+    await client.execute({
+      sql: "UPDATE objects SET enabled = 0 WHERE id = ?",
+      args: [String(r.object_id)],
+    });
+    excluded++;
+  }
+
+  await client.execute("DROP TABLE semantic_tables");
+  return { total: rows.rows.length, excluded };
+}
+
+/**
  * 删除质量规则相关的两张表（`quality_rules` / `quality_results`）。
  *
  * 移除理由（面向工具的设计原则）：**这块资产没有任何工具消费它**。
@@ -475,15 +530,22 @@ async function purgeOrphanObjects(): Promise<{ tables: number; relations: number
     args: [...tableIds, ...tableIds],
   });
 
-  // ② 「纳入问数」记录
-  const semCount = await client.execute({
-    sql: `SELECT count(*) AS n FROM semantic_tables WHERE object_id IN (${placeholders})`,
-    args: tableIds,
-  });
-  await client.execute({
-    sql: `DELETE FROM semantic_tables WHERE object_id IN (${placeholders})`,
-    args: tableIds,
-  });
+  // ② 「纳入问数」记录（`semantic_tables` 已并入 objects.enabled，此处仅在老库上兜底）
+  const semTableExists = await client.execute(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'semantic_tables'",
+  );
+  let semCount = 0;
+  if (semTableExists.rows.length > 0) {
+    const semRes = await client.execute({
+      sql: `SELECT count(*) AS n FROM semantic_tables WHERE object_id IN (${placeholders})`,
+      args: tableIds,
+    });
+    semCount = Number(semRes.rows[0]?.n ?? 0);
+    await client.execute({
+      sql: `DELETE FROM semantic_tables WHERE object_id IN (${placeholders})`,
+      args: tableIds,
+    });
+  }
 
   // ③ 字段实体：被指标引用的保留并停用，其余删除
   const fieldRows = await client.execute({
@@ -521,7 +583,7 @@ async function purgeOrphanObjects(): Promise<{ tables: number; relations: number
   return {
     tables: tableIds.length,
     relations: Number(relCount.rows[0]?.n ?? 0),
-    semanticTables: Number(semCount.rows[0]?.n ?? 0),
+    semanticTables: semCount,
   };
 }
 

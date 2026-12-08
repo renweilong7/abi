@@ -7,7 +7,7 @@
  *   数据接入    datasources / scan_runs
  *   数据目录    objects（扫描而来）；字段实体统一在 fields / native_fields
  *   数据治理    （指标已统一为 fields 的派生字段；质量规则已移除，见 db/migrate.ts）
- *   语义层      semantic_tables / semantic_relations（同义词已并入表/字段的别名）
+ *   语义层      semantic_relations（同义词已并入表/字段的别名；semantic_tables 已并入 objects.enabled）
  *   智能问数    model_configs / conversations / messages / query_runs
  */
 import { sqliteTable, text, integer, real, index, uniqueIndex } from "drizzle-orm/sqlite-core";
@@ -195,6 +195,23 @@ export const objects = sqliteTable(
      */
     defaultFilter: text("default_filter").notNull().default("[]"),
     missing: integer("missing").notNull().default(0), // 源端已删除
+    /**
+     * **是否参与问数召回**：默认 `1`（纳入），治理人员在元数据配置页显式取消勾选才置 `0`。
+     *
+     * 与 `fields.enabled` 是**完全对称**的一对开关：表和字段都遵循「默认召回、显式排除」。
+     * 目的不是「审核后才能用」，而是过滤掉对业务问数没有意义的对象（例如 `create_time`
+     * 这种列、或纯技术日志表），让进入模型上下文的资产都是有用的。
+     *
+     * 历史：这个职责原先由 `semantic_tables.enabled` 承担，且语义相反——
+     * **有记录才算召回**（新扫描的表默认不参与），是 fail-closed。
+     * 那张表本意是「语义模型成员表」，但它的 `name` / `config`
+     * （timeDimension / defaultFilters / columnOverrides）逐项搬到了 `objects`
+     * 或从未落地，最后只剩一个恒为 1 的 `enabled` 在起作用，且「移出召回」
+     * 的实现是**删行**——用成员资格表达一个布尔值。现统一为 `objects.enabled`。
+     *
+     * 所有「能看哪些表」的判定都必须同时过权限与这个开关，见 `tools/access-scope.ts`。
+     */
+    enabled: integer("enabled").notNull().default(1),
   },
   (t) => [uniqueIndex("objects_uq").on(t.datasourceId, t.schemaName, t.name)],
 );
@@ -309,17 +326,21 @@ export const derivedFields = sqliteTable("derived_fields", {
 
 /* ------------------------------------------------------------------ 语义层 */
 
-export const semanticTables = sqliteTable("semantic_tables", {
-  id: id(),
-  datasourceId: text("datasource_id").notNull(),
-  objectId: text("object_id").notNull(),
-  name: text("name").notNull(), // 语义模型里的表别名
-  /** JSON：{ timeDimension, defaultFilters[], columnOverrides{} } */
-  config: text("config").notNull().default("{}"),
-  enabled: integer("enabled").notNull().default(1),
-  note: text("note").notNull().default(""),
-  createdAt: integer("created_at").notNull().default(now),
-});
+/**
+ * （已删除）`semantic_tables`
+ *
+ * 它原本是「语义模型成员表」：只有被纳入语义模型的表才参与问数，`name` 存语义别名，
+ * `config` 存 `{ timeDimension, defaultFilters[], columnOverrides{} }`。
+ *
+ * 后来 `e7bdae1` 移除了「先纳入语义模型」的前置条件，把召回改成页面上的一个开关：
+ * **开 = 插一行、关 = 删一行**。从此它变成「用成员资格表达布尔值」的表，而其余职责
+ * 逐项搬走或从未落地——`timeDimension` / `defaultFilter` / `aliases` 都已在 `objects` 上，
+ * `defaultFilters` 与 `columnOverrides` 代码里没有任何读取方（本地 137 条 `config` 全是 `{}`）。
+ *
+ * 现由 `objects.enabled` 承担召回开关，与 `fields.enabled` 对称（默认召回、显式排除）。
+ * 不要重新引入「语义层副本」：`objects` 才是这些属性的唯一权威源，两份必然漂移
+ * （这正是 `objects.domain` 被删除的同类问题）。
+ */
 
 /**
  * 表间关联关系（JOIN 路径）
@@ -688,7 +709,6 @@ export type AppSetting = typeof appSettings.$inferSelect;
 export type User = typeof users.$inferSelect;
 export type Datasource = typeof datasources.$inferSelect;
 export type DbObject = typeof objects.$inferSelect;
-export type SemanticTable = typeof semanticTables.$inferSelect;
 export type ModelConfig = typeof modelConfigs.$inferSelect;
 export type TurnRow = typeof turns.$inferSelect;
 export type PersonalTokenRow = typeof personalTokens.$inferSelect;

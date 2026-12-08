@@ -1,6 +1,6 @@
 import { NextRequest } from "next/server";
 import { db } from "@/server/db";
-import { semanticRelations, objects, semanticTables } from "@/server/db/schema";
+import { semanticRelations, objects } from "@/server/db/schema";
 import { loadColumnsOfObjects } from "@/server/fields/read";
 import { and, eq, or, inArray } from "drizzle-orm";
 import { requireUser, requirePermission, can } from "@/server/auth";
@@ -396,17 +396,17 @@ export async function POST(req: NextRequest) {
       const [obj] = await db.select().from(objects).where(eq(objects.id, body.tableId)).limit(1);
       if (!obj) return fail(404, "表不存在");
 
-      const [mine, peers, semTables, existing] = await Promise.all([
+      const [mine, peers, existing] = await Promise.all([
         loadColumnsOfObjects([obj.id]),
         db.select().from(objects).where(and(eq(objects.datasourceId, obj.datasourceId), eq(objects.missing, 0))),
-        db.select().from(semanticTables).where(eq(semanticTables.datasourceId, obj.datasourceId)),
         db.select().from(semanticRelations).where(
           or(eq(semanticRelations.leftTableId, obj.id), eq(semanticRelations.rightTableId, obj.id)),
         ),
       ]);
       const peerIds = peers.filter((p) => p.id !== obj.id).map((p) => p.id);
       const peerCols = await loadColumnsOfObjects(peerIds);
-      const recallOn = new Set(semTables.filter((s) => s.enabled === 1).map((s) => s.objectId));
+      /** 纳入问数的表（objects.enabled，默认 1）：只有它们能作为关联关系端点 */
+      const recallOn = new Set(peers.filter((p) => p.enabled === 1).map((p) => p.id));
       const taken = new Set(
         existing.flatMap((r) => [
           ...parseCols(r.leftColumn).map((c) => `${r.leftTableId}.${c}`),

@@ -12,7 +12,7 @@
 import { z } from "zod";
 import { db } from "@/server/db";
 import { loadColumnsOfObjects } from "@/server/fields/read";
-import { objects, semanticTables } from "@/server/db/schema";
+import { objects } from "@/server/db/schema";
 import { and, eq } from "drizzle-orm";
 import { parseJson } from "@/lib/utils";
 import { tableAllowed } from "@/server/policy/access";
@@ -178,14 +178,14 @@ export async function getTableDetail(input: GetTableDetailInput, ctx: ToolContex
     return (order[a.semanticType] ?? 9) - (order[b.semanticType] ?? 9);
   });
 
-  // 语义层配置里的时间维度（objects.time_dimension 优先）
-  const [st] = await db
-    .select()
-    .from(semanticTables)
-    .where(and(eq(semanticTables.objectId, obj.id), eq(semanticTables.enabled, 1)))
-    .limit(1);
-  const stConfig = st ? parseJson<{ timeDimension?: string }>(st.config, {}) : {};
-  const timeDimension = obj.timeDimension || stConfig.timeDimension || "";
+  /**
+   * 时间维度：唯一权威源是 `objects.timeDimension`。
+   *
+   * 这里原先还有一条回退路径读 `semantic_tables.config.timeDimension`——那张表已删除。
+   * 不要重新引入第二来源：两个来源必然漂移，读取方各取一个就会给出不同答案
+   * （`objects.domain` 与 `semantic_tables.config.defaultFilters` 都是这么出事的）。
+   */
+  const timeDimension = obj.timeDimension;
 
   /**
    * 业务粒度：给出**可执行的粒度键**（模型能直接写 COUNT(DISTINCT a, b) 或先聚合再计数），

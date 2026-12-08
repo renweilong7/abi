@@ -137,16 +137,16 @@ export async function DELETE(req: NextRequest) {
        * 仍被某个派生字段引用的原生字段保留（标记停用），避免指标输入悬空——
        * 与扫描删列的 `deleteNativeFieldOfColumn` 同口径。
        */
-      const { fields, nativeFields, derivedFields, semanticRelations, semanticTables } = await import("@/server/db/schema");
+      const { fields, nativeFields, derivedFields, semanticRelations } = await import("@/server/db/schema");
       const { inArray } = await import("drizzle-orm");
       /**
        * 先清依附于这些表的记录，再删字段与表本身（与 `/api/datasources` DELETE 同口径）。
-       * 之前只删了字段和表，关联关系与「纳入问数」记录会留下指向不存在表的悬挂引用。
+       * 之前只删了字段和表，关联关系会留下指向不存在表的悬挂引用。
+       * 「纳入问数」开关现在在 `objects.enabled` 上，随 objects 行一起删，无需单独清理。
        */
       const tableIds = rows.map((r) => r.id);
       await db.delete(semanticRelations).where(inArray(semanticRelations.leftTableId, tableIds));
       await db.delete(semanticRelations).where(inArray(semanticRelations.rightTableId, tableIds));
-      await db.delete(semanticTables).where(inArray(semanticTables.objectId, tableIds));
       const derivedRows = await db.select({ inputs: derivedFields.inputs }).from(derivedFields);
       const referenced = new Set<string>();
       for (const d of derivedRows) {

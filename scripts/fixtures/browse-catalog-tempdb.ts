@@ -74,10 +74,9 @@ async function main() {
       "INSERT INTO objects (id,datasource_id,schema_name,name,display_name,description,certified) VALUES (?,?,?,?,?,?,?)",
       [id, ds, schema, name, display, desc, cert],
     );
-    // 纳入问数召回：没有这条记录的表不参与任何工具，夹具必须显式建
-    await ins("INSERT INTO semantic_tables (id,datasource_id,object_id,name,config,enabled) VALUES (?,?,?,?,?,?)", [
-      "sem_" + id, ds, id, name, "{}", 1,
-    ]);
+    // 纳入问数召回：开关在 objects.enabled（默认 1）。夹具显式写出，表明这些表**故意**全部纳入，
+    // 否则将来有人给夹具加一张「不该召回」的表时，默认值会悄悄把它算进去。
+    await ins("UPDATE objects SET enabled = 1 WHERE id = ?", [id]);
   }
   // 原生字段只写 fields + native_fields：columns 表已删除，字段实体是唯一存储。
   // 有 explicitFieldId 的列复用 FIELDS 里已声明的 id（那些字段被指标引用），

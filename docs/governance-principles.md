@@ -51,7 +51,7 @@
 级联范围（删除数据源 / 库时）：
 
 ```
-objects → fields + native_fields → semantic_relations / semantic_tables
+objects → fields + native_fields → semantic_relations
                                     ↓
                            被指标引用的字段：保留并停用（不删）
 ```

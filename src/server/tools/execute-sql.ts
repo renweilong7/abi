@@ -235,7 +235,7 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
     /**
      * 闸门白名单 = 用户有权访问 **且已纳入问数** 的表。
      *
-     * 「纳入问数召回」（`semantic_tables.enabled`）是治理人员对「这张表准不准用来回答业务问题」
+     * 「纳入问数召回」（`objects.enabled`，默认 1）是治理人员对「这张表准不准用来回答业务问题」
      * 的明确表态，执行层必须与检索层同口径——否则会出现「搜不到但能写 SQL 查」的裂缝，
      * 治理人员移出一张错误的表也就不起作用了。
      */

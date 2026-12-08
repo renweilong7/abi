@@ -1,6 +1,6 @@
 import { redirect } from "next/navigation";
 import { db } from "@/server/db";
-import { datasources, objects, semanticTables } from "@/server/db/schema";
+import { datasources, objects } from "@/server/db/schema";
 import { loadColumnsOfObjects } from "@/server/fields/read";
 import { eq, inArray } from "drizzle-orm";
 import { can, getSessionUser } from "@/server/auth";
@@ -26,10 +26,9 @@ export default async function Page() {
   if (!user) redirect("/login");
   if (!can(user, "catalog:read") && !can(user, "catalog:write") && !can(user, "source:read")) redirect("/");
 
-  const [dsList, allObjects, semTables] = await Promise.all([
+  const [dsList, allObjects] = await Promise.all([
     db.select().from(datasources),
     db.select().from(objects).where(eq(objects.missing, 0)),
-    db.select().from(semanticTables),
   ]);
 
   // 一次性载入授权基料，按数据源构建 plan（纯函数，无额外查询）
@@ -48,7 +47,6 @@ export default async function Page() {
   const cols = await loadColumnsOfObjects(visibleIds);
   const tagList = await loadFieldTags();
   const tagMap = new Map(tagList.map((t) => [t.key, t]));
-  const semObjects = new Set(semTables.map((s) => s.objectId));
 
   const colsByObject = new Map<string, typeof cols>();
   for (const c of cols) {
@@ -117,7 +115,7 @@ export default async function Page() {
           name: o.name,
           displayName: o.displayName,
           domains,
-          inSemanticLayer: semObjects.has(o.id),
+          inSemanticLayer: o.enabled === 1,
           certified: o.certified === 1,
           columns: objCols.length,
           pending: pend,
