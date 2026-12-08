@@ -35,7 +35,7 @@ import { expandDerivedFields } from "@/server/fields/expand";
 import { fixChineseIdentifiers } from "@/server/sql/fixup";
 import { buildSchemaIndex, qualifyTableRefs } from "@/server/sql/qualify";
 import { loadDefaultFilters } from "@/server/govern/default-filter";
-import { checkJoins, loadJoinGovernance, type JoinCheck } from "@/server/govern/join-check";
+import { checkJoins, loadJoinGovernance, loadWorkspaceJoinGovernance, type JoinCheck } from "@/server/govern/join-check";
 import { logAudit } from "@/server/audit";
 import { shouldRetryExecution } from "@/server/sql/retry";
 import { withTimeout, type Dialect, type Driver } from "@/server/connectors";
@@ -64,7 +64,7 @@ import {
 } from "@/server/workspace/store";
 import { workspaceStatus } from "@/server/workspace/pool";
 import { typeNameFromCode } from "@/server/workspace/types";
-import { RESULT_TTL_SECONDS, registerRunRow } from "./result-runs";
+import { RESULT_TTL_SECONDS, registerRunRow, type SourceTableRef } from "./result-runs";
 import { EXPORT_MAX_ROWS, buildExportSql, looksAggregated } from "@/server/export/sql";
 
 export const executeSqlInput = z.object({
@@ -235,7 +235,7 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
     /**
      * 闸门白名单 = 用户有权访问 **且已纳入问数** 的表。
      *
-     * 「纳入问数召回」（`semantic_tables.enabled`）是治理人员对「这张表准不准用来回答业务问题」
+     * 「纳入问数召回」（`objects.enabled`，默认 1）是治理人员对「这张表准不准用来回答业务问题」
      * 的明确表态，执行层必须与检索层同口径——否则会出现「搜不到但能写 SQL 查」的裂缝，
      * 治理人员移出一张错误的表也就不起作用了。
      */
@@ -367,14 +367,41 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
     rewrites.resolvedRefs = [...new Set(resolved)];
   }
 
+  /**
+   * 血统：本次查询最终读到的物理源表。
+   *
+   * 必须在这里算（`resolvedRefs` 已就绪、且早于写台账的每一条路径），
+   * 成功与失败都记——失败的查询也消耗了这些表，排查时同样需要。
+   */
+  const sourceTables = await resolveSourceTables(isWorkspace, sql, ctx, visible, rewrites.resolvedRefs ?? []);
+
   /* ================================================================ ②.6 JOIN 治理校验
    *
    * 「这条 SQL 的 JOIN 是否落在治理关系内」。放在闸门之前、用改写后的 SQL（表名已限定、派生字段已展开），
    * 此时 `scanFromTables` 拿到的引用最干净。
    *
    * only 出 warning、不拦截：治理覆盖率不可能是 100%，硬拦会把正常查询打死。
+   *
+   * 工作区模式额外需要「runId → 物理表」的逐个映射（`sourceTables` 是合并去重后的集合，
+   * 丢了「哪个 run 来自哪些表」这层关系），所以这里按上游 run 单独查一次。
    */
-  const joinCheck = await checkSqlJoins(input.datasourceId, sql);
+  const joinCheck = isWorkspace
+    ? await (async () => {
+        const upstreamIds = rewrites.resolvedRefs ?? [];
+        const upstream = await Promise.all(upstreamIds.map((id) => resolveRunMeta(id, ctx.user.id)));
+        const runIdToTables = new Map<string, string[]>();
+        const dsIds = new Set<string>();
+        for (const u of upstream) {
+          if (!u.ok || u.expired) continue;
+          runIdToTables.set(u.run.runId, u.run.sourceTables.map((t) => t.name));
+          for (const t of u.run.sourceTables) dsIds.add(t.datasourceId);
+        }
+        return checkSqlJoins(input.datasourceId, sql, {
+          datasourceIds: [...dsIds],
+          runIdToTables,
+        });
+      })()
+    : await checkSqlJoins(input.datasourceId, sql);
 
   /* ================================================================ ③ 安全闸门 */
 
@@ -636,6 +663,7 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
       errorMessage: "",
       durationMs,
       sourceRunIds: rewrites.resolvedRefs ?? [],
+      sourceTables,
       contextUsed: { origin: ctx.origin, rewrites },
       exportSql: exportSqlText,
       exportReady,
@@ -726,6 +754,7 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
       errorMessage: ranked.message.slice(0, 2000),
       durationMs,
       sourceRunIds: rewrites.resolvedRefs ?? [],
+      sourceTables,
       contextUsed: { origin: ctx.origin, rewrites },
     }).catch(() => {});
 
@@ -944,16 +973,70 @@ function buildFixHints(ranked: RankedError): string[] {
 }
 
 /**
+ * 计算本次查询的**血统**：它最终读到了哪些物理源表。
+ *
+ * 两种模式：
+ *   - 物理数据源：从 SQL 里抽出的 FROM 表 ∩ 本次可见清单（只记真实存在的物理表；
+ *     CTE、派生表、`run_cache` 之类都不算）。
+ *   - 工作区：**继承**每个上游 run 的 sourceTables 取并集。必须传递下去而不是只记
+ *     直接来源，否则多层合并（run_3 = run_1 + run_2 的汇总）会丢失最初的物理表，
+ *     而 JOIN 治理校验恰恰需要的是最初的那张表。
+ *
+ * 落库后供 `checkSqlJoins` 在 workspace 模式下把 `run_cache.<runId>` 翻译回物理表名。
+ */
+async function resolveSourceTables(
+  isWorkspace: boolean,
+  inputSql: string,
+  ctx: ToolContext,
+  visible: (typeof objects.$inferSelect)[],
+  upstreamRunIds: string[],
+): Promise<SourceTableRef[]> {
+  if (isWorkspace) {
+    const upstream = await Promise.all(upstreamRunIds.map((id) => resolveRunMeta(id, ctx.user.id)));
+    const out = new Map<string, SourceTableRef>();
+    for (const u of upstream) {
+      if (!u.ok || u.expired) continue;
+      for (const t of u.run.sourceTables) out.set(`${t.datasourceId}.${t.schema}.${t.name}`, t);
+    }
+    return [...out.values()];
+  }
+
+  /** 物理模式：SQL 里真实引用到的、且在可见清单里的表 */
+  const byBare = new Map(visible.map((o) => [o.name.toLowerCase(), o]));
+  const seen = new Map<string, SourceTableRef>();
+  for (const ref of scanFromTables(inputSql)) {
+    const bare = ref.raw.replace(/["`\[\]]/g, "").split(".").pop()?.toLowerCase() ?? "";
+    const o = byBare.get(bare);
+    if (!o) continue; // CTE / 派生字段别名 / 不可见表：不算血统
+    seen.set(o.id, { datasourceId: o.datasourceId, schema: o.schemaName, name: o.name });
+  }
+  return [...seen.values()];
+}
+
+/**
  * JOIN 治理校验：载入该数据源的关联图，比对 SQL 里的 JOIN。
  *
  * 出问题不等于「错」—— 只是「与治理配置不同」。但**反复出现的偏离本身就说明治理配置可能缺失**，
  * 所以除了下发给模型，还要落一条审计（action=`join_rule_deviation`），供治理侧反哺。
  * 审计是 fire-and-forget：绝不能因为写日志失败影响查询结果。
  */
-async function checkSqlJoins(datasourceId: string, sql: string): Promise<{ checks: JoinCheck[]; warnings: string[] }> {
+async function checkSqlJoins(
+  datasourceId: string,
+  sql: string,
+  /**
+   * 工作区模式专用：runId → 该结果读过的物理表名（来自血统 `source_tables`）。
+   *
+   * 工作区的 SQL 里只有 `run_cache.<runId>`，而关联图是按物理表名建的。
+   * 没有这层映射，工作区里的 JOIN 既不报警也不记录——是「静默跳过」而非「校验通过」，
+   * 模型看到空 warnings 会误以为安全，而跨库/多步 JOIN 恰恰只能在工作区里做。
+   */
+  workspace?: { datasourceIds: string[]; runIdToTables: Map<string, string[]> },
+): Promise<{ checks: JoinCheck[]; warnings: string[] }> {
   let result: { checks: JoinCheck[]; warnings: string[] };
   try {
-    const gov = await loadJoinGovernance(datasourceId);
+    const gov = workspace
+      ? await loadWorkspaceJoinGovernance(workspace.datasourceIds, workspace.runIdToTables)
+      : await loadJoinGovernance(datasourceId);
     result = checkJoins(sql, gov);
   } catch {
     // 关联图读不到（库异常 / 表结构问题）时静默跳过：这是辅助校验，不能拖垮主流程

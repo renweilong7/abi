@@ -29,7 +29,6 @@ export default async function Page() {
           id: t.id,
           key: t.key,
           name: t.name,
-          domain: t.domain,
           description: t.description,
           enabled: t.enabled === 1,
           sortOrder: t.sortOrder,

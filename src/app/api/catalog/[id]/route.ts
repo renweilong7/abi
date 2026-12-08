@@ -1,6 +1,6 @@
 import { NextRequest } from "next/server";
 import { db } from "@/server/db";
-import { objects, fields, datasources, semanticTables } from "@/server/db/schema";
+import { objects, fields, datasources, domains } from "@/server/db/schema";
 import { loadAllDerivedFields } from "@/server/fields/store";
 import { and, desc, eq, inArray } from "drizzle-orm";
 import { requireUser, requirePermission, can } from "@/server/auth";
@@ -14,7 +14,7 @@ import { checkPredicates, conditionTreeSql, groupSize, parseConditionTree, type 
 import { logAudit } from "@/server/audit";
 import { classifyColumn, guessColumnRole, guessSemanticType } from "@/server/govern/profile";
 import { GRAIN_NOTE_MAX_LEN, formatGrainKeys, parseGrainKeys, serializeGrainKeys, validateGrainKeys } from "@/server/govern/grain";
-import { domainSummaryFor } from "@/server/govern/field-assets";
+import { domainOf } from "@/server/govern/field-assets";
 import { loadColumnsOfObjects } from "@/server/fields/read";
 import { fieldIdOfColumn } from "@/server/fields/sync";
 import { normalizeRole } from "@/server/fields/store";
@@ -41,8 +41,10 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
      */
     const colIdSet = new Set(cols.map((c) => c.id));
     const derivedAll = await loadAllDerivedFields();
-    /** 该表在语义层里的记录（用于判断「是否已纳入问数」与时间维度等配置） */
-    const semTables = await db.select().from(semanticTables).where(eq(semanticTables.objectId, id));
+
+    /** 表级业务域：一张表至多一个，未归类为空数组 */
+    const domSelf = await domainOf(id);
+    const domainList = domSelf ? [domSelf.name] : [];
 
     const maskRules = plan.scope.scopes.flatMap((s) => s.columnRules.filter((r) => r.datasourceId === ds.id));
 
@@ -99,8 +101,8 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
         displayName: obj.displayName,
         comment: obj.comment,
         description: obj.description,
-        /** 业务域：由列标签单向推导（与 browse_catalog / 元数据页同口径） */
-        domains: (await domainSummaryFor(obj.id)).domains,
+        /** 业务域：`objects.domainId` 直接指定（与 browse_catalog / search_assets 同口径） */
+        domains: domainList,
         owner: obj.owner,
         certified: obj.certified === 1,
         rowCount: obj.rowCount,
@@ -126,10 +128,13 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
           policy: rule ? rule.action : null,
         };
       }),
-      // 表级治理配置（时间维度与语义模型开关存放在语义层表上）
-      semanticConfig: semTables.length
-        ? { id: semTables[0].id, enabled: semTables[0].enabled === 1, timeDimension: obj.timeDimension }
-        : null,
+      /**
+       * 表级治理配置：时间维度与「纳入问数」开关都在 `objects` 上（语义层表已删除）。
+       *
+       * 保留这个字段名是为了不打断已有前端；`enabled` 现在是 `objects.enabled`，
+       * **默认 true**（默认召回、显式排除），所以它不再可能为 `null`。
+       */
+      semanticConfig: { id: obj.id, enabled: obj.enabled === 1, timeDimension: obj.timeDimension },
       tableConfig: {
         timeDimension: obj.timeDimension,
         /**
@@ -143,7 +148,7 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
           const c = cols.find((x) => x.name === name);
           return { name, enabled: c ? c.enabled === 1 : false, exists: Boolean(c) };
         }),
-        inSemanticLayer: semTables.length > 0,
+        inSemanticLayer: obj.enabled === 1,
         /** 表级默认筛选：条件树（AND / OR / NOT + 括号），下游使用这张表时必须带上 */
         defaultFilter: normalizeDefaultFilter(obj.defaultFilter),
         defaultFilterSql: groupSize(normalizeDefaultFilter(obj.defaultFilter))
@@ -161,7 +166,7 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
           status: f.derived?.status ?? "draft",
           unit: f.derived?.unit ?? "",
         })),
-      inSemanticLayer: semTables.length > 0,
+      inSemanticLayer: obj.enabled === 1,
       sample,
       policy: {
         unrestricted: user.isAdmin || can(user, "catalog:write"),
@@ -177,6 +182,8 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
     await requirePermission("catalog:write");
     const { id } = await ctx.params;
     const body = await json<{
+      /** 所属业务域（传 "" 表示取消归类） */
+      domainId?: string;
       timeDimension?: string;
       /** 业务粒度键：选哪些列唯一定位一行（传 [] 表示清除） */
       grain?: unknown;
@@ -225,6 +232,23 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
       });
       // 回传归一后的树：前端拿它作为「已保存」的基准，避免两边结构不一致
       return Response.json({ ok: true, defaultFilter: tree });
+    }
+
+    // 表级：时间维度字段直接配置在表上，不依赖是否纳入语义模型
+    /**
+     * 表级：所属业务域（`objects.domainId`）。空串 = 取消归类。
+     *
+     * 直接写在表上、**不再由字段标签推导**：一张表至多一个域，
+     * 「这个域有哪些表」才答得出来，域地图里也不会把同一张表数多次。
+     */
+    if (body.domainId !== undefined) {
+      const domainId = body.domainId || "";
+      if (domainId) {
+        const [d] = await db.select().from(domains).where(eq(domains.id, domainId)).limit(1);
+        if (!d) return fail(404, "业务域不存在");
+      }
+      await db.update(objects).set({ domainId }).where(eq(objects.id, id));
+      return Response.json({ ok: true });
     }
 
     // 表级：时间维度字段直接配置在表上，不依赖是否纳入语义模型

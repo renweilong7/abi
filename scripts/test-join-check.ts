@@ -8,11 +8,12 @@
  */
 import assert from "node:assert/strict";
 import { checkJoins, extractOnKeys, type JoinGovernance } from "../src/server/govern/join-check";
+import { isPairingComplete, onCondition } from "../src/server/govern/relation-conditions";
 
 /* ---------------------------------------------------------------- 桩数据 */
 
 function gov(edges: { left: string; right: string; pairs: [string, string][] }[]): JoinGovernance {
-  const byName = new Map<string, true>();
+  const byName = new Map<string, string>();
   const adj = new Map<string, { edge: any; otherId: string }[]>();
   const link = (a: string, b: string, e: any) => {
     const list = adj.get(a) ?? [];
@@ -20,8 +21,8 @@ function gov(edges: { left: string; right: string; pairs: [string, string][] }[]
     adj.set(a, list);
   };
   edges.forEach((e, i) => {
-    byName.set(e.left, true);
-    byName.set(e.right, true);
+    byName.set(e.left, e.left);
+    byName.set(e.right, e.right);
     const edge = { id: `r${i}`, leftId: e.left, rightId: e.right, pairs: e.pairs, cardinality: "many_to_one" };
     link(e.left, e.right, edge);
     link(e.right, e.left, edge);
@@ -93,7 +94,7 @@ test("经中转表连上 → indirect，并给出中转表", () => {
 
 test("完全没有治理关联 → ungoverned", () => {
   const g2 = gov([{ left: "a", right: "b", pairs: [["x", "x"]] }]);
-  g2.byName.set("c", true);
+  g2.byName.set("c", "c");
   const r = checkJoins(`SELECT * FROM a JOIN c ON a.x = c.y`, g2);
   assert.equal(r.checks[0].status, "ungoverned");
   assert.match(r.warnings[0], /未经治理校验/);
@@ -135,6 +136,37 @@ test("extractOnKeys 只收表与表之间的等值连接", () => {
   const m = new Map([["o", "orders"], ["c", "customer"]]);
   const keys = extractOnKeys(`SELECT * FROM x ON o.customer_id = c.customer_id AND o.amt > 10`, m);
   assert.deepEqual(keys, [["orders.customer_id", "customer.customer_id"]]);
+});
+
+/**
+ * 回归：新建关联关系时两端列数不一致会崩掉整个面板。
+ *
+ * 实报路径（用户先选本表 2 列、再选对端 1 列）：
+ *   onCondition → ident(rightCols[i]) → identSql(undefined).replace → TypeError
+ * 崩在**渲染层**，表现为整块配置面板白屏，而不是一条可读的校验提示。
+ */
+test("列数不一致时 onCondition 不崩溃（只输出已配对的部分）", () => {
+  const sql = onCondition("left_t", ["data_day", "time_frame"], "right_t", ["info_date"], []);
+  assert.equal(sql, 'left_t."data_day" = right_t."info_date"');
+  assert.equal(isPairingComplete(["data_day", "time_frame"], ["info_date"]), false);
+});
+
+test("onCondition 的各种空/不配对输入都不抛异常", () => {
+  for (const [l, r] of [
+    [[], []],
+    [["a"], []],
+    [[], ["x"]],
+    [["a"], ["x", "y"]],
+    [["a", "b"], ["x"]],
+  ] as [string[], string[]][]) {
+    assert.doesNotThrow(() => onCondition("L", l, "R", r, []));
+  }
+});
+
+test("配对完整时输出全部键，且 isPairingComplete 为真", () => {
+  const sql = onCondition("L", ["a", "b"], "R", ["x", "y"], []);
+  assert.equal(sql, 'L."a" = R."x" AND L."b" = R."y"');
+  assert.equal(isPairingComplete(["a", "b"], ["x", "y"]), true);
 });
 
 console.log(`\n全部通过：${passed} passed, ${failed} failed`);

@@ -110,11 +110,38 @@ export function onCondition(
   conditions: RelationCondition[] = [],
   aliasColumn = true,
 ): string {
-  const head = leftCols.map(
-    (c, i) => `${leftTable ? leftTable + "." : ""}${aliasColumn ? ident(c) : c} = ${rightTable ? rightTable + "." : ""}${aliasColumn ? ident(rightCols[i]) : rightCols[i]}`,
-  );
+  /**
+   * 只配对**两端都有的**下标。
+   *
+   * 以前直接 `rightCols[i]`：两个数组长度不一致时（编辑初期先选了本表 2 列、
+   * 对端还没选完）会拿到 `undefined` 传给 `identSql`，在渲染层直接抛
+   * `Cannot read properties of undefined (reading 'replace')`，整个面板白屏。
+   *
+   * 这里给出确定行为：不成对的列不生成任何 SQL 片段。真正的「列数不一致」
+   * 由调用方用 `isPairingComplete()` 判断并展示提示——SQL 生成器不该替 UI 做校验。
+   */
+  const pairCount = Math.min(leftCols.length, rightCols.length);
+  const head: string[] = [];
+  for (let i = 0; i < pairCount; i++) {
+    const l = leftCols[i];
+    const r = rightCols[i];
+    if (!l || !r) continue;
+    head.push(
+      `${leftTable ? leftTable + "." : ""}${aliasColumn ? ident(l) : l} = ${rightTable ? rightTable + "." : ""}${aliasColumn ? ident(r) : r}`,
+    );
+  }
   const extra = conditions.map((c) => conditionSql(c, c.side === "LEFT" ? leftTable : rightTable, aliasColumn));
   return [...head, ...extra].join(" AND ");
+}
+
+/**
+ * 两端是否已经配成完整的一对一配对。
+ *
+ * UI 用它决定「显示 JOIN 条件」还是「提示列数不一致」，
+ * 而不是靠比较两个数组长度后再去生成可能缺段的 SQL。
+ */
+export function isPairingComplete(leftCols: string[], rightCols: string[]): boolean {
+  return leftCols.length > 0 && leftCols.length === rightCols.length;
 }
 
 /** 词法校验：列名只允许常规标识符字符（存储前再兜一道，避免怪字符进 SQL） */

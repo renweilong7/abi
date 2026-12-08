@@ -41,6 +41,8 @@ export function FieldsConfig({
   datasource,
   tables,
   tagOptions,
+  domainOptions,
+  datasourceDefaultDomain,
   focus,
   tableScopes,
   scopeUnrestricted,
@@ -51,6 +53,10 @@ export function FieldsConfig({
   datasource: { id: string; name: string; type: string; schema: string };
   tables: TableNode[];
   tagOptions: TagOption[];
+  /** 可选的业务域（表级归属用） */
+  domainOptions: { id: string; name: string }[];
+  /** 该数据源的默认域：表没单独指定时跟随它 */
+  datasourceDefaultDomain: { id: string; name: string } | null;
   /** 从 URL 带入的定位：?table=xxx&column=yyy（其它页面跳转过来时用） */
   focus?: { tableId?: string; columnId?: string };
   tableScopes: string[];
@@ -227,6 +233,8 @@ export function FieldsConfig({
     owner?: string;
     certified?: boolean;
     timeDimension?: string;
+    /** 所属业务域（空串 = 取消归类）；随 ...rest 直接 PATCH 到 /api/catalog/[id] */
+    domainId?: string;
     /** 业务粒度键：选哪些列唯一定位一行 */
     grain?: string[];
     /** 业务粒度的补充说明 */
@@ -239,9 +247,17 @@ export function FieldsConfig({
     patchLocalTable(selTable.id, patch as Partial<TableNode>);
     try {
       // defaultFilter 由 DefaultFilterCard 单独保存，这里把它从 rest 里排除掉（避免整表覆盖）
-      const { timeDimension, grain, grainNote, defaultFilter: _defaultFilter, ...rest } = patch;
+      const { timeDimension, domainId, grain, grainNote, defaultFilter: _defaultFilter, ...rest } = patch;
       if (timeDimension !== undefined) {
         await api(`/api/catalog/${selTable.id}`, { method: "PATCH", body: JSON.stringify({ timeDimension }) });
+      }
+      /**
+       * 业务域必须走单表接口 `/api/catalog/[id]`：批量接口 `/api/catalog` 只处理
+       * displayName / owner 这类字段，不认 domainId。若混进下面的 rest，
+       * 请求会成功返回、但域根本没被保存——静默丢数据。
+       */
+      if (domainId !== undefined) {
+        await api(`/api/catalog/${selTable.id}`, { method: "PATCH", body: JSON.stringify({ domainId }) });
       }
       if (grain !== undefined || grainNote !== undefined) {
         await api(`/api/catalog/${selTable.id}`, { method: "PATCH", body: JSON.stringify({ grain, grainNote }) });
@@ -660,6 +676,8 @@ export function FieldsConfig({
                   key={selTable.id}
                   datasource={datasource}
                   table={selTable}
+                  domainOptions={domainOptions}
+                  datasourceDefaultDomain={datasourceDefaultDomain}
                   tagByKey={tagByKey}
                   tableScopes={tableScopes}
                   scopeUnrestricted={scopeUnrestricted}

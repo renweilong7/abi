@@ -481,25 +481,29 @@ async function seedPlatform(demoTables: number, demoOrders: number) {
     ["fact_visits", "page_views", "INTEGER", "measure", "none", "浏览页面数", 0, ""],
     ["fact_visits", "duration_sec", "INTEGER", "measure", "none", "停留时长（秒）", 0, ""],
   ];
+  /**
+   * 字段实体：写 `fields` + `native_fields`（`columns` 表已删除，见 db/migrate.ts 的 dropColumnsTable）。
+   *
+   * 历史上这里写的是 `INSERT INTO columns`。那张表已经从 DDL 移除、并在迁移中被 drop，
+   * 于是**全新库上 `npm run db:seed` 必然报 `no such table: columns`**，
+   * 演示库连一列字段都没有。这里按 `scripts/fixtures/browse-catalog-tempdb.ts` 的口径改：
+   * 字段 id 由 `fld_` + 列 id 推导（与 `fields/sync.ts` 的 `fieldIdOfColumn` 一致）。
+   *
+   * 注意：真正的生产链路是**扫描**时由 `upsertNativeField` 建字段；这里 seed 把演示表的
+   * 字段直接写出来，是为了让「没接真实数据源也能开箱看到治理资产」。
+   */
   for (let i = 0; i < cols.length; i++) {
     const [tbl, name, type, sem, cls, comment, pk, display] = cols[i];
+    const colId = id();
+    const fieldId = `fld_${colId}`;
+    const role = sem === "measure" ? "metric" : "dimension";
     await db.execute({
-      // 列顺序：id, object_id, name, position, data_type, semantic_type, role, enabled,
-      //          comment, display_name, classification, is_pk, is_nullable, stats,
-      //          aliases, keywords, tags
-      // 后三列是字段级召回资产（见 docs/field-recall-assets-v2-concept.md），
-      // 演示数据不预置，全部给空数组 —— 新建库必须把 17 列都写全，
-      // 否则 `INSERT INTO columns SELECT` 会因为列数不匹配直接失败（开源用户第一次 `npm run db:seed` 就卡在这里）。
-      sql: "INSERT INTO columns SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM columns WHERE object_id = ? AND name = ?)",
-      args: [
-        id(), objId[tbl], name, i, type, sem,
-        // 业务角色默认：数值型→指标，其余→维度
-        sem === "measure" ? "metric" : "dimension",
-        1, /* enabled */
-        comment, display, cls, pk, name === "order_id" || name === "customer_id" ? 0 : 1, "{}",
-        "[]", "[]", "[]",
-        objId[tbl], name,
-      ],
+      sql: "INSERT INTO fields (id,object_id,key,kind,display_name,comment,position,data_type,semantic_type,role,enabled,classification,aliases,keywords,tags) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+      args: [fieldId, objId[tbl], name, "native", display || name, comment, i, type, sem, role, 1, cls, "[]", "[]", "[]"],
+    });
+    await db.execute({
+      sql: "INSERT INTO native_fields (field_id,name,is_pk,is_nullable,stats,synced_comment) VALUES (?,?,?,?,?,?)",
+      args: [fieldId, name, pk, 1, "{}", comment],
     });
   }
 
@@ -517,31 +521,38 @@ async function seedPlatform(demoTables: number, demoOrders: number) {
   // 后两条本质是谓词。这正是"同一件事填两处、模型不知道按哪个算"的来源，已按新定义清理。
   // `glossary` 表随后被整体删除：它没有任何读取方（见 db/migrate.ts 的 dropGlossaryTable）。
 
-  /* 语义层：表 + 关联 + 同义词 */
-  const semId: Record<string, string> = {};
-  const semTables = [
-    ["fact_orders", "订单"],
-    ["dim_customer", "客户"],
-    ["dim_product", "商品"],
-    ["dim_region", "区域"],
-    ["fact_visits", "访问"],
-  ];
-  for (const [tbl, alias] of semTables) {
-    const sid = id();
-    semId[tbl] = sid;
-    await db.execute({
-      sql: "INSERT INTO semantic_tables SELECT ?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM semantic_tables WHERE object_id = ?)",
-      args: [sid, dsId, objId[tbl], alias, JSON.stringify(tbl === "fact_orders" ? { timeDimension: "order_date" } : {}), 1, "", t, objId[tbl]],
-    });
+  /* 召回范围 + 语义配置（semantic_tables 已删除：开关在 objects.enabled，时间维度在 objects.time_dimension） */
+  const recallTables = ["fact_orders", "dim_customer", "dim_product", "dim_region", "fact_visits"];
+  for (const tbl of recallTables) {
+    await db.execute({ sql: "UPDATE objects SET enabled = 1 WHERE id = ?", args: [objId[tbl]] });
   }
-  const syns: [string, string, string][] = [
-    ["订单表", "table", objId.fact_orders],
-    ["客户表", "table", objId.dim_customer],
-    ["区域", "table", objId.dim_region],
-    ["渠道", "column", `${objId.fact_orders}.channel`],
+  await db.execute({
+    sql: "UPDATE objects SET time_dimension = ? WHERE id = ?",
+    args: ["order_date", objId.fact_orders],
+  });
+  /**
+   * 表级同义词 → `objects.aliases`（`semantic_terms` 表已删除，
+   * 见 db/migrate.ts 的 dropSemanticTermsTable：同义词统一到表/字段的别名）。
+   *
+   * 历史上这里写 `INSERT INTO semantic_terms`，同样是向已删除的表插入，
+   * 全新库上会报 `no such table: semantic_terms`。
+   */
+  const syns: [string, string][] = [
+    ["订单表", objId.fact_orders],
+    ["客户表", objId.dim_customer],
+    ["区域", objId.dim_region],
   ];
-  for (const [term, type, ref] of syns) {
-    await db.execute({ sql: "INSERT INTO semantic_terms SELECT ?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM semantic_terms WHERE term = ? AND target_ref = ?)", args: [id(), dsId, term, type, ref, 1, term, ref] });
+  for (const [term, objId_] of syns) {
+    const cur = await db.execute({ sql: "SELECT aliases FROM objects WHERE id = ?", args: [objId_] });
+    const raw = String((cur.rows[0] as { aliases?: string } | undefined)?.aliases ?? "[]");
+    let list: string[] = [];
+    try {
+      list = JSON.parse(raw) as string[];
+    } catch {
+      list = [];
+    }
+    if (list.includes(term)) continue;
+    await db.execute({ sql: "UPDATE objects SET aliases = ? WHERE id = ?", args: [JSON.stringify([...list, term]), objId_] });
   }
 
   /* 指标 */

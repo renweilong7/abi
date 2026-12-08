@@ -28,16 +28,37 @@ const DB = [
   ["ds_trade", "sales", "clickhouse", "ok"],
   ["ds_hr", "hr", "sqlite", "ok"],
 ];
-// 注意：objects 里**没有** domain 列（表级业务域只由列标签推导）
+// objects.domain_id 指向 domains.id；域是表级单值，不再是「字段标签 domain 的并集」
 const OBJ = [
   ["obj_orders", "ds_trade", "main", "fact_orders", "订单事实表", "每笔订单", 1],
   ["obj_returns", "ds_trade", "main", "fact_returns", "退货事实表", "每笔退货", 0],
   ["obj_emp", "ds_hr", "main", "dim_emp", "员工维度表", "员工主数据", 0],
-  // 字段没有标签 → 未分类
+  // 不指定域 → 未归类（验证域地图里的「未归类」口径）
   ["obj_legacy", "ds_trade", "main", "legacy_sales", "旧销售表", "", 0],
-  // 打了已停用的标签，不应被当成「财务结算」
+  // 归入财务结算域
   ["obj_fee", "ds_trade", "main", "fact_fee", "费用表", "费用", 0],
 ];
+/**
+ * 业务域：表级直接指定（objects.domain_id），一张表至多一个。
+ *
+ * 与字段标签完全正交：标签说明「字段的业务含义」，域回答「这张表属于哪个业务领域」。
+ * 历史上域由字段标签的 domain 并集推导——那个模型下 fact_orders 可以同时属于
+ * 多个域，域地图里也会被数多次；现在一个域就是一张表的一个属性。
+ */
+const DOMAINS = [
+  ["dom_trade", "trade", "销售交易", "订单、退货等交易类数据；【不含】员工数据"],
+  ["dom_hr", "hr", "人力资源", "员工、组织类数据；【不含】交易数据"],
+  ["dom_fin", "fin", "财务结算", "费用、结算类数据"],
+];
+/** 表 → 域 id；不在表里的就是未归类 */
+const OBJ_DOMAIN = {
+  obj_orders: "dom_trade",
+  obj_returns: "dom_trade",
+  obj_emp: "dom_hr",
+  obj_fee: "dom_fin",
+  // obj_legacy 故意不指定：验证「未归类」
+};
+
 const COL = [
   ["col_o_amt", "obj_orders", "amount", "ordertrade", "fld_n_amt"],
   ["col_o_cid", "obj_orders", "customer_id", "ordertrade", "fld_n_cid"],
@@ -69,15 +90,23 @@ async function main() {
   for (const [id, name, type, status] of DB) {
     await ins("INSERT INTO datasources (id,name,type,status) VALUES (?,?,?,?)", [id, name, type, status]);
   }
+  // 业务域：表级归属的唯一来源
+  for (const [id, key, name, description] of DOMAINS) {
+    await ins("INSERT INTO domains (id,key,name,description,core_entities,enabled,sort_order) VALUES (?,?,?,?,'[]',1,0)", [
+      id, key, name, description,
+    ]);
+  }
   for (const [id, ds, schema, name, display, desc, cert] of OBJ) {
     await ins(
       "INSERT INTO objects (id,datasource_id,schema_name,name,display_name,description,certified) VALUES (?,?,?,?,?,?,?)",
       [id, ds, schema, name, display, desc, cert],
     );
-    // 纳入问数召回：没有这条记录的表不参与任何工具，夹具必须显式建
-    await ins("INSERT INTO semantic_tables (id,datasource_id,object_id,name,config,enabled) VALUES (?,?,?,?,?,?)", [
-      "sem_" + id, ds, id, name, "{}", 1,
-    ]);
+    // 纳入问数召回：开关在 objects.enabled（默认 1）。夹具显式写出，表明这些表**故意**全部纳入，
+    // 否则将来有人给夹具加一张「不该召回」的表时，默认值会悄悄把它算进去。
+    await ins("UPDATE objects SET enabled = 1 WHERE id = ?", [id]);
+    // 业务域：显式指定，没写的就是「未归类」（obj_legacy 就是用来验证这一点的）
+    const dom = OBJ_DOMAIN[id];
+    if (dom) await ins("UPDATE objects SET domain_id = ? WHERE id = ?", [dom, id]);
   }
   // 原生字段只写 fields + native_fields：columns 表已删除，字段实体是唯一存储。
   // 有 explicitFieldId 的列复用 FIELDS 里已声明的 id（那些字段被指标引用），
@@ -91,11 +120,15 @@ async function main() {
     );
     await ins("INSERT INTO native_fields (field_id,name,is_pk,is_nullable) VALUES (?,?,?,?)", [fieldId, name, 0, 1]);
   }
-  // 标签词表由 migrate() 写入基线；这里只补两个自定义标签与一个停用标签
-  await ins("INSERT INTO field_tags (id,key,name,domain,enabled) VALUES (?,?,?,?,?)", ["tag_ordertrade", "tag:ordertrade", "交易字段", "销售交易", 1]);
-  await ins("INSERT INTO field_tags (id,key,name,domain,enabled) VALUES (?,?,?,?,?)", ["tag_return", "tag:return", "退货字段", "销售交易", 1]);
-  await ins("INSERT INTO field_tags (id,key,name,domain,enabled) VALUES (?,?,?,?,?)", ["tag_hremp", "tag:hremp", "员工字段", "人力资源", 1]);
-  await ins("INSERT INTO field_tags (id,key,name,domain,enabled) VALUES (?,?,?,?,?)", ["tag_fin", "tag:fin", "费用字段", "财务结算", 0]);
+  /**
+   * 字段标签：**只描述字段的业务含义**，不再带 domain 列
+   * （业务域已独立成 domains 表 + objects.domain_id，见 schema.ts）。
+   * 这里补两个正常标签与一个停用标签，用于验证「停用标签不参与召回」。
+   */
+  await ins("INSERT INTO field_tags (id,key,name,enabled) VALUES (?,?,?,?)", ["tag_ordertrade", "tag:ordertrade", "交易字段", 1]);
+  await ins("INSERT INTO field_tags (id,key,name,enabled) VALUES (?,?,?,?)", ["tag_return", "tag:return", "退货字段", 1]);
+  await ins("INSERT INTO field_tags (id,key,name,enabled) VALUES (?,?,?,?)", ["tag_hremp", "tag:hremp", "员工字段", 1]);
+  await ins("INSERT INTO field_tags (id,key,name,enabled) VALUES (?,?,?,?)", ["tag_fin", "tag:fin", "费用字段", 0]);
 
   // 原生字段已在上面的 COL 循环里随列一起写入；这里只补派生字段（指标）
   for (const [id, obj, key, kind] of FIELDS) {
@@ -150,8 +183,8 @@ async function main() {
   const dmap = Object.fromEntries(map.domains.map((d) => [d.domain, d.count]));
   eq(dmap["销售交易"], 2, "fact_orders + fact_returns 应属于销售交易");
   eq(dmap["人力资源"], 1, "dim_emp 应属于人力资源");
-  eq(dmap["(未分类)"], 2, "legacy_sales（无标签）与 fact_fee（标签停用）应为未分类");
-  eq(dmap["财务结算"], undefined, "停用的标签不应产生业务域");
+  eq(dmap["财务结算"], 1, "fact_fee 显式归属财务结算（域与标签停用无关）");
+  eq(dmap["(未分类)"], 1, "只有没指定域的 legacy_sales 才是未分类");
 
   const historyOnly = await run(adminCtx, { assetType: "table", domain: "销售交易" });
   const names = historyOnly.items.map((i) => i.name).sort();
@@ -160,11 +193,12 @@ async function main() {
   eq(historyOnly.items[0].name, "fact_orders", "销售交易域里只有 fact_orders 已认证");
 
   const unc = await run(adminCtx, { assetType: "table", domain: "(未分类)" });
-  eq(unc.items.map((i) => i.name).sort(), ["fact_fee", "legacy_sales"], "(未分类) 过滤应精确命中无标签的表");
+  eq(unc.items.map((i) => i.name).sort(), ["legacy_sales"], "(未分类) 过滤应精确命中未指定域的表");
 
-  /* ---- 1b) 表级不再有 domain 列：唯一来源是列标签 ---- */
+  /* ---- 1b) 域是表级单值：objects.domain_id 指向 domains.id ---- */
   const info = await client.execute("PRAGMA table_info(objects)");
-  if (info.rows.some((r) => String(r.name) === "domain")) fail("objects 表不该再有 domain 列");
+  if (info.rows.some((r) => String(r.name) === "domain")) fail("objects 表不该再有 domain 列（旧的多值字符串）");
+  if (!info.rows.some((r) => String(r.name) === "domain_id")) fail("objects 应有 domain_id 列");
 
   /* ---- 2) 指标按涉及的表归属，且尊重权限 ---- */
   const metrics = await run(adminCtx, { assetType: "metric" });

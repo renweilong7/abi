@@ -36,7 +36,7 @@ const { DDL } = await import("../../../src/server/db/ddl");
 const { migrate } = await import("../../../src/server/db/migrate");
 const { client } = await import("../../../src/server/db");
 const schema = await import("../../../src/server/db/schema");
-const { datasources, datasourceGrants, objects, fields, semanticTables, semanticRelations, scopes, fieldTags } = schema;
+const { datasources, datasourceGrants, objects, fields, semanticRelations, scopes, fieldTags } = schema;
 const { loadColumnsOfObjects } = await import("../../../src/server/fields/read");
 const { fieldIdOfColumn } = await import("../../../src/server/fields/sync");
 const { scanDatasource } = await import("../../../src/server/govern/scan");
@@ -215,15 +215,19 @@ for (const t of registry.fieldTags) {
   }
 }
 
-/* ---------------------------------------------------------------- 7. 语义表 + 指标 + 术语 */
-const semByName = new Map<string, string>();
-for (const name of ["fact_orders", "fact_order_items", "fact_returns"]) {
-  const o = objOrThrow(name);
-  const id = newId("sem");
-  await db.insert(semanticTables).values({
-    id, datasourceId: dsId, objectId: o.id, name, config: "{}", enabled: 1, note: "eval", createdAt: nowSeconds(),
-  });
-  semByName.set(name, id);
+/* ---------------------------------------------------------------- 7. 召回范围 + 指标 + 术语 */
+/**
+ * 纳入问数的表 = `objects.enabled`（默认 1）。
+ *
+ * 评测集原本靠「只给 3 张表插 semantic_tables 记录」来限定召回范围，其余 15 张不可见。
+ * 那个开关已并入 `objects.enabled` 且语义翻转为「默认召回、显式排除」，
+ * 所以这里必须**显式**把其余表置 0，否则 18 张表全部进入召回，
+ * browse_catalog 的全景计数、search_assets 的候选集都会变，评测基线会被悄悄改写。
+ */
+const RECALL_TABLES = ["fact_orders", "fact_order_items", "fact_returns"];
+for (const o of await db.select().from(objects).where(eq(objects.datasourceId, dsId)).all()) {
+  const enabled = RECALL_TABLES.includes(o.name) ? 1 : 0;
+  await db.update(objects).set({ enabled }).where(eq(objects.id, o.id));
 }
 const { createDerivedField } = await import("../../../src/server/fields/store");
 for (const m of registry.metrics.items) {
@@ -285,7 +289,7 @@ const reader = await openDriver("postgresql", {
 });
 const rows = await reader.execute("SELECT count(*)::int AS n FROM fact_orders WHERE is_deleted = false");
 reader.close();
-const relCount = await db.select().from(semanticRelations).where(eq(semanticRelations.datasourceId, dsId)).all();
+const relCount = await db.select().from(semanticRelations).where(eq(semanticRelations.leftDatasourceId, dsId)).all();
 console.log(`冒烟：关联关系 ${relCount.length} 条，fact_orders.is_deleted=false ${rows.rows[0]?.n} 行`);
 if (relCount.length < 15) throw new Error(`外键关系只有 ${relCount.length} 条，期望 >= 15`);
 console.log("\n✓ 评测环境就绪");

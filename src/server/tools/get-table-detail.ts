@@ -12,14 +12,14 @@
 import { z } from "zod";
 import { db } from "@/server/db";
 import { loadColumnsOfObjects } from "@/server/fields/read";
-import { objects, semanticTables } from "@/server/db/schema";
+import { objects } from "@/server/db/schema";
 import { and, eq } from "drizzle-orm";
 import { parseJson } from "@/lib/utils";
 import { tableAllowed } from "@/server/policy/access";
 import { loadRecallEnabledIds } from "./access-scope";
 import { normalizeDefaultFilter } from "@/server/govern/default-filter";
 import { describeGrain } from "@/server/govern/grain";
-import { loadFieldTags, tableDomains } from "@/server/govern/field-assets";
+import { loadFieldTags, domainByObject } from "@/server/govern/field-assets";
 import { conditionTreeSql, leavesOf, type PredicateGroup } from "@/server/govern/predicate";
 import type { Dialect } from "@/server/connectors";
 import { columnRuleAction, flatRules } from "./policy";
@@ -45,8 +45,12 @@ export type GetTableDetailOutput = {
   description: string;
   kind: "table" | "view" | "materialized_view";
   /**
-   * 表级业务域列表（由**启用列的标签**单向推导，与 search_assets / browse_catalog 同口径）。
-   * 空数组 = 未分类。这里不再是单个字符串：一张表可以同时属于多个业务域。
+   * 表级业务域（`objects.domainId` 直接指定，与 search_assets / browse_catalog 同口径）。
+   * 空数组 = 未分类。
+   *
+   * 保留数组形状是为了不打断已有消费方；但**一张表至多一个域**，
+   * 长度只会是 0 或 1。历史上这里是「字段标签域并集」，可以多值——
+   * 那让「这个域有哪些表」无法回答，已改为表级单值。
    */
   domains: string[];
   /**
@@ -56,7 +60,7 @@ export type GetTableDetailOutput = {
    * 新能源出力 / 联络线计划的关键列上）。召回时标签既是打分依据也是判断"该拉哪几张表"的唯一证据，
    * 只在 search_assets 里有、详情里没有，模型做表选择时就看不到它。
    */
-  tags: { key: string; name: string; domain: string; columns: string[] }[];
+  tags: { key: string; name: string; columns: string[] }[];
   certified: boolean;
   /** 时间维度字段名（为空表示未配置） */
   timeDimension: string;
@@ -178,14 +182,14 @@ export async function getTableDetail(input: GetTableDetailInput, ctx: ToolContex
     return (order[a.semanticType] ?? 9) - (order[b.semanticType] ?? 9);
   });
 
-  // 语义层配置里的时间维度（objects.time_dimension 优先）
-  const [st] = await db
-    .select()
-    .from(semanticTables)
-    .where(and(eq(semanticTables.objectId, obj.id), eq(semanticTables.enabled, 1)))
-    .limit(1);
-  const stConfig = st ? parseJson<{ timeDimension?: string }>(st.config, {}) : {};
-  const timeDimension = obj.timeDimension || stConfig.timeDimension || "";
+  /**
+   * 时间维度：唯一权威源是 `objects.timeDimension`。
+   *
+   * 这里原先还有一条回退路径读 `semantic_tables.config.timeDimension`——那张表已删除。
+   * 不要重新引入第二来源：两个来源必然漂移，读取方各取一个就会给出不同答案
+   * （`objects.domain` 与 `semantic_tables.config.defaultFilters` 都是这么出事的）。
+   */
+  const timeDimension = obj.timeDimension;
 
   /**
    * 业务粒度：给出**可执行的粒度键**（模型能直接写 COUNT(DISTINCT a, b) 或先聚合再计数），
@@ -211,19 +215,18 @@ export async function getTableDetail(input: GetTableDetailInput, ctx: ToolContex
   /* 业务域与表级标签：唯一来源是**启用列的标签**（列 → 表单向推导） */
   const tagList = await loadFieldTags();
   const tagMap = new Map(tagList.map((t) => [t.key, t]));
-  const enabledTagged = allCols
-    .filter((c) => c.enabled === 1)
-    .map((c) => ({ enabled: true, tags: parseJson<string[]>(c.tags, []) }));
-  const domains = tableDomains(enabledTagged, tagMap);
+  /** 表级业务域：`objects.domainId` 直接指定，一张表至多一个（未归类为空数组） */
+  const dom = (await domainByObject([obj.id])).get(obj.id);
+  const domains = dom ? [dom.name] : [];
 
   /** key → { 标签定义, 挂了它的列名 }，只保留仍在词表里且启用的标签 */
-  const tagIndex = new Map<string, { key: string; name: string; domain: string; columns: string[] }>();
+  const tagIndex = new Map<string, { key: string; name: string; columns: string[] }>();
   for (const c of allCols) {
     if (c.enabled !== 1) continue;
     for (const key of parseJson<string[]>(c.tags, [])) {
       const t = tagMap.get(key);
       if (!t) continue;
-      const entry = tagIndex.get(key) ?? { key, name: t.name, domain: t.domain, columns: [] };
+      const entry = tagIndex.get(key) ?? { key, name: t.name, columns: [] };
       entry.columns.push(c.name);
       tagIndex.set(key, entry);
     }

@@ -1,12 +1,12 @@
 import { redirect } from "next/navigation";
 import { db } from "@/server/db";
-import { datasources, objects, semanticTables } from "@/server/db/schema";
+import { datasources, objects } from "@/server/db/schema";
 import { loadColumnsOfObjects } from "@/server/fields/read";
 import { eq, inArray } from "drizzle-orm";
 import { can, getSessionUser } from "@/server/auth";
 import { buildAccessPlan, loadGrantsFor, loadScopeRows, tableAllowed, type AccessPlan } from "@/server/policy/access";
 import { parseJson } from "@/lib/utils";
-import { loadFieldTags, tableDomains } from "@/server/govern/field-assets";
+import { loadFieldTags, domainOfMany } from "@/server/govern/field-assets";
 import { MetadataHome } from "./metadata-client";
 
 export const dynamic = "force-dynamic";
@@ -26,10 +26,9 @@ export default async function Page() {
   if (!user) redirect("/login");
   if (!can(user, "catalog:read") && !can(user, "catalog:write") && !can(user, "source:read")) redirect("/");
 
-  const [dsList, allObjects, semTables] = await Promise.all([
+  const [dsList, allObjects] = await Promise.all([
     db.select().from(datasources),
     db.select().from(objects).where(eq(objects.missing, 0)),
-    db.select().from(semanticTables),
   ]);
 
   // 一次性载入授权基料，按数据源构建 plan（纯函数，无额外查询）
@@ -48,7 +47,9 @@ export default async function Page() {
   const cols = await loadColumnsOfObjects(visibleIds);
   const tagList = await loadFieldTags();
   const tagMap = new Map(tagList.map((t) => [t.key, t]));
-  const semObjects = new Set(semTables.map((s) => s.objectId));
+
+  /** 表级业务域：一次读完，避免逐表 N+1 */
+  const domainMap = await domainOfMany(visibleIds);
 
   const colsByObject = new Map<string, typeof cols>();
   for (const c of cols) {
@@ -90,10 +91,9 @@ export default async function Page() {
 
       for (const o of objs) {
         const objCols = colsByObject.get(o.id) ?? [];
-        const domains = tableDomains(
-          objCols.map((c) => ({ enabled: c.enabled === 1, tags: parseJson<string[]>(c.tags, []) })),
-          tagMap,
-        );
+        /** 表级业务域：objects.domainId 直接指定（一张表至多一个） */
+        const domSelf = domainMap.get(o.id);
+        const domains = domSelf ? [domSelf.name] : [];
         let pend = 0;
         let conf = 0;
         for (const c of objCols) {
@@ -117,7 +117,7 @@ export default async function Page() {
           name: o.name,
           displayName: o.displayName,
           domains,
-          inSemanticLayer: semObjects.has(o.id),
+          inSemanticLayer: o.enabled === 1,
           certified: o.certified === 1,
           columns: objCols.length,
           pending: pend,

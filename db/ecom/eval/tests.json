@@ -392,15 +392,61 @@
       ]
     },
     {
+      "id": "T24b",
+      "name": "execute_sql · 记录结果血统（sourceTables）",
+      "why": "工作区里的 JOIN 只能看到 run_cache.<runId>，而 JOIN 治理校验按物理表名查关联图。没有这层映射，工作区 JOIN 就是治理盲区——模型把 order_no 连到 order_id 既不会被发现、也不会报警，只会得到一份看起来合理的错误答案。",
+      "pre": { "tool": "execute_sql", "args": { "sql": "SELECT o.order_id, i.quantity FROM fact_orders o JOIN fact_order_items i ON o.order_id = i.order_id LIMIT 5" } },
+      "call": { "tool": "list_query_runs", "args": { "limit": 5 } },
+      "as": "admin",
+      "expect": [
+        { "kind": "list_runs_contains", "runId": "$pre.runId" },
+        { "kind": "topk_contains", "field": "runs[].sourceTables[].name", "k": 5, "values": ["fact_orders", "fact_order_items"], "optional": true, "softNote": "两张表都应出现在血统里（顶层只看最近 5 条，按需调整）" }
+      ]
+    },
+    {
       "id": "T25",
-      "name": "list_datasources · 类型过滤与方言提示",
-      "why": "方言（postgres）决定模型怎么写标识符引号；过滤失效就会把其它类型的库也混进来。",
-      "call": { "tool": "list_datasources", "args": { "type": "postgresql" } },
+      "name": "list_datasources · 按方言过滤",
+      "why": "dialect 决定模型怎么写标识符引号（postgres→\"col\"，mysql→`col`）；过滤失效会把其它方言的库混进来。入参与出参用同一套 dialect 取值，模型看到什么就传什么。",
+      "call": { "tool": "list_datasources", "args": { "dialect": "postgres" } },
       "as": "admin",
       "expect": [
         { "kind": "value", "path": "datasources.length", "eq": 1 },
-        { "kind": "value", "path": "datasources[0].type", "eq": "postgresql" },
-        { "kind": "value", "path": "datasources[0].dialect", "eq": "postgres" }
+        { "kind": "value", "path": "datasources[0].dialect", "eq": "postgres" },
+        { "kind": "absent", "path": "datasources[0].type" }
+      ]
+    },
+    {
+      "id": "T25g",
+      "name": "list_datasources · 域支持数据源级默认域继承",
+      "why": "给库设默认域后，库里没单独指定域的表应自动跟随——这是新扫描的表能自动归域的前提。夹具里库没有默认域、表也没指定，因此应是空地图 + 全部未归类；若这里出现域，说明有人在别的用例里改了库默认域没还原。",
+      "call": { "tool": "list_datasources", "args": {} },
+      "as": "admin",
+      "expect": [
+        { "kind": "value", "path": "unclassifiedTableCount", "eq": 3 },
+        { "kind": "value", "path": "domains.length", "eq": 0 }
+      ]
+    },
+    {
+      "id": "T25f",
+      "name": "list_datasources · 域地图口径与可问表一致",
+      "why": "域地图的作用是「先看地图再挑表」，所以地图里出现的域必须能直接往下查。若把「有授权但没纳入问数」的表算进去，模型会按地图去找一个实际查不到的域，白跑一轮。夹具里 3 张表可问、且都未归域，因此这里应是空列表 + unclassified=3。",
+      "call": { "tool": "list_datasources", "args": {} },
+      "as": "admin",
+      "expect": [
+        { "kind": "value", "path": "domains.length", "eq": 0 },
+        { "kind": "value", "path": "unclassifiedTableCount", "eq": 3 },
+        { "kind": "value", "path": "datasources[0].askableTableCount", "eq": 3 }
+      ]
+    },
+    {
+      "id": "T25e",
+      "name": "list_datasources · 新鲜度时间戳",
+      "why": "status=ok 只说明最近一次连接/扫描成功过，不表示元数据是新的（一次连接测试成功就会把它写回 ok）。治理人员据此判断「表结构可能是旧的」，所以必须给出原始时间。ISO 8601 字符串让模型自己算差距；从未扫描时必须是 null 而不是 0 或空串，否则会被当成 1970 年。",
+      "call": { "tool": "list_datasources", "args": {} },
+      "as": "admin",
+      "expect": [
+        { "kind": "iso_time", "path": "datasources[0].lastScanAt" },
+        { "kind": "iso_time", "path": "datasources[0].lastTestedAt" }
       ]
     },
     {
@@ -411,6 +457,30 @@
       "as": "viewer",
       "expect": [
         { "kind": "value", "path": "datasources.length", "eq": 0, "optional": true, "softNote": "viewer 无任何数据授权，应为 0" }
+      ]
+    },
+    {
+      "id": "T25c",
+      "name": "list_datasources · 只给一个「能问」口径（无冗余字段）",
+      "why": "历史上 semanticTableCount 与 askableTableCount 赋的是同一个表达式、值恒等；两个一样的数字只会让 Agent 在「该信哪个」上浪费推理。只保留 askableTableCount，并断言它不超过授权数（两个口径不能混着用）。",
+      "call": { "tool": "list_datasources", "args": {} },
+      "as": "admin",
+      "expect": [
+        { "kind": "value", "path": "datasources.length", "gte": 1 },
+        { "kind": "absent", "path": "datasources[0].semanticTableCount" },
+        { "kind": "value", "path": "datasources[0].askableTableCount", "gte": 1 },
+        { "kind": "value", "path": "datasources[0].askableTableCount", "eq": 3, "optional": true, "softNote": "电商库 18 张表里有 3 张纳入问数；与 accessibleTableCount 不相等正是两个口径该有的差别" }
+      ]
+    },
+    {
+      "id": "T25d",
+      "name": "list_datasources · 列表里的库都必须能问",
+      "why": "askableTableCount=0 的库对 Agent 是陷阱：列出来就会被去问，然后 search/execute 全被拒、白跑一轮。除「管理员且库里一张表都没有」外，零可问表的数据源不应出现。",
+      "call": { "tool": "list_datasources", "args": {} },
+      "as": "admin",
+      "expect": [
+        { "kind": "value", "path": "datasources.length", "gte": 1 },
+        { "kind": "value", "path": "datasources[0].askableTableCount", "gte": 1, "softNote": "首项（主数据源）必须可问" }
       ]
     }
   ],

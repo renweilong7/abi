@@ -1,6 +1,6 @@
 import { NextRequest } from "next/server";
 import { db } from "@/server/db";
-import { semanticRelations, objects, semanticTables } from "@/server/db/schema";
+import { semanticRelations, objects } from "@/server/db/schema";
 import { loadColumnsOfObjects } from "@/server/fields/read";
 import { and, eq, or, inArray } from "drizzle-orm";
 import { requireUser, requirePermission, can } from "@/server/auth";
@@ -58,9 +58,10 @@ const CARDINALITY = new Set(["many_to_one", "one_to_one", "one_to_many", "many_t
 function shape(r: typeof semanticRelations.$inferSelect) {
   return {
     id: r.id,
-    datasourceId: r.datasourceId,
+    leftDatasourceId: r.leftDatasourceId,
     leftTableId: r.leftTableId,
     leftColumns: parseCols(r.leftColumn),
+    rightDatasourceId: r.rightDatasourceId,
     rightTableId: r.rightTableId,
     rightColumns: parseCols(r.rightColumn),
     joinType: r.joinType,
@@ -93,9 +94,16 @@ export async function GET(req: NextRequest) {
 
     if (!tableId && !datasourceId) return fail(400, "缺少 tableId 或 datasourceId");
 
+    /**
+     * 按库查时用「任一端命中」：边是对称的，跨库关系挂在两个库上，
+     * 只按 `leftDatasourceId` 过滤会让从右库看进来的人看不到它。
+     */
     const where = tableId
       ? or(eq(semanticRelations.leftTableId, tableId), eq(semanticRelations.rightTableId, tableId))
-      : eq(semanticRelations.datasourceId, datasourceId!);
+      : or(
+          eq(semanticRelations.leftDatasourceId, datasourceId!),
+          eq(semanticRelations.rightDatasourceId, datasourceId!),
+        );
     const rows = await db.select().from(semanticRelations).where(where);
 
     // 补齐相关表的展示信息
@@ -144,8 +152,30 @@ export async function POST(req: NextRequest) {
       const left = pair.find((o) => o.id === leftTableId);
       const right = pair.find((o) => o.id === rightTableId);
       if (!left || !right) return fail(404, "表不存在");
-      // 关联关系只支持同一数据源内（问数上下文按数据源构建）
-      if (left.datasourceId !== right.datasourceId) return fail(400, "暂不支持跨数据源关联，请在同一数据源内配置");
+      /**
+       * 跨库关联现在是**允许**的，但语义与同库不同：
+       *
+       *   同库：物理 JOIN 成立，`checkJoins` 在执行前就能校验。
+       *   跨库：物理 JOIN 不成立（PG 连不到 MySQL），只能「分别查询 + 工作区合并」。
+       *         这条关系声明的是「关联键是治理事实」，避免模型自己猜——
+       *         `order_no` 连 `order_id` 这类错误会得到看起来合理、实际错的结果。
+       *         校验发生在工作区合并那一步（见 govern/join-check.ts 的 resolve）。
+       */
+      const crossDatasource = left.datasourceId !== right.datasourceId;
+      /**
+       * 跨库关系的**基数必须由人明确选**（不能沿用默认 many_to_one 蒙混过去）。
+       *
+       * 同库关系的基数错了，执行期 JOIN 仍会真实发生，行数被放大往往能被使用者察觉；
+       * 跨库关系错了不会有任何物理约束兜着——两张结果表在工作区合并，
+       * 1:N 当成 1:1 就是静默翻倍。所以这里要求显式传 cardinality。
+       */
+      if (crossDatasource && !body.cardinality) {
+        return fail(
+          400,
+          "跨库关联必须显式指定基数（many_to_one / one_to_one / one_to_many / many_to_many）：" +
+            "跨库合并没有物理约束兜底，基数错了结果会静默翻倍",
+        );
+      }
 
       // 每一列都必须真实存在于对应表
       const colRows = await loadColumnsOfObjects([leftTableId, rightTableId]);
@@ -161,12 +191,9 @@ export async function POST(req: NextRequest) {
         .select()
         .from(semanticRelations)
         .where(
-          and(
-            eq(semanticRelations.datasourceId, left.datasourceId),
-            or(
-              and(eq(semanticRelations.leftTableId, leftTableId), eq(semanticRelations.rightTableId, rightTableId)),
-              and(eq(semanticRelations.leftTableId, rightTableId), eq(semanticRelations.rightTableId, leftTableId)),
-            ),
+          or(
+            and(eq(semanticRelations.leftTableId, leftTableId), eq(semanticRelations.rightTableId, rightTableId)),
+            and(eq(semanticRelations.leftTableId, rightTableId), eq(semanticRelations.rightTableId, leftTableId)),
           ),
         );
       const dup = siblings.find((r) =>
@@ -202,9 +229,10 @@ export async function POST(req: NextRequest) {
       const id = newId("rel");
       await db.insert(semanticRelations).values({
         id,
-        datasourceId: left.datasourceId,
+        leftDatasourceId: left.datasourceId,
         leftTableId,
         leftColumn: serializeCols(leftCols),
+        rightDatasourceId: right.datasourceId,
         rightTableId,
         rightColumn: serializeCols(rightCols),
         joinType: body.joinType === "inner" ? "inner" : "left",
@@ -377,7 +405,7 @@ export async function POST(req: NextRequest) {
       if (!body.id) return fail(400, "缺少 id");
       const [cur] = await db.select().from(semanticRelations).where(eq(semanticRelations.id, body.id)).limit(1);
       if (!cur) return fail(404, "关联关系不存在");
-      await dismissForeignKey(cur.datasourceId, body.id);
+      await dismissForeignKey(cur.leftDatasourceId, body.id);
       await logAudit({
         userId: user.id,
         actorName: user.name,
@@ -396,17 +424,17 @@ export async function POST(req: NextRequest) {
       const [obj] = await db.select().from(objects).where(eq(objects.id, body.tableId)).limit(1);
       if (!obj) return fail(404, "表不存在");
 
-      const [mine, peers, semTables, existing] = await Promise.all([
+      const [mine, peers, existing] = await Promise.all([
         loadColumnsOfObjects([obj.id]),
         db.select().from(objects).where(and(eq(objects.datasourceId, obj.datasourceId), eq(objects.missing, 0))),
-        db.select().from(semanticTables).where(eq(semanticTables.datasourceId, obj.datasourceId)),
         db.select().from(semanticRelations).where(
           or(eq(semanticRelations.leftTableId, obj.id), eq(semanticRelations.rightTableId, obj.id)),
         ),
       ]);
       const peerIds = peers.filter((p) => p.id !== obj.id).map((p) => p.id);
       const peerCols = await loadColumnsOfObjects(peerIds);
-      const recallOn = new Set(semTables.filter((s) => s.enabled === 1).map((s) => s.objectId));
+      /** 纳入问数的表（objects.enabled，默认 1）：只有它们能作为关联关系端点 */
+      const recallOn = new Set(peers.filter((p) => p.enabled === 1).map((p) => p.id));
       const taken = new Set(
         existing.flatMap((r) => [
           ...parseCols(r.leftColumn).map((c) => `${r.leftTableId}.${c}`),

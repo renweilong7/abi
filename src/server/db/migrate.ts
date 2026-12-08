@@ -1,6 +1,6 @@
 import { client } from "./index";
 import { CN_WORDS } from "../govern/profile";
-import { FIELD_TAG_SEEDS } from "./schema";
+import { DOMAIN_SEEDS } from "./schema";
 
 /**
  * 幂等迁移：老库补列、清理历史遗留的自动生成名。
@@ -28,6 +28,16 @@ const COLUMNS: { table: string; column: string; ddl: string }[] = [
   // 加这两个字段是为了让 semantic_terms（同义词表）整体下线——「表有多个叫法」不再是独立实体。
   { table: "objects", column: "aliases", ddl: "ALTER TABLE objects ADD COLUMN aliases TEXT NOT NULL DEFAULT '[]'" },
   { table: "objects", column: "keywords", ddl: "ALTER TABLE objects ADD COLUMN keywords TEXT NOT NULL DEFAULT '[]'" },
+  // 表级召回开关：默认纳入问数，治理人员显式取消才置 0。
+  // 与 fields.enabled 对称；原先由 semantic_tables.enabled（有记录=召回，fail-closed）承担。
+  { table: "objects", column: "enabled", ddl: "ALTER TABLE objects ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1" },
+  // 表级业务域归属（domains.id）。表级**直接指定**，一张表至多一个域——见 schema.ts 与 field-assets.ts。
+  { table: "objects", column: "domain_id", ddl: "ALTER TABLE objects ADD COLUMN domain_id TEXT NOT NULL DEFAULT ''" },
+  // 数据源级默认业务域：表 domain_id 为空时跟随它（动态继承，不是快照）。
+  { table: "datasources", column: "default_domain_id", ddl: "ALTER TABLE datasources ADD COLUMN default_domain_id TEXT NOT NULL DEFAULT ''" },
+  // 结果血统：这条 run 实际读过哪些物理表（JSON SourceTableRef[]）。
+  // 工作区里的 JOIN 只能看到 run_cache.<runId>，靠它翻译回物理表名才能做治理校验。
+  { table: "query_runs", column: "source_tables", ddl: "ALTER TABLE query_runs ADD COLUMN source_tables TEXT NOT NULL DEFAULT '[]'" },
   { table: "messages", column: "seq", ddl: "ALTER TABLE messages ADD COLUMN seq INTEGER NOT NULL DEFAULT 0" },
   // 澄清 checkpoint：独立于 conversations.context，避免被成功轮的 bumpConversation 覆盖
   { table: "conversations", column: "clarify_checkpoint", ddl: "ALTER TABLE conversations ADD COLUMN clarify_checkpoint TEXT NOT NULL DEFAULT ''" },
@@ -46,6 +56,10 @@ const COLUMNS: { table: string; column: string; ddl: string }[] = [
   { table: "semantic_relations", column: "description", ddl: "ALTER TABLE semantic_relations ADD COLUMN description TEXT NOT NULL DEFAULT ''" },
   { table: "semantic_relations", column: "created_by", ddl: "ALTER TABLE semantic_relations ADD COLUMN created_by TEXT NOT NULL DEFAULT ''" },
   { table: "semantic_relations", column: "created_at", ddl: "ALTER TABLE semantic_relations ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0" },
+  // 跨库关联：两端各自记数据源。老库的 `datasource_id` 由 migrateRelationDatasourceIds() 重命名而来，
+  // 所以这两条只对新库/缺列场景生效。
+  { table: "semantic_relations", column: "left_datasource_id", ddl: "ALTER TABLE semantic_relations ADD COLUMN left_datasource_id TEXT NOT NULL DEFAULT ''" },
+  { table: "semantic_relations", column: "right_datasource_id", ddl: "ALTER TABLE semantic_relations ADD COLUMN right_datasource_id TEXT NOT NULL DEFAULT ''" },
   { table: "semantic_relations", column: "updated_at", ddl: "ALTER TABLE semantic_relations ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0" },
   // 轨迹：模型与工具调用的完整记录（DSH 风格轨迹面板的数据源）
   { table: "turns", column: "trace", ddl: "ALTER TABLE turns ADD COLUMN trace TEXT NOT NULL DEFAULT '[]'" },
@@ -120,6 +134,14 @@ export async function migrate(): Promise<string[]> {
    * `no such table`。用一个集合显式声明，避免每加一张删除表都要改这里。
    */
   const DROPPED_TABLES = new Set(["columns", "glossary", "metrics", "semantic_terms", "quality_rules", "quality_results"]);
+
+  /**
+   * 必须先做：把老的 `datasource_id` 改名为 `left_datasource_id` 并回填 right。
+   * 否则下面的补列循环会用空串默认值新增同义列，导致数据分居两列。
+   */
+  const relDs = await migrateRelationDatasourceIds();
+  if (relDs) applied.push(`semantic_relations(${relDs} 条关联改为双端数据源，同库关系 right=left)`);
+
   for (const c of COLUMNS) {
     if (DROPPED_TABLES.has(c.table)) continue;
     const info = await client.execute(`PRAGMA table_info(${c.table})`);
@@ -142,7 +164,6 @@ export async function migrate(): Promise<string[]> {
   for (const stmt of [
     "CREATE INDEX IF NOT EXISTS rel_left_idx ON semantic_relations(left_table_id)",
     "CREATE INDEX IF NOT EXISTS rel_right_idx ON semantic_relations(right_table_id)",
-    "CREATE INDEX IF NOT EXISTS field_tags_domain_idx ON field_tags(domain)",
     // 多步分析：按数据源列历史（list_query_runs）、按过期时间做 GC
     "CREATE INDEX IF NOT EXISTS run_user_list_idx ON query_runs(user_id, datasource_id, created_at DESC)",
     "CREATE INDEX IF NOT EXISTS run_gc_idx ON query_runs(expires_at) WHERE cache_active = 1",
@@ -156,8 +177,19 @@ export async function migrate(): Promise<string[]> {
     }
   }
 
-  const seededTags = await seedFieldTags();
-  if (seededTags > 0) applied.push(`field_tags(基线词表 ${seededTags} 条)`);
+  /**
+   * 拆掉「域寄生在字段标签上」的旧结构。必须在 seedDomains 之前——
+   * 那个索引建在 field_tags(domain) 上，列删掉后再建索引会报 no such column。
+   */
+  const droppedTagDomain = await dropFieldTagsDomain();
+  if (droppedTagDomain) applied.push("field_tags.domain(列已删除：业务域独立成 domains 表 + objects.domain_id)");
+
+  /** 删掉「域寄生在标签上」时代的遗留标签（domain:*），见函数据释 */
+  const droppedTags = await dropLegacyDomainTags();
+  if (droppedTags > 0) applied.push(`field_tags(删除遗留的 domain:* 标签 ${droppedTags} 条)`);
+
+  const seededDomains = await seedDomains();
+  if (seededDomains > 0) applied.push(`domains(基线 ${seededDomains} 个业务域，说明待补全)`);
 
   const freed = await makeFieldsObjectIdNullable();
   if (freed) applied.push("fields.object_id(改为可空：指标不再归属单张表)");
@@ -193,6 +225,17 @@ export async function migrate(): Promise<string[]> {
   if (droppedQuality) {
     applied.push(
       `quality_rules / quality_results(表已删除：无任何工具消费，丢弃 ${droppedQuality.rules} 条规则、${droppedQuality.results} 条结果)`,
+    );
+  }
+
+  /**
+   * 必须排在 `purgeOrphanObjects` 之前：那个函数还在读 `semantic_tables` 统计孤儿语义记录，
+   * 表删掉之后它的 SQL 会直接报错。
+   */
+  const mergedSemantic = await mergeSemanticTablesIntoObjects();
+  if (mergedSemantic) {
+    applied.push(
+      `semantic_tables(表已删除：召回开关并入 objects.enabled；${mergedSemantic.total} 条记录中 ${mergedSemantic.excluded} 条为显式排除)`,
     );
   }
 
@@ -403,6 +446,92 @@ async function dropSemanticTermsTable(): Promise<{ dropped: boolean; moved: numb
 }
 
 /**
+ * 关联关系的 `datasource_id` → 双端 `left_datasource_id` / `right_datasource_id`。
+ *
+ * 为什么改成对称双端：一条边天然有两个端点。只记「归属库」时，跨库关系会出现
+ * 「挂在左库上、从右库看不见」的不对称，查询必须区分主端/从端。两端各记一个，
+ * 查询条件统一为「任一端命中」，边本身也就对称了。
+ *
+ * 老数据全都是同库关系（此前 API 直接拒绝跨库），所以 right = left 是安全的。
+ *
+ * 幂等：`datasource_id` 不存在时返回 null。
+ */
+async function migrateRelationDatasourceIds(): Promise<number | null> {
+  const info = await client.execute("PRAGMA table_info(semantic_relations)");
+  const cols = new Set(info.rows.map((r) => String(r.name)));
+  if (cols.size === 0) return null; // 表还不存在（全新库，由 DDL 直接建新结构）
+  if (!cols.has("datasource_id")) return null; // 已经迁移过
+
+  /** ① 若新列还不存在，先按旧名改名（SQLite 3.25+ 支持 RENAME COLUMN，且保留数据与索引） */
+  if (!cols.has("left_datasource_id")) {
+    await client.execute("ALTER TABLE semantic_relations RENAME COLUMN datasource_id TO left_datasource_id");
+  } else {
+    // 新列已存在（理论上不该出现）：把老列的值并过去，避免数据分居两列
+    await client.execute(
+      "UPDATE semantic_relations SET left_datasource_id = datasource_id WHERE left_datasource_id = ''",
+    );
+  }
+
+  if (!cols.has("right_datasource_id")) {
+    await client.execute(
+      "ALTER TABLE semantic_relations ADD COLUMN right_datasource_id TEXT NOT NULL DEFAULT ''",
+    );
+  }
+  /** ② 老数据一律同库：right = left */
+  const filled = await client.execute(
+    "UPDATE semantic_relations SET right_datasource_id = left_datasource_id WHERE right_datasource_id = ''",
+  );
+  const n = Number(filled.rowsAffected ?? 0);
+
+  /** ③ 清掉旧列（新结构里没有它的位置；留着会与 left 形成两份真相） */
+  if (cols.has("datasource_id")) {
+    await client.execute("ALTER TABLE semantic_relations DROP COLUMN datasource_id");
+  }
+  return n;
+}
+
+/**
+ * 把 `semantic_tables.enabled` 并入 `objects.enabled`，然后删除整张表。
+ *
+ * 为什么删（而不是留着当「表级召回配置」）：
+ *   这张表原本是「语义模型成员表」——有记录才参与问数（fail-closed）。`e7bdae1`
+ *   把召回改成页面开关后，「移出召回」的实现变成**删行**，于是它退化成
+ *   「用行存在与否表达一个布尔值」。它的其余字段逐项搬走或从未落地：
+ *   `timeDimension` / `defaultFilter` / `aliases` 都已在 `objects` 上，
+ *   `config.defaultFilters` 与 `config.columnOverrides` 没有任何读取方
+ *   （库里的 `config` 实际全是 `{}`）。
+ *
+ * 为什么保留语义是「有记录才召回」会更好（**但本迁移不这么做**）：
+ *   那等于把 437 张从未被人工确认过的表默认放进召回。本次统一按产品决策走
+ *   「默认召回、显式排除」（与 `fields.enabled` 对称），因此：
+ *     - `semantic_tables` 里 `enabled = 0` 的表 → `objects.enabled = 0`（保留显式排除）
+ *     - 没有记录的其余表 → `objects.enabled` 保持默认 1（纳入召回）
+ *
+ * 幂等：表不存在时返回 null（已迁移过）。
+ */
+async function mergeSemanticTablesIntoObjects(): Promise<{ total: number; excluded: number } | null> {
+  const exists = await client.execute(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'semantic_tables'",
+  );
+  if (exists.rows.length === 0) return null;
+
+  const rows = await client.execute("SELECT object_id, enabled FROM semantic_tables");
+  let excluded = 0;
+  for (const r of rows.rows) {
+    if (Number(r.enabled) === 1) continue;
+    // 只有显式排除（enabled=0）才需要落库；enabled=1 与 objects 的默认值一致，无需写
+    await client.execute({
+      sql: "UPDATE objects SET enabled = 0 WHERE id = ?",
+      args: [String(r.object_id)],
+    });
+    excluded++;
+  }
+
+  await client.execute("DROP TABLE semantic_tables");
+  return { total: rows.rows.length, excluded };
+}
+
+/**
  * 删除质量规则相关的两张表（`quality_rules` / `quality_results`）。
  *
  * 移除理由（面向工具的设计原则）：**这块资产没有任何工具消费它**。
@@ -475,15 +604,22 @@ async function purgeOrphanObjects(): Promise<{ tables: number; relations: number
     args: [...tableIds, ...tableIds],
   });
 
-  // ② 「纳入问数」记录
-  const semCount = await client.execute({
-    sql: `SELECT count(*) AS n FROM semantic_tables WHERE object_id IN (${placeholders})`,
-    args: tableIds,
-  });
-  await client.execute({
-    sql: `DELETE FROM semantic_tables WHERE object_id IN (${placeholders})`,
-    args: tableIds,
-  });
+  // ② 「纳入问数」记录（`semantic_tables` 已并入 objects.enabled，此处仅在老库上兜底）
+  const semTableExists = await client.execute(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'semantic_tables'",
+  );
+  let semCount = 0;
+  if (semTableExists.rows.length > 0) {
+    const semRes = await client.execute({
+      sql: `SELECT count(*) AS n FROM semantic_tables WHERE object_id IN (${placeholders})`,
+      args: tableIds,
+    });
+    semCount = Number(semRes.rows[0]?.n ?? 0);
+    await client.execute({
+      sql: `DELETE FROM semantic_tables WHERE object_id IN (${placeholders})`,
+      args: tableIds,
+    });
+  }
 
   // ③ 字段实体：被指标引用的保留并停用，其余删除
   const fieldRows = await client.execute({
@@ -521,7 +657,7 @@ async function purgeOrphanObjects(): Promise<{ tables: number; relations: number
   return {
     tables: tableIds.length,
     relations: Number(relCount.rows[0]?.n ?? 0),
-    semanticTables: Number(semCount.rows[0]?.n ?? 0),
+    semanticTables: semCount,
   };
 }
 
@@ -591,24 +727,85 @@ const OBJECTS_DDL_WITHOUT_DOMAIN = `CREATE TABLE objects (
 )`;
 
 /**
- * 字段标签词表的基线：只建**词表本身**，不往任何列回填。
+ * 删除 `field_tags.domain`：业务域不再寄生在字段标签上。
  *
- * 重要边界（见 docs/field-recall-assets-v2-concept.md §3.5）：
- *   - 列标签只能人工维护，不做继承、不做回填、不自动生成；
- *   - 这里的初始词表来自 objects.domain 的既有取值收敛，属于"分类法初始化"，不是数据回填。
- * 幂等：按 key 去重，已存在的跳过（不覆盖人工改过的 name/domain）。
+ * 为什么删：8/9 的标签 domain 就等于自己的名字（`domain:trade` / 销售交易 / 销售交易），
+ * 纯冗余；而且域需要承载描述、边界、核心实体这些对模型有价值的信息，
+ * 标签上的一个字符串装不下。域现在是 `domains` 表 + `objects.domain_id`。
+ *
+ * 数据不迁移（产品决定从空开始）：旧的 domain 值只是基线词表的回响，不是真实治理结论。
+ *
+ * 幂等：列不存在时返回 false。
  */
-async function seedFieldTags(): Promise<number> {
+async function dropFieldTagsDomain(): Promise<boolean> {
+  const info = await client.execute("PRAGMA table_info(field_tags)");
+  if (info.rows.length === 0) return false;
+  if (!info.rows.some((r) => String(r.name) === "domain")) return false;
+  // 索引先删：SQLite 的 DROP COLUMN 遇到被索引的列会拒绝
+  await client.execute("DROP INDEX IF EXISTS field_tags_domain_idx");
+  await client.execute("ALTER TABLE field_tags DROP COLUMN domain");
+  return true;
+}
+
+/**
+ * 清理遗留的 `domain:*` 标签。
+ *
+ * 那 8 条（domain:trade / domain:customer / …）是「域寄生在标签上」时代的残留：
+ * 它们的 key 里写着 domain、name 就是域的名字。域独立成 `domains` 表之后，
+ * 它们既不是域、也不描述任何字段的业务含义，留着只会让后来的人以为二者还有关系。
+ *
+ * 只删 key 以 `domain:` 开头的**且没有任何字段在用**的标签：
+ * 万一有人真给字段挂过，宁可留着让人看见，也不要静默把字段的标签打掉。
+ *
+ * 幂等：没有可删的返回 0。从未强推基线词表——新库由使用者在「标签管理」里按需建。
+ */
+async function dropLegacyDomainTags(): Promise<number> {
   const info = await client.execute("PRAGMA table_info(field_tags)");
   if (info.rows.length === 0) return 0;
+
+  const rows = await client.execute("SELECT key FROM field_tags WHERE key LIKE 'domain:%'");
+  if (rows.rows.length === 0) return 0;
+
+  /** 有字段在用就跳过：删标签等于把那些字段的业务标注抹掉 */
+  const used = await client.execute("SELECT tags FROM fields WHERE tags != '[]'");
+  const inUse = new Set<string>();
+  for (const r of used.rows) {
+    try {
+      for (const k of JSON.parse(String(r.tags ?? "[]")) as string[]) inUse.add(k);
+    } catch {
+      // 坏数据忽略：不影响其余标签的清理
+    }
+  }
+
+  let removed = 0;
+  for (const r of rows.rows) {
+    const key = String(r.key);
+    if (inUse.has(key)) continue;
+    await client.execute({ sql: "DELETE FROM field_tags WHERE key = ?", args: [key] });
+    removed++;
+  }
+  return removed;
+}
+
+/**
+ * 业务域基线：新建库时写入几个空的域，作为「域」概念的起点。
+ *
+ * `description` 是空的——需要治理人员按自己的业务补。空说明的域对模型价值很低
+ * （它只看到一个名字），所以界面上应把「没写说明的域」标出来。
+ *
+ * 幂等：按 key 去重，已存在的跳过（绝不覆盖人工填写的说明与核心实体）。
+ */
+async function seedDomains(): Promise<number> {
+  const info = await client.execute("PRAGMA table_info(domains)");
+  if (info.rows.length === 0) return 0;
   let added = 0;
-  for (let i = 0; i < FIELD_TAG_SEEDS.length; i++) {
-    const t = FIELD_TAG_SEEDS[i];
-    const exists = await client.execute({ sql: "SELECT id FROM field_tags WHERE key = ?", args: [t.key] });
+  for (let i = 0; i < DOMAIN_SEEDS.length; i++) {
+    const d = DOMAIN_SEEDS[i];
+    const exists = await client.execute({ sql: "SELECT id FROM domains WHERE key = ?", args: [d.key] });
     if (exists.rows.length > 0) continue;
     await client.execute({
-      sql: "INSERT INTO field_tags (id, key, name, domain, description, enabled, sort_order, created_at) VALUES (?, ?, ?, ?, ?, 1, ?, unixepoch())",
-      args: [`ftag_${t.key.replace(/[^a-z0-9]/gi, "_")}`, t.key, t.name, t.domain, t.description, i],
+      sql: "INSERT INTO domains (id, key, name, description, core_entities, enabled, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, '[]', 1, ?, unixepoch(), unixepoch())",
+      args: [`dom_${d.key}`, d.key, d.name, d.description, i],
     });
     added++;
   }

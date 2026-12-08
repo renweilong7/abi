@@ -32,7 +32,11 @@ export async function syncForeignKeys(
 ): Promise<FkSyncResult> {
   const result: FkSyncResult = { created: 0, skipped: 0, disabled: 0 };
 
-  const existing = await db.select().from(semanticRelations).where(eq(semanticRelations.datasourceId, datasourceId));
+  // 外键同步只处理同库关系：两端同属 datasourceId，按左端过滤即可
+  const existing = await db
+    .select()
+    .from(semanticRelations)
+    .where(and(eq(semanticRelations.leftDatasourceId, datasourceId), eq(semanticRelations.rightDatasourceId, datasourceId)));
   // 边 key 用「表 + 规范化后的列数组」，复合键也唯一
   const edgeKey = (leftTableId: string, leftCols: string[], rightTableId: string, rightCols: string[]) =>
     `${leftTableId}|${serializeCols(leftCols)}|${rightTableId}|${serializeCols(rightCols)}`;
@@ -74,9 +78,11 @@ export async function syncForeignKeys(
       if (dismissed.has(fk.constraintName)) continue;
       await db.insert(semanticRelations).values({
         id: newId("rel"),
-        datasourceId,
+        // 外键只存在于同一库内：两端同库
+        leftDatasourceId: datasourceId,
         leftTableId: leftId,
         leftColumn: serializeCols(fk.columns),
+        rightDatasourceId: datasourceId,
         rightTableId: rightId,
         rightColumn: serializeCols(fk.refColumns),
         // 外键方向天然是「多 → 一」
@@ -113,7 +119,12 @@ export async function dismissForeignKey(datasourceId: string, relationId: string
   const [r] = await db
     .select()
     .from(semanticRelations)
-    .where(and(eq(semanticRelations.id, relationId), eq(semanticRelations.datasourceId, datasourceId)))
+    .where(
+      and(
+        eq(semanticRelations.id, relationId),
+        eq(semanticRelations.leftDatasourceId, datasourceId),
+      ),
+    )
     .limit(1);
   if (!r) return false;
   if (r.source === "foreign_key") {

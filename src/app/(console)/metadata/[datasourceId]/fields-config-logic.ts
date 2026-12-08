@@ -37,7 +37,7 @@ export type ProfileTable = {
   [key: string]: unknown;
 };
 
-export type TagOptionLike = { key: string; domain: string };
+export type TagOptionLike = { key: string };
 
 /** 「只看已配置 / 只看未配置」 */
 export type ConfiguredFilter = "all" | "configured" | "empty";
@@ -92,10 +92,11 @@ export function filterTables<T extends ProfileTable>(
   tables: T[],
   q: string,
   onlyConfigured: ConfiguredFilter,
-  tagOptions: TagOptionLike[],
+  tagOptions: TagOptionLike[] = [],
 ): FilteredTable<T>[] {
   const kw = q.trim();
-  const tagDomains = new Map(tagOptions.map((x) => [x.key, x.domain ?? ""]));
+  /** 标签只做字段级命中，不再携带业务域（域是表级的，见 objects.domainId） */
+  const tagDomains = new Map<string, string>();
   const out: FilteredTable<T>[] = [];
   for (const t of tables) {
     const result = kw

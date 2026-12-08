@@ -271,7 +271,7 @@ export async function getTableRelations(input: GetTableRelationsInput, ctx: Tool
   const rows = await db
     .select()
     .from(semanticRelations)
-    .where(and(eq(semanticRelations.datasourceId, input.datasourceId), eq(semanticRelations.enabled, 1)));
+    .where(and(eq(semanticRelations.leftDatasourceId, input.datasourceId), eq(semanticRelations.enabled, 1)));
 
   const edges: Edge[] = [];
   for (const r of rows) {

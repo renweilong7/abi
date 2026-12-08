@@ -16,6 +16,18 @@ import type { ResultColumn } from "@/server/workspace/store";
 /** 结果表保留时长：24 小时（设计文档 §2.3） */
 export const RESULT_TTL_SECONDS = 24 * 60 * 60;
 
+/**
+ * 一条结果读过的**物理源表**（血统节点）。
+ *
+ * 只记「数据来自哪里」，不记 SQL 片段：治理校验按物理表名查关联图，
+ * 需要的是身份而不是语句。
+ */
+export type SourceTableRef = {
+  datasourceId: string;
+  schema: string;
+  name: string;
+};
+
 export type RunRow = {
   runId: string;
   userId: string;
@@ -37,6 +49,8 @@ export type RunRow = {
   errorMessage: string;
   durationMs: number;
   sourceRunIds: string[];
+  /** 本次查询实际读取的物理源表（含从上游 run 继承来的） */
+  sourceTables?: SourceTableRef[];
   contextUsed: unknown;
   /**
    * 导出用的 SQL（④⑤⑥ 之后、补探针 LIMIT 之前）。空串 = 不可导出。
@@ -71,6 +85,7 @@ export async function registerRunRow(row: RunRow): Promise<void> {
     errorMessage: row.errorMessage.slice(0, 2000),
     createdAt: Date.now() / 1000,
     sourceRunIds: JSON.stringify(row.sourceRunIds ?? []),
+    sourceTables: JSON.stringify(row.sourceTables ?? []),
     label: row.label ?? "",
     columnsJson: JSON.stringify(row.columns ?? []),
     maskedColumns: JSON.stringify(row.maskedColumns ?? []),
@@ -100,6 +115,8 @@ export type RunMeta = {
   status: string;
   errorCode: string;
   sourceRunIds: string[];
+  /** 这条结果读过的物理源表（血统）；老数据为空数组 */
+  sourceTables: SourceTableRef[];
   expiresAt: number;
   createdAt: number;
   /** 导出用的 SQL（空串 = 不可导出，见 execute-sql.ts） */
@@ -173,6 +190,7 @@ function toMeta(r: typeof queryRuns.$inferSelect): RunMeta {
     status: r.status,
     errorCode: r.errorCode,
     sourceRunIds: parseJson<string[]>(r.sourceRunIds, []),
+    sourceTables: parseJson<SourceTableRef[]>(r.sourceTables, []),
     expiresAt: r.expiresAt,
     createdAt: r.createdAt,
     exportSql: r.exportSql ?? "",

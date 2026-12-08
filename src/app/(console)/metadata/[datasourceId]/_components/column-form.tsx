@@ -91,14 +91,13 @@ export function ColumnForm({
               tone="violet"
             />
           </Field>
-          <Field label="标签（业务域）" hint={<>只能从「标签管理」的词表中选择。表级业务域由本表字段标签的 domain 单向推导，不会反向回写。</>}>
+          <Field label="标签（字段业务含义）" hint={<>只能从「标签管理」的词表中选择。「业务域」不在标签上——它是表级属性，在表级直接指定。</>}>
             <TagPicker value={column.tags} options={tagOptions} onChange={(v) => onSaveAssets({ tags: v })} disabled={!canWrite} />
             {column.tags.length > 0 && (
               <p className="mt-1 flex flex-wrap items-center gap-1 text-[11px] text-slate-500">
-                业务域：
-                {Array.from(new Set(column.tags.map((k) => tagByKey.get(k)?.domain).filter(Boolean))).map((d) => (
-                  <span key={d} className="badge-green">
-                    {d}
+                {column.tags.map((k) => (
+                  <span key={k} className="badge-green">
+                    {tagByKey.get(k)?.name ?? k}
                   </span>
                 ))}
                 <span className="text-slate-400">→ 会并入本表业务域：{table.domains.join("、") || "（空）"}</span>

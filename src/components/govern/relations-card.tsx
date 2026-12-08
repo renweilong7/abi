@@ -29,6 +29,7 @@ import {
   isMultiValueOp,
   type ConditionOp,
   type RelationCondition,
+  isPairingComplete,
 } from "@/server/govern/relation-conditions";
 
 /** 关联关系：左表=「多」端，右表=「一」端 */
@@ -56,9 +57,33 @@ export type Relation = {
   createdBy: string;
 };
 
-type TableBrief = { id: string; name: string; displayName: string; schema: string; comment: string; missing: boolean };
+type TableBrief = {
+  id: string;
+  name: string;
+  displayName: string;
+  schema: string;
+  comment: string;
+  missing: boolean;
+  /** 所属数据源：跨库关联时用来区分同名表，并标注「跨库」 */
+  datasourceId: string;
+  datasourceName: string;
+};
 
 export type ColumnBrief = { name: string; dataType: string; isPk: boolean; comment: string; displayName: string };
+
+/**
+ * 把当前**已配好的列对**渲染成 `a = b AND c = d`（不含未配对的部分）。
+ *
+ * 用于「边选边看」的中间态：两端各取较短的长度，永远不会出现半个等号。
+ * 与 `onCondition` 的分工：后者生成给人看的完整 SQL（含表名与附加条件），
+ * 前者只服务于「我刚选的这列配的是谁」。
+ */
+function currentlyPaired(left: string[], right: string[]): string {
+  const n = Math.min(left.length, right.length);
+  const pairs: string[] = [];
+  for (let i = 0; i < n; i++) pairs.push(`${left[i]} = ${right[i]}`);
+  return pairs.join(" AND ");
+}
 
 /** 卡片里展示的 ON 条件（不加表名前缀，避免太长） */
 function displayOn(r: Relation): string {
@@ -398,20 +423,35 @@ function RelationModal({
     setSuggestions([]);
   }, [open, rel]);
 
-  // 拉取候选对端表（同数据源）
+  /**
+   * 拉取候选对端表：**全部数据源**，不再限定同库。
+   *
+   * 跨库关联是合法的（物理 JOIN 不成立，靠「分别查询 + 工作区合并」实现，
+   * 关联键由这条关系声明）。限定同库会让跨库关系根本配不出来。
+   * 同名表要靠库名区分，所以选项里带上 datasourceName。
+   */
   useEffect(() => {
     if (!open || mode === "edit") return;
     let alive = true;
     setLoadingPeers(true);
     api<{ id: string; datasourceId: string; datasourceName: string; schema: string; name: string; displayName: string; comment: string }[]>(
-      `/api/lookup?datasourceId=${datasourceId}`,
+      `/api/lookup`,
     )
       .then((rows) => {
         if (!alive) return;
         setPeerTables(
           (rows ?? [])
             .filter((t) => t.id !== objectId)
-            .map((t) => ({ id: t.id, name: t.name, displayName: t.displayName, schema: t.schema, comment: t.comment, missing: false })),
+            .map((t) => ({
+              id: t.id,
+              name: t.name,
+              displayName: t.displayName,
+              schema: t.schema,
+              comment: t.comment,
+              missing: false,
+              datasourceId: t.datasourceId,
+              datasourceName: t.datasourceName,
+            })),
         );
       })
       .catch(() => alive && setPeerTables([]))
@@ -499,6 +539,22 @@ function RelationModal({
       setSaving(false);
     }
   }
+
+  /**
+   * 当前选中的对端表是否与本表**不在同一个库**。
+   *
+   * 跨库不是错误，但语义不同，必须在 UI 上说清楚，否则用户会以为
+   * 自己配的是一条普通 JOIN：
+   *   - 物理 JOIN 不成立（PG 连不到 MySQL）
+   *   - 问数时靠「分别查询 + 工作区合并」实现
+   *   - 关联键是治理事实，模型按它校验；基数错了结果会静默翻倍
+   */
+  const crossSelected = (() => {
+    if (!rightTableId) return null;
+    const t = peerTables.find((x) => x.id === rightTableId);
+    if (!t || t.datasourceId === datasourceId) return null;
+    return t;
+  })();
 
   return (
     <Modal
@@ -619,13 +675,31 @@ function RelationModal({
               }}
               searchable
               placeholder="选择要关联的表"
-              options={peerTables.map((t) => ({
-                value: t.id,
-                label: t.displayName && t.displayName !== t.name ? `${t.displayName}（${t.name}）` : t.name,
-                hint: t.schema,
-              }))}
+              options={peerTables.map((t) => {
+                const cross = t.datasourceId !== datasourceId;
+                const base = t.displayName && t.displayName !== t.name ? `${t.displayName}（${t.name}）` : t.name;
+                return {
+                  value: t.id,
+                  // 跨库时把库名带进 label：两个库都可能有 orders，光看表名分不出来
+                  label: cross ? `${base} · ${t.datasourceName}` : base,
+                  hint: cross ? `跨库 · ${t.schema}` : t.schema,
+                };
+              })}
             />
           </Field>
+
+          {crossSelected && (
+            <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-[12px] leading-relaxed text-amber-900">
+              <p className="font-medium">这是一条**跨库**关联（{crossSelected.datasourceName}）</p>
+              <p className="mt-1 text-amber-800">
+                跨库无法在一条 SQL 里直接 JOIN。问数时会在各自库里先聚合、再把结果放到工作区合并；
+                这条关系的作用是**声明关联键是治理事实**，模型合并时按它校验。
+              </p>
+              <p className="mt-1 text-amber-800">
+                基数务必选对：跨库合并没有物理约束兜底，把一对多当成一对一，结果会静默翻倍。
+              </p>
+            </div>
+          )}
 
           <Field
             label="对端字段（一端）"
@@ -650,28 +724,32 @@ function RelationModal({
             />
           </Field>
 
-          {/* 配对预览：列数不等时直接说清楚，别等保存才报错 */}
-          {leftColumns.length > 0 && rightColumns.length > 0 && (
+          {/*
+            配对预览。
+            操作者必然是**一列一列**选出来的：先选本表 2 列，再去点对端的第 1 列、第 2 列，
+            中间一定会出现「2 对 1」——那是正常过程，不是错误。
+
+            所以这里不用告警样式，只把**当前已配好的列对**照实列出来，
+            让人看到「我刚选的对端列，配的是本表哪一列」。
+            配对不完整是保存时才需要拦截的事（两端列数最终必须相等）。
+          */}
+          {(leftColumns.length > 0 || rightColumns.length > 0) && (
             <div
               className={cn(
                 "rounded-lg px-3 py-2 text-[11.5px] leading-relaxed ring-1 ring-inset",
-                leftColumns.length === rightColumns.length
+                isPairingComplete(leftColumns, rightColumns)
                   ? "bg-slate-50 text-slate-700 ring-slate-200"
-                  : "bg-amber-50 text-amber-900 ring-amber-600/15",
+                  : "bg-slate-50/60 text-slate-500 ring-slate-200",
               )}
             >
               <p className="mb-1 font-medium">
-                {leftColumns.length === rightColumns.length
+                {isPairingComplete(leftColumns, rightColumns)
                   ? "JOIN 条件"
-                  : `列数不一致：本表 ${leftColumns.length} 列，对端 ${rightColumns.length} 列`}
+                  : `配对中：本表 ${leftColumns.length} 列 ↔ 对端 ${rightColumns.length} 列`}
               </p>
               <p className="break-all font-mono">
-                {onCondition(
-                  objectName,
-                  leftColumns,
-                  rightTableId ? peerTables.find((t) => t.id === rightTableId)?.name ?? "对端表" : "对端表",
-                  rightColumns,
-                  conditions,
+                {currentlyPaired(leftColumns, rightColumns) || (
+                  <span className="text-slate-400">先选的配先选的，继续在对端选对应的列</span>
                 )}
               </p>
             </div>

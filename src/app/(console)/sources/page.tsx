@@ -1,14 +1,14 @@
 import { redirect } from "next/navigation";
 import { can, getSessionUser } from "@/server/auth";
 import { db } from "@/server/db";
-import { datasources, objects, semanticTables } from "@/server/db/schema";
+import { datasources, objects } from "@/server/db/schema";
 import { metricsCountByObject } from "@/server/fields/store";
 import { loadColumnsOfObjects } from "@/server/fields/read";
 import { eq } from "drizzle-orm";
 import { SourcesPage } from "./sources-tree-client";
 import { parseJson } from "@/lib/utils";
 import { buildAccessPlan, loadGrantsFor, loadScopeRows, tableAllowed, type AccessPlan } from "@/server/policy/access";
-import { domainSummaryForMany } from "@/server/govern/field-assets";
+import { domainOfMany } from "@/server/govern/field-assets";
 
 export const dynamic = "force-dynamic";
 
@@ -35,7 +35,7 @@ export default async function Page() {
   const allObjs = await db.select().from(objects).where(eq(objects.missing, 0));
   const objs = allObjs.filter(canSeeObject);
   /** 业务域：由列标签单向推导（与 browse_catalog / search_assets 同口径） */
-  const domainsOf = await domainSummaryForMany(objs.map((o) => o.id));
+  const domainsOf = await domainOfMany(objs.map((o) => o.id));
   // 授权过滤掉的表数：只用于区分「真的没表」与「无权查看」两种空态
   const hiddenByDs = new Map<string, number>();
   for (const o of allObjs) {
@@ -52,7 +52,6 @@ export default async function Page() {
     if (c.classification !== "none") cur.sensitive++;
     colInfo.set(c.objectId, cur);
   }
-  const semRows = await db.select().from(semanticTables).then((r) => r.filter((x) => visibleIds.has(x.objectId)));
   const metricByObject = await metricsCountByObject();
 
   // 表数 / 字段数按「可见表」重算，避免用统计数字泄露不可见数据源的规模
@@ -89,18 +88,17 @@ export default async function Page() {
       arr.push(lib);
       treeByDs.set(o.datasourceId, arr);
     }
-    const st = semRows.find((x) => x.objectId === o.id);
     lib.tables.push({
       id: o.id,
       name: o.name,
       displayName: o.displayName,
       comment: o.comment || o.description,
-      configured: Boolean(o.displayName || o.description || o.timeDimension || o.certified || st),
+      configured: Boolean(o.displayName || o.description || o.timeDimension || o.certified),
       columns: colInfo.get(o.id)?.n ?? 0,
       sensitive: colInfo.get(o.id)?.sensitive ?? 0,
       metrics: metricByObject.get(o.id) ?? 0,
-      inSemantic: Boolean(st),
-      domain: (domainsOf.get(o.id) ?? [])[0] ?? "",
+      inSemantic: o.enabled === 1,
+      domain: domainsOf.get(o.id)?.name ?? "",
     });
   }
   for (const arr of treeByDs.values()) {

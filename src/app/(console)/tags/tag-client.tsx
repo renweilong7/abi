@@ -15,7 +15,6 @@ export type TagRow = {
   id: string;
   key: string;
   name: string;
-  domain: string;
   description: string;
   enabled: boolean;
   sortOrder: number;
@@ -36,26 +35,20 @@ export function TagManager({ tags, canWrite }: { tags: TagRow[]; canWrite: boole
   const toast = useToast();
   const [modal, setModal] = useState<{ tag: TagRow | null } | null>(null);
   const [saving, setSaving] = useState(false);
-  const [form, setForm] = useState({ key: "", name: "", domain: "", description: "", enabled: true });
+  const [form, setForm] = useState({ key: "", name: "", description: "", enabled: true });
 
-  /** 按业务域分组：同一域下的细分标签归到一起展示 */
-  const groups = useMemo(() => {
-    const m = new Map<string, TagRow[]>();
-    for (const t of tags) {
-      const d = t.domain || "未归类";
-      if (!m.has(d)) m.set(d, []);
-      m.get(d)!.push(t);
-    }
-    return Array.from(m.entries()).sort((a, b) => a[0].localeCompare(b[0], "zh"));
-  }, [tags]);
+  /**
+   * 不再按「业务域」分组：域已独立成实体（domains + objects.domain_id），
+   * 字段标签只描述字段的业务含义，平铺即可。
+   */
 
   function openCreate() {
-    setForm({ key: "", name: "", domain: "", description: "", enabled: true });
+    setForm({ key: "", name: "", description: "", enabled: true });
     setModal({ tag: null });
   }
 
   function openEdit(t: TagRow) {
-    setForm({ key: t.key, name: t.name, domain: t.domain, description: t.description, enabled: t.enabled });
+    setForm({ key: t.key, name: t.name, description: t.description, enabled: t.enabled });
     setModal({ tag: t });
   }
 
@@ -73,7 +66,6 @@ export function TagManager({ tags, canWrite }: { tags: TagRow[]; canWrite: boole
             action: "update_tag",
             id: modal.tag.id,
             name: form.name,
-            domain: form.domain || form.name,
             description: form.description,
             enabled: form.enabled,
           }),
@@ -86,7 +78,6 @@ export function TagManager({ tags, canWrite }: { tags: TagRow[]; canWrite: boole
             action: "create_tag",
             key: form.key.trim() || undefined,
             name: form.name,
-            domain: form.domain || form.name,
             description: form.description,
           }),
         });
@@ -116,7 +107,7 @@ export function TagManager({ tags, canWrite }: { tags: TagRow[]; canWrite: boole
     <>
       <PageHeader
         title="标签管理"
-        description="字段标签词表。标签是载体，「业务域」是标签上的一个属性；字段打上标签后，表级业务域由这些标签的 domain 单向推导得出。"
+        description="字段标签词表：描述字段的业务含义（如「边界信息」「精度信息」）。业务域是独立的表级属性，不在这里维护。"
         actions={
           canWrite && (
             <button type="button" className="btn-primary" onClick={openCreate}>
@@ -134,7 +125,7 @@ export function TagManager({ tags, canWrite }: { tags: TagRow[]; canWrite: boole
             <b>标签是受控词表</b>：字段只能从这里选标签，不能自由填写——自由文本会退化成关键词，失去可筛选、可统计的能力。
           </p>
           <p className="mt-0.5 text-sky-800/80">
-            继承方向是<b>单向</b>的：字段标签 → 表级业务域（并集推导，只读）。表级不会反向向字段回填，本页维护的只是「可选项」。
+            标签描述的是<b>字段的业务含义</b>（如「边界信息」）。<b>业务域不在标签上</b>——它是表级属性，由「域管理」维护、在元数据页按表指定。
           </p>
         </div>
       </div>
@@ -145,14 +136,14 @@ export function TagManager({ tags, canWrite }: { tags: TagRow[]; canWrite: boole
         </div>
       ) : (
         <div className="space-y-3">
-          {groups.map(([domain, list]) => (
-            <section key={domain} className="card">
+          {([["", tags]] as [string, TagRow[]][]).map(([_g, list]) => (
+            <section key="all" className="card">
               <div className="card-header">
                 <div className="flex items-center gap-2">
-                  <h2 className="card-title">{domain}</h2>
+                  <h2 className="card-title">字段标签</h2>
                   <span className="badge-slate">{list.length}</span>
                 </div>
-                <span className="text-[11.5px] text-slate-400">业务域</span>
+                <span className="text-[11.5px] text-slate-400">业务域请到「域管理」维护</span>
               </div>
               <div className="table-wrap rounded-none border-0">
                 <table className="data-table">
@@ -223,10 +214,10 @@ export function TagManager({ tags, canWrite }: { tags: TagRow[]; canWrite: boole
       >
         <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
           <Field label="标签名" required>
-            <input className="input" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="如：销售交易、退款" />
+            <input className="input" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="如：边界信息、精度信息" />
           </Field>
-          <Field label="业务域" hint="留空则与标签名相同；同一域下的标签会归到一组展示">
-            <input className="input" value={form.domain} onChange={(e) => setForm({ ...form, domain: e.target.value })} placeholder="如：销售交易" />
+          <Field label="说明" hint="这个标签代表什么（如「边界信息：该列是区间边界」）">
+            <input className="input" value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} placeholder="如：边界信息" />
           </Field>
           <Field
             label="key"
@@ -234,7 +225,7 @@ export function TagManager({ tags, canWrite }: { tags: TagRow[]; canWrite: boole
             hint={
               modal?.tag
                 ? "key 是字段引用该标签的锚点，创建后不可修改"
-                : "留空自动生成（tag:名称）。建议用 domain:xxx 便于识别"
+                : "留空自动生成（tag:名称）"
             }
           >
             <input

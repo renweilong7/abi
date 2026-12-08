@@ -1,13 +1,13 @@
 import { redirect, notFound } from "next/navigation";
 import { db } from "@/server/db";
-import { datasources, objects, semanticTables } from "@/server/db/schema";
+import { datasources, objects } from "@/server/db/schema";
 import { metricsCountByObject } from "@/server/fields/store";
 import { loadColumnsOfObjects } from "@/server/fields/read";
 import { and, eq, inArray } from "drizzle-orm";
 import { can, getSessionUser } from "@/server/auth";
 import { accessPlanFor, tableAllowed } from "@/server/policy/access";
 import { parseJson } from "@/lib/utils";
-import { domainSummaryForMany } from "@/server/govern/field-assets";
+import { domainOfMany } from "@/server/govern/field-assets";
 import { DatasourceDetail } from "./detail-client";
 
 export const dynamic = "force-dynamic";
@@ -28,7 +28,7 @@ export default async function Page({ params }: { params: Promise<{ id: string }>
   const visibleObjects = allObjects.filter((o) => seeAll || tableAllowed(plan, `${o.schemaName}.${o.name}`, o.name));
   const visibleIds = new Set(visibleObjects.map((o) => o.id));
   /** 业务域：由列标签单向推导（与 browse_catalog / search_assets 同口径） */
-  const domainsOf = await domainSummaryForMany(visibleObjects.map((o) => o.id));
+  const domainsOf = await domainOfMany(visibleObjects.map((o) => o.id));
 
   const cols = await loadColumnsOfObjects([...visibleIds]);
   const colCount = new Map<string, { n: number; sensitive: number }>();
@@ -40,8 +40,6 @@ export default async function Page({ params }: { params: Promise<{ id: string }>
   }
 
 
-  const sem = await db.select().from(semanticTables).where(eq(semanticTables.datasourceId, ds.id));
-  const semObjects = new Set(sem.map((s) => s.objectId));
   /** 每张表涉及多少个指标（按指标的输入字段反推，跨表指标各计一次） */
   const metricCount = await metricsCountByObject();
 
@@ -73,14 +71,14 @@ export default async function Page({ params }: { params: Promise<{ id: string }>
         displayName: o.displayName,
         comment: o.comment,
         description: o.description,
-        domain: (domainsOf.get(o.id) ?? []).join("、"),
+        domain: domainsOf.get(o.id)?.name ?? "",
         certified: o.certified === 1,
         rowCount: o.rowCount,
         timeDimension: o.timeDimension,
         columnCount: colCount.get(o.id)?.n ?? 0,
         sensitiveColumns: colCount.get(o.id)?.sensitive ?? 0,
         metricCount: metricCount.get(o.id) ?? 0,
-        inSemanticLayer: semObjects.has(o.id),
+        inSemanticLayer: o.enabled === 1,
       }))}
       totalTables={allObjects.length}
     />

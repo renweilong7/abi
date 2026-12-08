@@ -374,8 +374,10 @@ export function summarizeToolResult(tool: string, text: string): string {
 
   switch (tool) {
     case "list_datasources": {
-      const list = (d.datasources as { name: string; accessibleTableCount: number }[] | undefined) ?? [];
-      return list.length ? `${list.length} 个可用数据源 · ${list.map((x) => x.name).join("、")}` : "没有可用数据源";
+      // 列表里出现的库都能直接问（B3 口径），摘要带上「能问多少张表」让用户一眼看出主数据源
+      const list = (d.datasources as { name: string; askableTableCount?: number }[] | undefined) ?? [];
+      if (!list.length) return "没有可用数据源";
+      return `${list.length} 个可用数据源 · ${list.map((x) => (typeof x.askableTableCount === "number" ? `${x.name}(${x.askableTableCount} 表)` : x.name)).join("、")}`;
     }
     case "search_assets": {
       const tables = (d.tables as { name: string }[] | undefined) ?? [];

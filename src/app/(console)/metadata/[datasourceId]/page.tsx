@@ -1,13 +1,13 @@
 import { redirect, notFound } from "next/navigation";
 import { db } from "@/server/db";
-import { datasources, objects, semanticTables } from "@/server/db/schema";
+import { datasources, objects } from "@/server/db/schema";
 import { loadAllDerivedFields } from "@/server/fields/store";
 import { loadColumnsOfObjects } from "@/server/fields/read";
 import { and, desc, eq, inArray } from "drizzle-orm";
 import { can, getSessionUser } from "@/server/auth";
 import { accessPlanFor, tableAllowed } from "@/server/policy/access";
 import { parseJson } from "@/lib/utils";
-import { loadFieldTags, tableDomains } from "@/server/govern/field-assets";
+import { loadFieldTags, domainOfMany, loadDomains } from "@/server/govern/field-assets";
 import { normalizeDefaultFilter } from "@/server/govern/default-filter";
 import { parseGrainKeys } from "@/server/govern/grain";
 import { FieldsConfig } from "./config-client";
@@ -55,15 +55,15 @@ export default async function Page({
   const visible = allObjects.filter((o) => seeAll || tableAllowed(plan, `${o.schemaName}.${o.name}`, o.name));
   const visibleIds = visible.map((o) => o.id);
 
-  const [cols, semTables] = await Promise.all([
-    loadColumnsOfObjects(visibleIds),
-    db.select().from(semanticTables).where(eq(semanticTables.datasourceId, dsId)),
-  ]);
-
-  const semByObject = new Map(semTables.map((s) => [s.objectId, s]));
+  const cols = await loadColumnsOfObjects(visibleIds);
 
   const tagList = await loadFieldTags();
   const tagMap = new Map(tagList.map((t) => [t.key, t]));
+
+  /** 表级业务域：一次读完，避免逐表 N+1 */
+  const domainMap = await domainOfMany(visibleIds);
+  /** 可选的域列表（给「表归属域」下拉用） */
+  const allDomains = await loadDomains();
 
   const colsByObject = new Map<string, typeof cols>();
   for (const c of cols) {
@@ -103,17 +103,19 @@ export default async function Page({
       canSyncFk={can(user, "scan:run")}
       datasource={{ id: ds.id, name: dsName, type: ds.type, schema: String(cfg.database ?? "").trim() }}
       tagOptions={tagList}
+      domainOptions={allDomains.map((d) => ({ id: d.id, name: d.name }))}
+      datasourceDefaultDomain={(() => {
+        const dd = allDomains.find((x) => x.id === ds.defaultDomainId);
+        return dd ? { id: dd.id, name: dd.name } : null;
+      })()}
       focus={{ tableId: focusTableId, columnId: focusColumnId }}
       tableScopes={plan.scope.scopes.map((s) => s.name)}
       scopeUnrestricted={seeAll}
       tables={visible.map((o) => {
         const objCols = colsByObject.get(o.id) ?? [];
-        const domains = tableDomains(
-          objCols.map((c) => ({ enabled: c.enabled === 1, tags: parseJson<string[]>(c.tags, []) })),
-          tagMap,
-        );
-        const sem = semByObject.get(o.id);
-        const tc = sem ? parseJson<{ showColumns?: string[] }>(sem.config, {}) : {};
+        /** 表级业务域：objects.domainId 直接指定（一张表至多一个） */
+        const domSelf = domainMap.get(o.id);
+        const domains = domSelf ? [domSelf.name] : [];
         return {
           id: o.id,
           schema: o.schemaName,
@@ -133,9 +135,10 @@ export default async function Page({
           grainNote: o.grainNote,
           // 表级默认筛选：下游使用这张表时必须带上的条件
           defaultFilter: normalizeDefaultFilter(o.defaultFilter),
+          domainId: o.domainId,
           domains,
-          inSemanticLayer: Boolean(sem),
-          showColumnsCount: tc.showColumns?.length ?? 0,
+          inSemanticLayer: o.enabled === 1,
+          showColumnsCount: 0,
           columns: objCols.map((c) => ({
             id: c.id,
             name: c.name,

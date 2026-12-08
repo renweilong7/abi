@@ -7,7 +7,7 @@
  *   数据接入    datasources / scan_runs
  *   数据目录    objects（扫描而来）；字段实体统一在 fields / native_fields
  *   数据治理    （指标已统一为 fields 的派生字段；质量规则已移除，见 db/migrate.ts）
- *   语义层      semantic_tables / semantic_relations（同义词已并入表/字段的别名）
+ *   语义层      semantic_relations（同义词已并入表/字段的别名；semantic_tables 已并入 objects.enabled）
  *   智能问数    model_configs / conversations / messages / query_runs
  */
 import { sqliteTable, text, integer, real, index, uniqueIndex } from "drizzle-orm/sqlite-core";
@@ -90,6 +90,19 @@ export const datasources = sqliteTable("datasources", {
   lastTestedAt: integer("last_tested_at"),
   lastScanAt: integer("last_scan_at"),
   defaultScopeId: text("default_scope_id"),
+  /**
+   * **默认业务域**：这个库里表的「库级默认归属」。
+   *
+   * 继承规则（动态，不是快照）：
+   *   - 表的 `domainId` 为空 → 跟随本字段（库改了域，这些表自动跟着变）
+   *   - 表的 `domainId` 非空 → 表自己的显式指定，覆盖库级默认（库改了也不动它）
+   *
+   * 为什么不把继承写死进表：给库设域后，该库**新扫描进来**的表也应自动归；
+   * 写死只覆盖「设域那一刻已存在的表」，新表还得再设一遍。
+   *
+   * 空串 = 库没有默认域（库里没显式指定的表就是未归类）。
+   */
+  defaultDomainId: text("default_domain_id").notNull().default(""),
   createdBy: text("created_by"),
   createdAt: integer("created_at").notNull().default(now),
 });
@@ -181,6 +194,17 @@ export const objects = sqliteTable(
     /** 粒度补充说明（自然语言，如「每天只保留首条」）；不参与 SQL，只给模型解释用 */
     grainNote: text("grain_note").notNull().default(""),
     /**
+     * 所属**业务域**（`domains.id`）；空串 = 未归类。
+     *
+     * 一张表只属于一个域（表级直接指定）——这是刻意收窄的：
+     * 曾经域由「字段标签的 domain 并集」推导，一张表可以同时落在多个域里，
+     * 结果既无法回答「这个域有哪些表」，也让域地图里同一张表被数多次。
+     *
+     * 需要跨域的表怎么办：它应当被拆开，或者归到更上游的那个域；
+     * 真要表达「同时属于」的关系，应该在检索层用关键词/别名解决，而不是让归属变成多值。
+     */
+    domainId: text("domain_id").notNull().default(""),
+    /**
      * 表级默认筛选：JSON Predicate[]（见 govern/predicate.ts），例如
      *   [{"column":"status","op":"=","values":["paid"]},{"column":"deleted","op":"=","values":["0"]}]
      *
@@ -195,6 +219,23 @@ export const objects = sqliteTable(
      */
     defaultFilter: text("default_filter").notNull().default("[]"),
     missing: integer("missing").notNull().default(0), // 源端已删除
+    /**
+     * **是否参与问数召回**：默认 `1`（纳入），治理人员在元数据配置页显式取消勾选才置 `0`。
+     *
+     * 与 `fields.enabled` 是**完全对称**的一对开关：表和字段都遵循「默认召回、显式排除」。
+     * 目的不是「审核后才能用」，而是过滤掉对业务问数没有意义的对象（例如 `create_time`
+     * 这种列、或纯技术日志表），让进入模型上下文的资产都是有用的。
+     *
+     * 历史：这个职责原先由 `semantic_tables.enabled` 承担，且语义相反——
+     * **有记录才算召回**（新扫描的表默认不参与），是 fail-closed。
+     * 那张表本意是「语义模型成员表」，但它的 `name` / `config`
+     * （timeDimension / defaultFilters / columnOverrides）逐项搬到了 `objects`
+     * 或从未落地，最后只剩一个恒为 1 的 `enabled` 在起作用，且「移出召回」
+     * 的实现是**删行**——用成员资格表达一个布尔值。现统一为 `objects.enabled`。
+     *
+     * 所有「能看哪些表」的判定都必须同时过权限与这个开关，见 `tools/access-scope.ts`。
+     */
+    enabled: integer("enabled").notNull().default(1),
   },
   (t) => [uniqueIndex("objects_uq").on(t.datasourceId, t.schemaName, t.name)],
 );
@@ -309,17 +350,21 @@ export const derivedFields = sqliteTable("derived_fields", {
 
 /* ------------------------------------------------------------------ 语义层 */
 
-export const semanticTables = sqliteTable("semantic_tables", {
-  id: id(),
-  datasourceId: text("datasource_id").notNull(),
-  objectId: text("object_id").notNull(),
-  name: text("name").notNull(), // 语义模型里的表别名
-  /** JSON：{ timeDimension, defaultFilters[], columnOverrides{} } */
-  config: text("config").notNull().default("{}"),
-  enabled: integer("enabled").notNull().default(1),
-  note: text("note").notNull().default(""),
-  createdAt: integer("created_at").notNull().default(now),
-});
+/**
+ * （已删除）`semantic_tables`
+ *
+ * 它原本是「语义模型成员表」：只有被纳入语义模型的表才参与问数，`name` 存语义别名，
+ * `config` 存 `{ timeDimension, defaultFilters[], columnOverrides{} }`。
+ *
+ * 后来 `e7bdae1` 移除了「先纳入语义模型」的前置条件，把召回改成页面上的一个开关：
+ * **开 = 插一行、关 = 删一行**。从此它变成「用成员资格表达布尔值」的表，而其余职责
+ * 逐项搬走或从未落地——`timeDimension` / `defaultFilter` / `aliases` 都已在 `objects` 上，
+ * `defaultFilters` 与 `columnOverrides` 代码里没有任何读取方（本地 137 条 `config` 全是 `{}`）。
+ *
+ * 现由 `objects.enabled` 承担召回开关，与 `fields.enabled` 对称（默认召回、显式排除）。
+ * 不要重新引入「语义层副本」：`objects` 才是这些属性的唯一权威源，两份必然漂移
+ * （这正是 `objects.domain` 被删除的同类问题）。
+ */
 
 /**
  * 表间关联关系（JOIN 路径）
@@ -338,10 +383,22 @@ export const semanticRelations = sqliteTable(
   "semantic_relations",
   {
     id: id(),
-    datasourceId: text("datasource_id").notNull(),
+    /**
+     * **左端表所属的数据源**。
+     *
+     * 与 `rightDatasourceId` 一起构成这条边的两个端点。绝大多数关系两端同库
+     * （`leftDatasourceId === rightDatasourceId`），此时它就是过去那个
+     * 「这条边属于哪个库」的含义。
+     *
+     * 两端分开存（而不是「归属库 + 可选的另一端」）是为了让边**本身对称**：
+     * 一个查询无论从哪一端进来，都能用同一个条件找到它，不必区分「主端/从端」。
+     */
+    leftDatasourceId: text("left_datasource_id").notNull(),
     leftTableId: text("left_table_id").notNull(),
     /** JSON string[]，与 rightColumn 按下标配对 */
     leftColumn: text("left_column").notNull(),
+    /** **右端表所属的数据源**。跨库关系时与 `leftDatasourceId` 不同 */
+    rightDatasourceId: text("right_datasource_id").notNull(),
     rightTableId: text("right_table_id").notNull(),
     /** JSON string[] */
     rightColumn: text("right_column").notNull(),
@@ -384,16 +441,56 @@ export const semanticRelations = sqliteTable(
   ],
 );
 
+/**
+ * **业务域**：问数的检索导航单元。
+ *
+ * 定位（与 docs 里 T1 的域地图对应）：Agent 拿到「库里有哪些库」之后，下一步往往
+ * 是「这些库里哪些跟我要问的业务有关」。≤30 个域时，把域的全景一次给模型，
+ * 比让它用关键词去撞检索准得多——这是「先看地图再挑表」。
+ *
+ * `description` 里应当写清**边界**（「负责退款、退货申请；【不含】正向支付下单」），
+ * 负向定义和正向定义一样重要：模型最容易犯的错是把相邻域的数据算进来。
+ *
+ * 与 `field_tags` 的分工：
+ *   - `domains`    = 「这张表属于哪个业务领域」（表级，`objects.domainId` 指向这里）
+ *   - `field_tags` = 「这个字段是什么业务含义」（字段级，如「边界信息」「精度信息」）
+ * 两者正交。历史上「域」是藏在 `field_tags.domain` 里的——但那让域无法承载
+ * 描述与边界，且 8/9 的标签 domain 就等于自己的名字，纯冗余。
+ */
+export const domains = sqliteTable("domains", {
+  id: id(),
+  /** 稳定标识：建好后不改，供 Agent 与 API 引用（如 aftersales） */
+  key: text("key").notNull().unique(),
+  /** 展示名，如「售后退货域」 */
+  name: text("name").notNull(),
+  /**
+   * 域说明，**务必写清边界**：做什么、【不含】什么。
+   * 这是域地图里对模型最有价值的一段文字，不是装饰。
+   */
+  description: text("description").notNull().default(""),
+  /**
+   * 核心业务实体（JSON string[]），如 ["退货单", "退款金额", "退货率"]。
+   * 给模型一个「这个域在谈什么」的抓手，也是判断问题是否落在本域的直接依据。
+   */
+  coreEntities: text("core_entities").notNull().default("[]"),
+  enabled: integer("enabled").notNull().default(1),
+  sortOrder: integer("sort_order").notNull().default(0),
+  createdAt: integer("created_at").notNull().default(now),
+  updatedAt: integer("updated_at").notNull().default(now),
+});
+
 /** 同义词：把业务叫法映射到 表/字段/指标/术语 */
 /**
  * 字段标签词表（受控枚举）
  *
- * 设计要点：**标签是载体，"业务域"是标签上的一个属性**——而不是把业务域编码进 key。
- * 这样同一业务域下可以有多个细分标签，且后续新增标签属性（数据分类、来源系统）
- * 不需要改动 key 规则，字段上的 tags 永远是 string[]。
+ * 标签描述的是**字段的业务含义**（「边界信息」「精度信息」这类），与「表属于哪个业务域」
+ * 是两个正交概念。后者已独立成 `domains` 表 + `objects.domainId`。
+ *
+ * 历史：曾有 `domain` 列，让「业务域」寄生在标签上、再由字段标签反推表的域。
+ * 但 8/9 的标签 domain 就等于自己的名字（`domain:trade` / 销售交易 / 销售交易），
+ * 纯冗余；且域无法承载「描述 / 边界 / 核心实体」这些对模型最有价值的信息。
  *
  * 列标签只能人工维护：不从表级继承、不做回填、不自动生成。
- * 表级业务域 = 其启用列标签的 domain 并集，运行时推导、只读。
  */
 export const fieldTags = sqliteTable(
   "field_tags",
@@ -403,26 +500,31 @@ export const fieldTags = sqliteTable(
     key: text("key").notNull().unique(),
     /** 展示名，如「销售交易」 */
     name: text("name").notNull(),
-    /** 业务域：标签的属性（不是 key 的一部分） */
-    domain: text("domain").notNull().default(""),
     description: text("description").notNull().default(""),
     enabled: integer("enabled").notNull().default(1),
     sortOrder: integer("sort_order").notNull().default(0),
     createdAt: integer("created_at").notNull().default(now),
   },
-  (t) => [index("field_tags_domain_idx").on(t.domain)],
+  // 曾经有 domain 列与其中的索引：那让「业务域」寄生在标签上，
+  // 违反「一个概念一个家」。域已独立成 domains 表，表归属由 objects.domainId 表达。
 );
 
-/** 标签基线：初始词表从 objects.domain 的既有取值收敛而来（仅词表本身，不回填到列） */
-export const FIELD_TAG_SEEDS: { key: string; name: string; domain: string; description: string }[] = [
-  { key: "domain:trade", name: "销售交易", domain: "销售交易", description: "订单、成交、售后等交易类字段" },
-  { key: "domain:customer", name: "客户主数据", domain: "客户主数据", description: "客户、会员、用户身份类字段" },
-  { key: "domain:product", name: "商品主数据", domain: "商品主数据", description: "商品、SKU、类目类字段" },
-  { key: "domain:finance", name: "财务结算", domain: "财务结算", description: "支付、发票、结算类字段" },
-  { key: "domain:supply", name: "供应链", domain: "供应链", description: "库存、仓储、物流类字段" },
-  { key: "domain:hr", name: "人力资源", domain: "人力资源", description: "员工、组织、人事类字段" },
-  { key: "domain:behavior", name: "行为分析", domain: "行为分析", description: "访问、埋点、事件类字段" },
-  { key: "domain:marketing", name: "营销运营", domain: "营销运营", description: "活动、优惠券、投放类字段" },
+/**
+ * 域的基线：新建库时写入，让「域」这个概念开箱就有几个可用的起点。
+ *
+ * 注意这里只是**空壳**：description 与 coreEntities 都是空的，需要治理人员按
+ * 自己的业务补全。空 description 的域对模型几乎没有价值（它只能看到一个名字），
+ * 所以界面上应当把「没写说明的域」显式标出来。
+ */
+export const DOMAIN_SEEDS: { key: string; name: string; description: string }[] = [
+  { key: "trade", name: "销售交易", description: "订单、成交、售后等交易类数据" },
+  { key: "customer", name: "客户主数据", description: "客户、会员、用户身份类数据" },
+  { key: "product", name: "商品主数据", description: "商品、SKU、类目类数据" },
+  { key: "finance", name: "财务结算", description: "支付、发票、结算类数据" },
+  { key: "supply", name: "供应链", description: "库存、仓储、物流类数据" },
+  { key: "hr", name: "人力资源", description: "员工、组织、人事类数据" },
+  { key: "behavior", name: "行为分析", description: "访问、埋点、事件类数据" },
+  { key: "marketing", name: "营销运营", description: "活动、优惠券、投放类数据" },
 ];
 
 /* ------------------------------------------------------------------ 智能问数 */
@@ -519,6 +621,20 @@ export const queryRuns = sqliteTable(
     /* ---- 多步分析：结果表台账（docs/multi-step-analysis-landing.md §2.1） ---- */
     /** workspace 查询时记录上游 runId 列表（JSON string[]） */
     sourceRunIds: text("source_run_ids").notNull().default("[]"),
+    /**
+     * 本次查询**实际读取的物理源表**，即这条结果的「血统」（JSON，见 `SourceTableRef`）。
+     *
+     * 与 `sourceRunIds` 的关系：后者记的是「算这个结果用了哪些中间结果」，
+     * 前者记的是「这些中间结果最终来自哪些物理表」——一次 workspace 查询会把上游
+     * 各 run 的 sourceTables **取并集传下去**（传递闭包），于是无论合并几层，
+     * 都能追到最初的物理表。
+     *
+     * 为什么必须要它：`execute_sql('workspace', ...)` 里的 SQL 只出现 `run_cache.<runId>`，
+     * 而 JOIN 治理校验（`govern/join-check.ts`）是按**物理表名**查关联图的。
+     * 没有这层映射，工作区里的 JOIN 就是治理盲区——模型把 `order_no` 连到 `order_id`
+     * 这种语义错误既不会被发现，也不会报警，只会得到一份「看起来合理」的错误答案。
+     */
+    sourceTables: text("source_tables").notNull().default("[]"),
     /** 查询意图备注，纯展示 */
     label: text("label").notNull().default(""),
     /** [{ name, dataType, role? }]：与 run_cache 表里的列名 100% 一致 */
@@ -688,7 +804,6 @@ export type AppSetting = typeof appSettings.$inferSelect;
 export type User = typeof users.$inferSelect;
 export type Datasource = typeof datasources.$inferSelect;
 export type DbObject = typeof objects.$inferSelect;
-export type SemanticTable = typeof semanticTables.$inferSelect;
 export type ModelConfig = typeof modelConfigs.$inferSelect;
 export type TurnRow = typeof turns.$inferSelect;
 export type PersonalTokenRow = typeof personalTokens.$inferSelect;
