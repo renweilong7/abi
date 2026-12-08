@@ -164,7 +164,7 @@ test-retry.ts · test-settings.ts + 新增 test-mcp-server.ts / test-check-join-
 | P1 | ~~`status` 字段无写入方，恒为 `unknown`~~ | **判断有误**：实际有三个写入方（扫描成功/失败、连接测试），真实数据都是 `ok`。真正的问题是 `ok` **不表示元数据新鲜**（连接测试成功也会写回 ok） | ✅ 已改为返回 `lastScanAt` / `lastTestedAt`，让模型自己判断新鲜度 |
 | P2 | ~~`dialectOf` 对未知类型默认返回 `sqlite`~~ | `type` 已并入 `dialect`（二者 3/4 相同，纯冗余），`dialectOf` 改为穷举并抛错，不再静默兜底 | ✅ 已修 |
 | — | `type` 与 `dialect` 重复 | 合并为单个 `dialect`（含入参） | ✅ 已修 |
-| — | **缺域地图**：只回答「有哪些库」，没回答「这些库跟我问的业务是什么关系」 | `list_datasources` 返回 `domains[]` + `unclassifiedTableCount` | ✅ 已做（实现见 `tools/list-datasources.ts`、`govern/field-assets.ts`） |
+| — | **缺域地图**：只回答「有哪些库」，没回答「这些库跟我问的业务是什么关系」 | `list_datasources` 返回 `domains[]` + `unclassifiedTableCount` | ✅ 已做，见 [domain-and-crossdb-design.md](domain-and-crossdb-design.md) |
 
 ### 4.2 T2 `search_assets`
 
@@ -186,7 +186,7 @@ test-retry.ts · test-settings.ts + 新增 test-mcp-server.ts / test-check-join-
 | P1 | 指标「涉及哪些表」用输入字段**直接**解析（`browse-catalog.ts` 的 `metricAssets`），父子指标（派生字段输入指向派生字段）时少算表 → 跨表指标可能漏掉业务域 | 与 T2 一起改：给 `resolveNativeInputs` 补派生→派生的递归，之后两边都改用它 |
 | P1 | T2 与 T2b 的可见范围已收敛到 `access-scope.ts`，但 **T6/T7 仍各自算一次**（T5 已改调） | 全部改调 `loadVisibleScope`，保证「能看哪些表」全库一个答案 |
 | P1 | `search_assets` 改为走 `loadVisibleScope` 后**不再返回 `missing=1` 的表**（此前会返回，Agent 据此写 SQL 会在源库报「表不存在」）。这是更正，但属于行为变化：若下游依赖「搜得到但查不到」，需要在 `search_assets` 里显式提示「N 张表已在源端删除」 | 与 X4 一起做：查不到时明确提示「源端已删除」，而不是静默消失 |
-| ✅ | ~~浏览结果里 `domain` 只给并集的第一个（`domains[0]`），Agent 看不到该表的其它业务域~~ | **已不适用**：域已改为表级单值（`objects.domainId`），一张表至多一个域，不存在「其它业务域」 |
+| ✅ | ~~浏览结果里 `domain` 只给并集的第一个（`domains[0]`），Agent 看不到该表的其它业务域~~ | **已不适用**：域已改为表级单值（`objects.domainId`），一张表至多一个域，不存在「其它业务域」。见 [domain-and-crossdb-design.md](domain-and-crossdb-design.md) |
 | P2 | `assetType="metric"` 只列派生字段，不含旧 `metrics` 表（零行） | 旧指标模型整体下线（`get_metric_definition` 已移除）时一并删除旧表读取 |
 | P2 | `(未分类)` 是魔法字符串 | 若外部 Agent 需要，改成 `domain: null` 表示未分类 |
 

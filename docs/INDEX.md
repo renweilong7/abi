@@ -30,6 +30,7 @@
 | 文档 | 状态 | 被代码引用 |
 | --- | --- | --- |
 | [mcp-tools-design.md](mcp-tools-design.md) | Phase 0–5 已实现 | 2 处（`tools/context.ts` 等） |
+| [domain-and-crossdb-design.md](domain-and-crossdb-design.md) | 第一/三阶段已实现，第二阶段（按域检索）未做 | 多处（`govern/field-assets.ts`、`tools/list-datasources.ts`、`govern/join-check.ts`…） |
 | [multi-step-analysis-landing.md](multi-step-analysis-landing.md) | 已实施（2026-12-02，步骤 0–10 全部落地） | **10 处**（`workspace/*`、`execute-sql.ts`、`schema.ts`…） |
 | [field-entity-design.md](field-entity-design.md) | 文首写「方案稿」，**实际已实现**（`fields/formula.ts` 等 7 处引用） | 7 处 |
 | [semantic-assets-concept.md](semantic-assets-concept.md) | 概念定稿，部分落地 | 4 处 |

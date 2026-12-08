@@ -53,8 +53,6 @@ docs/archive/
 # ---- 工程复盘博客（含讨论原话，本地撰写，不入库） ----
 docs/blog-abi-engineering.md
 
-# ---- 业务域与跨库问数的设计文档（含方案讨论过程，本地维护，不入库） ----
-docs/domain-and-crossdb-design.md
 
 # ---- 推进当前工作的临时清单（用完即删，不入库） ----
 governance-assets-audit.md
