@@ -43,13 +43,31 @@ export type VisibleScope = {
  * 误以为「这个库没有数据」，从而去猜别的库（与 list_datasources 的口径保持一致）。
  */
 export async function loadVisibleScope(ctx: ToolContext, datasourceId?: string): Promise<VisibleScope> {
+  return loadVisibleScopeMulti(ctx, datasourceId ? [datasourceId] : undefined);
+}
+
+/**
+ * 多数据源的可见范围（并集）。
+ *
+ * 只有 `search_assets` 用得上：它的 `datasourceIds` 是白名单语义（多个取并集）。
+ * **授权判定仍只有这一处**——多值不是第二套 grant 逻辑，而是把这里按数据源算的结果并起来，
+ * 所以不会出现「单值工具说能看、多值工具说不能看」的漂移。
+ *
+ * `AccessPlan` 是数据源维度的，每个数据源各自还算一份；它们互不影响，
+ * 与「分别对每个 id 调一次 `loadVisibleScope`」逐字段等价。
+ */
+export async function loadVisibleScopeMulti(ctx: ToolContext, requested?: string[]): Promise<VisibleScope> {
   const allSources = await db.select({ id: datasources.id }).from(datasources);
-  if (datasourceId && !allSources.some((d) => d.id === datasourceId)) {
-    throw new ToolError(`数据源 ${datasourceId} 不存在`, "not_found", [
-      "先调 list_datasources 确认可访问的数据源与 datasourceId",
-    ]);
+  const known = new Set(allSources.map((d) => d.id));
+  if (requested) {
+    const unknown = requested.filter((id) => !known.has(id));
+    if (unknown.length > 0) {
+      throw new ToolError(`数据源 ${unknown.join("、")} 不存在`, "not_found", [
+        "先调 list_datasources 确认可访问的数据源与 datasourceId",
+      ]);
+    }
   }
-  const datasourceIds = datasourceId ? [datasourceId] : allSources.map((d) => d.id);
+  const datasourceIds = requested ? [...new Set(requested)] : allSources.map((d) => d.id);
 
   /** 每个数据源各自算一次访问计划：grant 是数据源维度的 */
   const plans = new Map<string, AccessPlan>();

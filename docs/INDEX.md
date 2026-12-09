@@ -34,6 +34,7 @@
 | [multi-step-analysis-landing.md](multi-step-analysis-landing.md) | 已实施（2026-12-02，步骤 0–10 全部落地） | **10 处**（`workspace/*`、`execute-sql.ts`、`schema.ts`…） |
 | [field-entity-design.md](field-entity-design.md) | 文首写「方案稿」，**实际已实现**（`fields/formula.ts` 等 7 处引用） | 7 处 |
 | [semantic-assets-concept.md](semantic-assets-concept.md) | 概念定稿，部分落地 | 4 处 |
+| [search-assets-recall-implementation-plan.md](search-assets-recall-implementation-plan.md) | 已实施（2026-12-09）：匹配 / 打分 / 范围 / 输出结构的规格与验收；现状与遗留见其 §11–§13 | 0 处（`tools/search-assets.ts` 注释指向它） |
 
 ## 4. 历史稿（中间设计方案，保留备查）
 

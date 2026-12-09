@@ -731,7 +731,9 @@ export class TaskFolder {
         displayName: t.displayName,
         schemaName: t.schemaName,
         certified: t.certified,
-        why: t.matchReasons?.length ? t.matchReasons.map((r) => `${r.kind}:${r.text}`).join("、") : undefined,
+        why: t.matchReasons?.length
+          ? t.matchReasons.map((r) => (r.field ? `${r.keyword}→${r.field}:${r.matchedTerm}` : `${r.kind}:${r.text}`)).join("、")
+          : undefined,
       }));
       /**
        * 候选只作为**线索**记一条（最强的那张），最终「用到的表」由执行过的 SQL 收口。
@@ -1065,7 +1067,12 @@ type RawTable = {
   displayName?: string;
   schemaName?: string;
   certified?: boolean;
-  matchReasons?: { kind: string; text: string }[];
+  /**
+   * 新结构（search-assets 召回升级）：`keyword` 是输入词条、`field` 是命中的治理资产类型、
+   * `matchedTerm` 是资产上配的那个词。旧结构是 `{ kind, text }`，两种都要能读——
+   * 历史 turn 的工具返回仍存在库里，`evidence.why` 重新折叠时会经过这里。
+   */
+  matchReasons?: { kind?: string; text?: string; keyword?: string; field?: string; matchedTerm?: string }[];
 };
 
 type RawRewrites = {

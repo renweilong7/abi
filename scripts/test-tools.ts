@@ -19,6 +19,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TEMP_DB_SCRIPT } from "./fixtures/browse-catalog-tempdb";
+import { SEARCH_FIXTURE_SCRIPT } from "./fixtures/search-assets-tempdb";
 import { client, db } from "../src/server/db";
 import { datasources, fieldTags, objects, userRoles, users } from "../src/server/db/schema";
 import { loadAllColumns } from "../src/server/fields/read";
@@ -27,7 +28,7 @@ import { eq } from "drizzle-orm";
 import { ALL_TOOLS, describeTools, getToolDef, runTool, toolNames, zodToJsonSchema } from "../src/server/tools/registry";
 import { buildToolContext } from "../src/server/tools/context-builder";
 import { listDatasourcesInput } from "../src/server/tools/list-datasources";
-import { searchAssetsInput } from "../src/server/tools/search-assets";
+import { searchAssetsInput, normalizeTerm, matchKeywordToTerm, idf } from "../src/server/tools/search-assets";
 import { browseCatalogInput, UNCLASSIFIED_DOMAIN } from "../src/server/tools/browse-catalog";
 import { executeSqlInput } from "../src/server/tools/execute-sql";
 import { resolveRunMeta } from "../src/server/tools/result-runs";
@@ -136,9 +137,19 @@ await test("每个工具的入参都能转成 JSON Schema 对象", () => {
 
 await test("JSON Schema 带上字段说明与必填约束", () => {
   const s = zodToJsonSchema(searchAssetsInput) as Record<string, unknown>;
-  assert.deepEqual(s.required, ["query"]);
+  /**
+   * search_assets 的「keywords / query 至少给一个」是**运行时 refine**，不是 JSON Schema 的 required：
+   * 兼容期必须同时接受两种形状，写死 required 会让旧调用在 schema 层就被拒。
+   */
+  assert.equal(s.required, undefined, "search_assets 不应有静态 required（keywords 与 query 二选一）");
   const props = s.properties as Record<string, { description?: string }>;
-  assert.ok(props.query.description && props.query.description.length > 3);
+  for (const key of ["keywords", "query", "domains", "datasourceIds", "topK"]) {
+    assert.ok(props[key], `缺少入参 ${key}`);
+  }
+  assert.ok(props.keywords.description && props.keywords.description.length > 3, "keywords 必须有说明（模型靠它决定怎么传）");
+  // 两者都缺时才报错
+  const bad = searchAssetsInput.safeParse({});
+  assert.equal(bad.success, false, "keywords 与 query 都不给必须被拒");
 });
 
 await test("browse_catalog 是「无关键词」的浏览入口：除 assetType 外全部可选", () => {
@@ -286,7 +297,7 @@ if (!ds || !admin || objectCount === 0) {
     skip("search_assets recall", "没有可用的样本表");
   } else {
     await test("search_assets：用表名检索时该表出现在 TopK（self-recall）", async () => {
-      const { result } = await runTool(getToolDef("search_assets")!, { query: sample.name, datasourceId: ds.id, topK: 10 }, ctx);
+      const { result } = await runTool(getToolDef("search_assets")!, { keywords: [sample.name], datasourceIds: [ds.id], topK: 10 }, ctx);
       assert.equal(result.ok, true, !result.ok ? result.error.message : "");
       if (result.ok) {
         const names = (result.data as { tables: { name: string }[] }).tables.map((t) => t.name);
@@ -313,14 +324,14 @@ if (!ds || !admin || objectCount === 0) {
       }
       const tag = tagRows.find((t) => JSON.parse(withTag.tags || "[]").includes(t.key))!;
 
-      const { result } = await runTool(getToolDef("search_assets")!, { query: tag.name, datasourceId: ds.id, topK: 50 }, ctx);
+      const { result } = await runTool(getToolDef("search_assets")!, { keywords: [tag.name], datasourceIds: [ds.id], topK: 50 }, ctx);
       assert.equal(result.ok, true, !result.ok ? result.error.message : "");
       if (!result.ok) return;
 
       type Out = {
         tables: {
           name: string;
-          matchedColumns: { name: string; matchReasons: { kind: string; text: string }[] }[];
+          matchedColumns: { name: string; matchReasons: { field: string; matchedTerm: string }[] }[];
         }[];
       };
       const out = result.data as Out;
@@ -333,13 +344,13 @@ if (!ds || !admin || objectCount === 0) {
         `列 ${withTag.name} 有分数却没有 matchReasons —— 标签命中被计分规则吞掉了`,
       );
       assert.ok(
-        col.matchReasons.some((r) => r.kind === "tag"),
+        col.matchReasons.some((r) => r.field === "columnTag"),
         `列 ${withTag.name} 的 matchReasons 里没有 tag 命中：${JSON.stringify(col.matchReasons)}`,
       );
     });
 
     await test("search_assets：score 是相对分（第一名=1），rawScore 才是绝对分", async () => {
-      const { result } = await runTool(getToolDef("search_assets")!, { query: sample.displayName || sample.name, datasourceId: ds.id, topK: 10 }, ctx);
+      const { result } = await runTool(getToolDef("search_assets")!, { keywords: [sample.displayName || sample.name], datasourceIds: [ds.id], topK: 10 }, ctx);
       assert.equal(result.ok, true, !result.ok ? result.error.message : "");
       if (!result.ok) return;
       const out = result.data as { tables: { score: number; rawScore: number }[] };
@@ -481,7 +492,7 @@ if (!ds || !admin || objectCount === 0) {
     }
     // 用表的中文名/表名检索，保证这张表一定出现在 topK 里
     const q = sampleObj.displayName || sampleObj.name;
-    const { result: sr } = await runTool(getToolDef("search_assets")!, { query: q, datasourceId: ds.id, topK: 50 }, ctx);
+    const { result: sr } = await runTool(getToolDef("search_assets")!, { keywords: [q], datasourceIds: [ds.id], topK: 50 }, ctx);
     assert.equal(sr.ok, true, !sr.ok ? sr.error.message : "");
     if (!sr.ok) return;
     const fromSearch = (sr.data as { tables: { name: string; domain: string }[] }).tables.find((t) => t.name === sampleObj.name);
@@ -579,6 +590,182 @@ try {
 } finally {
   rmSync(tempDir, { recursive: true, force: true });
 }
+
+
+/* ================================================================== search_assets · 临时库（指标 / 域 / 数据源过滤） */
+
+console.log("\n[search_assets：临时库里的指标、域与数据源范围]");
+
+/**
+ * 真实 data/abi.db 里**没有任何派生字段**，§6.3 的指标路径无从验证。
+ * 这里用 `scripts/fixtures/search-assets-tempdb.ts` 在独立进程里造一个临时 SQLite：
+ * 域（含继承域 / 停用域 / 未归类）、跨域指标、跨数据源指标、部分授权。
+ * 断言写在夹具脚本内部（它需要真实执行 search_assets 的完整链路）。
+ */
+const fixtureDir = mkdtempSync(join(tmpdir(), "abi-search-"));
+const fixtureScript = join(fixtureDir, "search-assets-tempdb.cts");
+writeFileSync(fixtureScript, SEARCH_FIXTURE_SCRIPT(join(import.meta.dirname, "..")));
+try {
+  const out = execFileSync(process.execPath, [join(import.meta.dirname, "../node_modules/tsx/dist/cli.mjs"), fixtureScript], {
+    stdio: "pipe",
+    env: { ...process.env, ABI_DB_FILE: join(fixtureDir, "abi.db") },
+    cwd: join(import.meta.dirname, ".."),
+    encoding: "utf8",
+  });
+  passed++;
+  console.log(`  ✓ 临时库：指标自有分数 / 依赖表 / 域外依赖 / datasourceIds 硬过滤 / 未归类与继承域`);
+  if (out.trim()) console.log(out.trim());
+} catch (e) {
+  failed++;
+  const err = e as { stderr?: string | Buffer; message?: string };
+  console.error(
+    `  ✗ 临时库：指标自有分数 / 依赖表 / 域外依赖 / datasourceIds 硬过滤 / 未归类与继承域\n    ${String(err.stderr ?? "").trim() || err.message || ""}`.slice(0, 3000),
+  );
+} finally {
+  rmSync(fixtureDir, { recursive: true, force: true });
+}
+
+
+/* ================================================================== search_assets · 纯函数（匹配器与 IDF） */
+
+console.log("\n[search_assets：关键词规范化与短语匹配]");
+
+/**
+ * 匹配方向固定为「关键词 ⊂ 词典条目」（实施方案 §5.2）。
+ * 这几条是「碎片命中」问题的钉子：方向一反，「出清量价」就会因包含「电价」拿到分。
+ */
+await test("规范化：NFKC / 小写 / 合并空白 / 统一全角标点", () => {
+  assert.equal(normalizeTerm("  ＡＢＣ  "), "abc");
+  assert.equal(normalizeTerm("退货  金额"), "退货 金额");
+  assert.equal(normalizeTerm("订单（含税）"), "订单(含税)");
+  assert.equal(normalizeTerm("a_b"), "a_b", "标识符里的下划线必须保留");
+});
+
+await test("exact：完全相等 → 1.0", () => {
+  assert.deepEqual(matchKeywordToTerm("退货金额", "退货金额"), { mode: "exact", strength: 1.0 });
+  assert.deepEqual(matchKeywordToTerm("GMV", "gmv"), { mode: "exact", strength: 1.0 });
+});
+
+await test("phrase_contains：关键词 ⊂ 词条 → 0.85", () => {
+  assert.deepEqual(matchKeywordToTerm("出清量价", "全国日前省间现货出清量价-全国"), { mode: "phrase_contains", strength: 0.85 });
+  assert.deepEqual(matchKeywordToTerm("价格", "容量价格表"), { mode: "phrase_contains", strength: 0.85 });
+});
+
+await test("反向不命中：词典短词出现在更长输入里不算命中（防止碎片串味）", () => {
+  assert.equal(matchKeywordToTerm("出清量价", "电价"), null, "「出清量价」不能因包含「电价」而命中");
+  assert.equal(matchKeywordToTerm("出清量价", "出清"), null);
+  assert.equal(matchKeywordToTerm("退货金额", "金额"), null, "长输入不能用短词条兜底");
+});
+
+await test("不做 n-gram：二字重叠不产生命中", () => {
+  assert.equal(matchKeywordToTerm("容量价格", "出清量价"), null);
+  assert.equal(matchKeywordToTerm("出清量价x", "出清量价"), null, "多一个字就不再是子串，不能靠重叠猜");
+});
+
+await test("IDF 落在 [1,2] 内且随 df 单调下降", () => {
+  const N = 100;
+  assert.ok(idf("x", 0, N) > idf("x", 10, N), "df 越小 idf 越大");
+  for (const df of [0, 1, 10, 50, 99, 100, 200]) {
+    const v = idf("x", df, N);
+    assert.ok(v >= 1 && v <= 2, `df=${df} 时 idf=${v} 越界`);
+  }
+  assert.equal(idf("x", 0, 0), 1, "空范围不能除零");
+});
+
+/* ================================================================== search_assets · 真实库回归（§9） */
+
+console.log("\n[search_assets：真实库上的匹配与范围]");
+
+const adminRow = (await db.select().from(users).where(eq(users.isAdmin, 1)).limit(1))[0];
+const saUser: SessionUser = { id: adminRow.id, email: adminRow.email, name: adminRow.name, isAdmin: true, roleIds: [], permissions: [] };
+const saCtx = await buildToolContext(saUser, { origin: "eval", enableAudit: false });
+const sa = async (args: Record<string, any>) => {
+  const { result } = await runTool(getToolDef("search_assets")!, args, saCtx);
+  assert.equal(result.ok, true, !result.ok ? `${result.error.code}: ${result.error.message}` : "");
+  return (result as { data: Record<string, any> }).data;
+};
+const saErr = async (args: Record<string, any>) => {
+  const { result } = await runTool(getToolDef("search_assets")!, args, saCtx);
+  assert.equal(result.ok, false, `期望报错但成功了：${JSON.stringify(args)}`);
+  return (result as { error: { code: string; message: string } }).error;
+};
+
+await test("§9.1 「出清量价」按连续短语命中，碎片不入选", async () => {
+  const d = await sa({ keywords: ["出清量价"], topK: 10 });
+  assert.ok(d.tables.length > 0, "应命中显示名里连续含「出清量价」的表");
+  const k = normalizeTerm("出清量价");
+  for (const t of d.tables) {
+    const hit = t.matchReasons.some((r: any) =>
+      [r, ...(r.supports ?? [])].some((x: any) => normalizeTerm(x.matchedTerm).includes(k)),
+    );
+    assert.ok(hit, `「出清量价」没有作为连续短语出现在 ${t.name} 的任何命中词条里`);
+  }
+});
+
+await test("§9.2 多关键词：逐表列出命中关键词，与 matchReasons 一致", async () => {
+  const d = await sa({ keywords: ["持仓", "电量", "电价"], topK: 20 });
+  assert.ok(d.tables.length > 0);
+  for (const t of d.tables) {
+    const fromReasons = [...new Set(t.matchReasons.map((r: any) => r.keyword))].sort();
+    assert.deepEqual([...t.matchedKeywords].sort(), fromReasons, `${t.name} 的 matchedKeywords 与 matchReasons 不一致`);
+    for (const kw of t.matchedKeywords) assert.ok(["持仓", "电量", "电价"].includes(kw), `出现了未输入的关键词 ${kw}`);
+  }
+  assert.deepEqual(d.keywordMatches.map((x: any) => x.keyword), ["持仓", "电量", "电价"], "keywordMatches 必须逐关键词给出");
+});
+
+await test("§9.3 「中长期持仓量」+「long_positions」：持仓表的表级证据排第一", async () => {
+  const d = await sa({ keywords: ["中长期持仓量", "long_positions"], topK: 5 });
+  assert.ok(d.tables.length > 0);
+  const top = d.tables[0];
+  assert.ok(/long_positions/.test(top.name), `第一名应是持仓表，实际 ${top.name}`);
+  assert.ok(
+    top.matchReasons.some((r: any) => ["tableName", "tableDisplayName", "tableAlias"].includes(r.field)),
+    `第一名的证据应包含表级命中：${JSON.stringify(top.matchReasons)}`,
+  );
+});
+
+await test("§9.7 纯注释命中不产生表候选（注释不能单独形成强候选）", async () => {
+  const d = await sa({ keywords: ["电压等级"], topK: 20 });
+  assert.deepEqual(d.tables, [], `纯注释词不应召回表：${d.tables.map((t: any) => t.name).join(",")}`);
+  assert.equal(d.keywordMatches[0].status, "unmatched");
+  assert.deepEqual(d.unmatchedTokens, ["电压等级"]);
+});
+
+await test("§9.8 keywordMatches 与 unmatchedTokens 严格一致", async () => {
+  const d = await sa({ keywords: ["退货", "完全不存在的一个词"], topK: 5 });
+  const unmatched = d.keywordMatches.filter((k: any) => k.status === "unmatched").map((k: any) => k.keyword);
+  assert.deepEqual(d.unmatchedTokens, unmatched, "unmatchedTokens 必须严格来自 keywordMatches.status=unmatched");
+  assert.ok(d.keywordMatches.every((k: any) => ["matched", "weak_match", "unmatched"].includes(k.status)));
+});
+
+await test("§9.9 旧 query 按一个完整短语匹配；旧 datasourceId 映射为单元素范围", async () => {
+  const dsRow = (await db.select().from(datasources).limit(1))[0];
+  const legacy = await sa({ query: "人工制造 两个词", datasourceId: dsRow.id, topK: 5 });
+  assert.deepEqual(legacy.scope.datasourceIds, [dsRow.id], "旧 datasourceId 必须映射成单元素 datasourceIds");
+  assert.deepEqual(legacy.tables, [], "旧 query 里的空格不能被拆成两个关键词");
+  assert.deepEqual(legacy.keywordMatches.map((k: any) => k.keyword), ["人工制造 两个词"], "旧 query 整个作为一个关键词");
+});
+
+await test("§9.4/§9.6 不传 domains：包含未归类表；scope 如实回带范围", async () => {
+  const d = await sa({ keywords: ["表"], topK: 50 });
+  assert.equal(d.scope.includesUnclassified, true);
+  assert.deepEqual(d.scope.domains, []);
+  assert.ok(d.scope.tableCount > 0, "scope.tableCount 应是范围内的可检索表数");
+  assert.ok(d.scope.datasourceIds.length > 0);
+});
+
+await test("入参冲突与空数组一律报 invalid_input（不静默改成全局搜索）", async () => {
+  assert.equal((await saErr({ keywords: ["a"], query: "b" })).code, "invalid_input");
+  assert.equal((await saErr({ keywords: [] })).code, "invalid_input");
+  assert.equal((await saErr({})).code, "invalid_input");
+  assert.equal((await saErr({ keywords: ["a"], domains: [] })).code, "invalid_input");
+  assert.equal((await saErr({ keywords: ["a"], datasourceIds: [] })).code, "invalid_input");
+  assert.equal((await saErr({ keywords: ["a"], datasourceId: "x", datasourceIds: ["x"] })).code, "invalid_input");
+  const bad = await saErr({ keywords: ["a"], domains: ["不存在的域"] });
+  assert.equal(bad.code, "invalid_input");
+  assert.ok(!/fact_|dim_|public_/.test(bad.message), `错误信息不应泄露表名：${bad.message}`);
+});
+
 
 console.log(`\n${failed === 0 ? "全部通过" : "存在失败"}：${passed} passed, ${failed} failed, ${skipped} skipped`);
 if (failed > 0) process.exit(1);
