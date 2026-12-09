@@ -34,12 +34,13 @@ const ctxOf = async (email: string) => {
 const browse = async (email: string) => {
   const { result } = await runTool(getToolDef("browse_catalog")!, { datasourceId: ds.id, limit: 50 }, await ctxOf(email));
   if (!result.ok) throw new Error(`${email}: ${result.error.message}`);
-  return result.data as { page: { total: number }; items: { name: string }[]; totals: { tables: number; metrics: number }; domains?: { domain: string; count: number }[]; inaccessibleTableCount?: number };
+  return result.data as { page: { total: number }; items: { name: string }[]; totals: { tables: number }; domains?: { domain: string; count: number }[]; inaccessibleTableCount?: number };
 };
 
 const admin = await browse("admin@abi.local");
 check(admin.page.total === 18, "admin 可见 18 张表", String(admin.page.total));
-check(admin.totals.metrics === 4, "admin 可见 4 个指标", JSON.stringify(admin.totals));
+// browse_catalog 只浏览表（口径改由 search_assets 的 businessDefinitions[] 检索），totals 里不该再有 metrics
+check(!("metrics" in admin.totals), "browse_catalog · totals 只有 tables（口径不在目录里浏览）", JSON.stringify(admin.totals));
 const named = (admin.domains ?? []).filter((d) => d.domain !== "(未分类)").map((d) => d.domain).sort();
 check(named.length >= 6, "业务域已从字段标签推导出来", named.join(","));
 

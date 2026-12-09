@@ -1,7 +1,7 @@
 import { NextRequest } from "next/server";
 import { db } from "@/server/db";
 import { objects } from "@/server/db/schema";
-import { loadAllDerivedFields } from "@/server/fields/store";
+import { loadRecallableDefinitions } from "@/server/govern/business-definitions";
 import { eq } from "drizzle-orm";
 import { requireUser, requirePermission, can } from "@/server/auth";
 import { handle, json, fail } from "@/server/http";
@@ -27,14 +27,17 @@ export async function GET() {
   return handle(async () => {
     const user = await requireUser();
     if (!can(user, "catalog:read") && !can(user, "ask:use")) return fail(403, "没有权限");
-    const [sem, mets] = await Promise.all([
+    const [sem, defs] = await Promise.all([
       db.select().from(objects).where(eq(objects.missing, 0)),
-      loadAllDerivedFields(),
+      loadRecallableDefinitions(),
     ]);
     return Response.json({
       tables: sem.map((o) => ({ id: o.id, objectId: o.id, name: o.name, enabled: o.enabled === 1 })),
-      /** 指标的唯一形态是派生字段（不归属单张表，归属由输入字段决定） */
-      metrics: mets.map((m) => ({ id: m.id, name: m.displayName || m.key, key: m.key, status: m.derived?.status ?? "draft" })),
+      /**
+       * 业务口径：独立资产，**不归属单张表**（归属由输入绑定反推）。
+       * 这里只列可召回的口径（启用 + 非废弃），停用的不该出现在下游的候选里。
+       */
+      businessDefinitions: defs.map((d) => ({ id: d.id, name: d.name, key: d.key, status: d.status })),
     });
   });
 }
@@ -61,7 +64,7 @@ export async function POST(req: NextRequest) {
       /**
        * 直接写 `objects.enabled`：**移出 = 置 0，纳入 = 置 1**，两边都是幂等的 update。
        *
-       * 表本身、字段、指标绑定、关联关系一律保留——召回只是「参不参与问数」，
+       * 表本身、字段、业务口径绑定、关联关系一律保留——召回只是「参不参与问数」，
        * 与「表还在不在」无关。
        */
       const next = body.enabled === false ? 0 : 1;

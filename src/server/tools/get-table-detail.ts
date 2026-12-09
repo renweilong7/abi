@@ -24,7 +24,7 @@ import { conditionTreeSql, leavesOf, type PredicateGroup } from "@/server/govern
 import type { Dialect } from "@/server/connectors";
 import { columnRuleAction, flatRules } from "./policy";
 import { ToolError, type ColumnStats, type ToolColumn, type ToolContext, type ToolDefaultFilter } from "./context";
-import { loadAllDerivedFields, loadFieldsByIds, loadFieldsOfTables } from "@/server/fields/store";
+import { loadRecallableDefinitions } from "@/server/govern/business-definitions";
 
 export const getTableDetailInput = z.object({
   datasourceId: z.string().describe("数据源 ID（来自 list_datasources）"),
@@ -82,19 +82,22 @@ export type GetTableDetailOutput = {
   /** 未归入任何指标/维度角色的列数量，提示 Agent 这些列可能需要额外确认含义 */
   unclassifiedColumnCount: number;
   /**
-   * 本表参与的指标（派生字段）。
+   * 输入绑定落在本表上的业务口径。
    *
-   * 指标的定位是「把涉及的字段召回出来」（docs/semantic-assets-concept.md），
-   * 所以看到一张表时，Agent 应该同时知道「这张表参与了哪些口径」。
-   * 这里只列摘要（名称 / 说明 / 状态 / 涉及表数），完整公式由 search_assets 给。
+   * 为什么要在这里给：一张表能支撑哪些**已治理的业务含义**，是选表的关键信息。
+   * 但这里只给摘要（名称 / 定义开头 / 状态 / 涉及表数 / 本表参与的变量），
+   * 完整定义与全部输入绑定由 `search_assets` 的 `businessDefinitions[]` 下发 ——
+   * 两边重复下发同一段长文本，只会让模型读到两份可能不同步的副本。
    */
-  metrics: {
+  businessDefinitions: {
     id: string;
     name: string;
-    code: string;
-    description: string;
+    /** 定义文本开头（截断，供快速判断是否相关） */
+    summary: string;
     status: string;
-    /** 该指标一共涉及几张表；> 1 说明是跨表口径 */
+    /** 本表中被该口径引用的变量 → 列名 */
+    variables: { alias: string; column: string }[];
+    /** 该口径一共涉及几张表；> 1 说明是跨表口径，要注意 JOIN 粒度 */
     tableCount: number;
   }[];
 };
@@ -253,48 +256,37 @@ export async function getTableDetail(input: GetTableDetailInput, ctx: ToolContex
     rowCount: obj.rowCount ?? null,
     sizeBytes: obj.sizeBytes ?? null,
     unclassifiedColumnCount: shownColumns.filter((c) => c.role === "none").length,
-    metrics: await metricsOfTable(obj.id),
+    businessDefinitions: await definitionsOfTable(obj.id),
   };
 }
 
 /**
- * 找出输入涉及本表的指标。
+ * 找出**输入绑定落在本表**上的业务口径。
  *
- * 指标不归属单张表（它是多个表字段的组合），所以这里按「它的输入是否落在本表」来判断。
- * 只给摘要，避免把一张表变成巨型响应。
+ * 口径不归属单张表（它的输入可以横跨多表 / 多库），所以按「输入绑定的字段是否属于本表」
+ * 来判断。只给摘要 + 本表参与的变量，避免把一张表变成巨型响应；
+ * 完整定义由 `search_assets` 下发。
+ *
+ * 失效绑定（字段 / 表已删）不参与：那个字段既然指不到本表，就说不上「本表参与」。
  */
-async function metricsOfTable(objectId: string): Promise<GetTableDetailOutput["metrics"]> {
-  // 本表的原生字段 id
-  const ownFields = (await loadFieldsOfTables([objectId])).filter((f) => f.kind === "native" && f.objectId === objectId);
-  if (ownFields.length === 0) return [];
-  const ownIds = new Set(ownFields.map((f) => f.id));
-
-  // 全部指标（objectId 为 null 的那些）
-  const all = await loadAllDerivedFields();
-  const out: GetTableDetailOutput["metrics"] = [];
-  for (const f of all) {
-    if (!f.enabled || !f.derived || f.derived.status === "deprecated") continue;
-    const inputs = f.derived.inputs.map((i) => i.fieldId);
-    if (!inputs.some((id) => ownIds.has(id))) continue;
-    // 涉及的表数（跨表口径要提示 Agent 注意 JOIN）
-    const tables = new Set<string>();
-    for (const id of inputs) {
-      const src = (await loadFieldsByIds([id])).get(id);
-      if (src?.objectId) tables.add(src.objectId);
-    }
+async function definitionsOfTable(objectId: string): Promise<GetTableDetailOutput["businessDefinitions"]> {
+  const all = await loadRecallableDefinitions();
+  const out: GetTableDetailOutput["businessDefinitions"] = [];
+  for (const d of all) {
+    const mine = d.inputs.filter((i) => i.objectId === objectId && i.resolved);
+    if (mine.length === 0) continue;
+    const tables = new Set(d.inputs.filter((i) => i.resolved).map((i) => i.objectId));
     out.push({
-      id: f.id,
-      name: f.displayName || f.key,
-      code: f.derived.code || f.key,
-      description: f.derived.description,
-      status: f.derived.status,
+      id: d.id,
+      name: d.name,
+      summary: d.definition.replace(/\s+/g, " ").slice(0, 160),
+      status: d.status,
+      variables: mine.map((i) => ({ alias: i.alias, column: i.fieldName })),
       tableCount: tables.size,
     });
   }
   return out;
 }
-
-
 
 function parseStats(raw: string): ColumnStats | null {
   const s = parseJson<Record<string, unknown>>(raw, {});

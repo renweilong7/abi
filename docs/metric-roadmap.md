@@ -1,6 +1,9 @@
 # 指标子系统 · 待办 Roadmap
 
-> **状态**：规划中，未实施
+> **状态**：⚠️ **已作废**（2026-12-09）。本文描述的是「指标 = 派生字段 + 执行期按名称展开」的方向，
+> 已被 `docs/business-definitions-design.md` 取代：旧派生字段、公式引擎、`expandDerivedFields()`
+> 与 `search_assets.metrics[]` 均已删除，业务语义改由独立的「业务口径」承载。
+> 本文仅作历史记录保留，**不要照着它改代码**。
 > **日期**：2026-12-01
 > **前序**：
 > - `docs/semantic-assets-concept.md` §2（术语/指标/取值约束的边界）

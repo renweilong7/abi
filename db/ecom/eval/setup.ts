@@ -229,36 +229,52 @@ for (const o of await db.select().from(objects).where(eq(objects.datasourceId, d
   const enabled = RECALL_TABLES.includes(o.name) ? 1 : 0;
   await db.update(objects).set({ enabled }).where(eq(objects.id, o.id));
 }
-const { createDerivedField } = await import("../../../src/server/fields/store");
+/**
+ * 业务口径（docs/business-definitions-design.md）。
+ *
+ * 历史：这里曾经调用 `createDerivedField()` 把评测指标装成「派生字段 + 聚合公式」。
+ * 那套模型已下线，`search_assets` 也不再返回 `metrics[]`。
+ *
+ * 现在每条评测指标是一条**业务口径**：定义是给人 / 给模型读的文本（含计算公式），
+ * 输入绑定只指向原生字段。模型从 `businessDefinitions[]` 读到定义后**自己写 SQL**——
+ * 平台不再做任何名称替换，所以 A03 这类用例能否通过完全取决于定义写得够不够清楚。
+ */
+const { createDefinition } = await import("../../../src/server/govern/business-definitions");
+
 for (const m of registry.metrics.items) {
   const o = objOrThrow(m.table);
-  /* 指标的输入必须是 fields.id（原生字段实体）。扫描时 upsertNativeField 用列 id 推导
+  /* 口径的输入必须是 fields.id（原生字段实体）。扫描时 upsertNativeField 用列 id 推导
      字段 id（fld_ + 列 id），因此这里先按列名找到列视图，再由它的 id 换到字段实体 id。 */
   const colRow = await loadColumnsOfObjects([o.id]);
   const col = colRow.find((c) => c.name === m.column);
   if (!col) throw new Error(`${m.table}.${m.column} 不存在`);
   const fieldId = fieldIdOfColumn(col.id);
-  const hit = await db.select().from(await import("../../../src/server/db/schema").then((x) => x.fields)).where(eq((await import("../../../src/server/db/schema").then((x) => x.fields)).id, fieldId)).all();
+  const hit = await db.select().from(fields).where(eq(fields.id, fieldId)).all();
   if (!hit[0]) throw new Error(`${m.table}.${m.column} 没有对应的字段实体`);
-  const fn = m.aggregation === "count_distinct" ? "count_distinct" : m.aggregation;
-  await createDerivedField({
+
+  /**
+   * 定义正文 = registry 里的人工说明 + 一行「怎么算」。
+   * 刻意写成 `SUM(pay_amount)` 这种**标准 SQL**，因为模型要照着它自己写查询；
+   * 旧的公式树（`{op:"agg"}`）对模型没有意义，平台也不再解析它。
+   */
+  const howTo = m.formula ?? `${m.aggregation.toUpperCase()}(${m.column})`;
+  const definition = `${m.description}\n\n计算方式：${howTo}（表 ${m.table}，列 ${m.column}，单位 ${m.unit}）。`;
+
+  const exists = await db.select().from(schema.businessDefinitions).where(eq(schema.businessDefinitions.key, m.key)).all();
+  if (exists[0]) continue; // 幂等：重跑 setup 不重复建
+  await createDefinition({
     key: m.key,
-    displayName: m.name,
-    comment: m.description,
+    name: m.name,
+    definition,
     aliases: [],
     keywords: [],
     tags: [],
-    derived: {
-      inputs: [{ alias: "v", fieldId }],
-      formula: { op: "agg", fn, arg: { op: "ref", alias: "v" } },
-      description: m.description,
-      formatOverride: m.format,
-      unit: m.unit,
-      code: m.key,
-      folder: "电商",
-      owner: "eval",
-      status: m.status,
-    },
+    enabled: true,
+    status: m.status,
+    version: "eval-1",
+    effectiveFrom: 0,
+    owner: "eval",
+    inputs: [{ alias: m.column, fieldId }],
   });
 }
 /* ---------------------------------------------------------------- 7b. 术语定义写入列注释 */

@@ -268,7 +268,7 @@ export function TablePanels({
           <div>
             <h2 className="card-title">字段与治理信息</h2>
             <p className="mt-0.5 text-[11.5px] text-slate-500">
-              取消勾选的字段不会出现在问数、指标、质量规则、授权等任何后续流程；点击字段名进入详细配置
+              取消勾选的字段不会出现在问数、业务口径、质量规则、授权等任何后续流程；点击字段名进入详细配置
             </p>
           </div>
           <span className="text-[12px] text-slate-500">
@@ -398,24 +398,45 @@ export function TablePanels({
         <div className="card-header">
           <h2 className="flex items-center gap-1.5 text-[13px] font-semibold text-slate-800">
             <Ruler className="h-4 w-4 text-slate-400" />
-            关联指标
+            关联业务口径
           </h2>
-          <span className="text-[11.5px] text-slate-500">{table.metrics.length}</span>
+          <div className="flex items-center gap-2">
+            <span className="text-[11.5px] text-slate-500">{table.businessDefinitions.length}</span>
+            <Link href="/metrics" className="text-[11.5px] font-medium text-brand-800 hover:underline">
+              去业务口径 →
+            </Link>
+          </div>
         </div>
-        {table.metrics.length === 0 ? (
-          <p className="px-4 py-4 text-[12px] text-slate-400">该表尚未定义指标，可在「指标中心」新增</p>
+        {table.businessDefinitions.length === 0 ? (
+          <p className="px-4 py-4 text-[12px] text-slate-400">
+            暂无口径引用这张表的字段。口径是独立的业务说明，需要先到「业务口径」新建并绑定本表字段。
+          </p>
         ) : (
           <ul className="divide-y divide-slate-100">
-            {table.metrics.map((m) => (
-              <li key={m.id} className="flex items-center justify-between gap-2 px-4 py-2">
-                <div className="min-w-0">
-                  <p className="truncate text-[12.5px] font-medium text-slate-800">{m.name}</p>
-                  <p className="font-mono text-[11px] text-slate-400">
-                    {m.dataType}
-                    {m.unit ? ` · ${m.unit}` : ""}
-                  </p>
+            {table.businessDefinitions.map((b) => (
+              <li key={b.id} className="px-4 py-2">
+                <div className="flex items-center justify-between gap-2">
+                  <Link href="/metrics" className="min-w-0 truncate text-[12.5px] font-medium text-slate-800 hover:text-brand-800 hover:underline">
+                    {b.name}
+                  </Link>
+                  {b.status === "certified" ? (
+                    <span className="badge-amber shrink-0">已认证</span>
+                  ) : b.status === "deprecated" ? (
+                    <span className="badge-red shrink-0">已废弃</span>
+                  ) : (
+                    <span className="badge-slate shrink-0">草稿</span>
+                  )}
                 </div>
-                {m.status === "certified" ? <span className="badge-amber shrink-0">已认证</span> : <span className="badge-slate shrink-0">草稿</span>}
+                {b.variableAliases.length > 0 && (
+                  <p className="mt-0.5 flex flex-wrap items-center gap-1 text-[11px] text-slate-400">
+                    本表变量
+                    {b.variableAliases.map((a) => (
+                      <code key={a} className="rounded bg-slate-100 px-1 font-mono text-[10.5px] text-brand-700" title="口径定义里引用这个列时用的变量名">
+                        {a}
+                      </code>
+                    ))}
+                  </p>
+                )}
               </li>
             ))}
           </ul>

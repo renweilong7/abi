@@ -38,7 +38,7 @@ src/
 │   │   ├── metadata/         元数据配置（表详情 / 字段配置）
 │   │   │   └── recall/       检索召回调试（直接调 search_assets 工具本体）
 │   │   ├── tags/             标签管理（字段标签词表）
-│   │   ├── metrics/          指标中心（派生字段）
+│   │   ├── metrics/          业务口径（business_definitions + 输入绑定）
 │   │   ├── quality/          数据质量
 │   │   ├── admin/            用户与角色 / 模型管理 / 审计与系统
 │   │   └── settings/tokens/  个人访问令牌
@@ -51,8 +51,8 @@ src/
     ├── validation.ts         Zod 校验 + 权限清单
     ├── connectors/           数据源 Driver 抽象与连接池
     ├── db/                   Drizzle schema + DDL + 迁移
-    ├── govern/               扫描、画像与分类、质量执行、结构化条件、表级默认筛选、业务粒度、字段标签
-    ├── fields/               统一字段实体：派生字段（指标）公式、展开、扫描同步
+    ├── govern/               扫描、画像与分类、质量执行、结构化条件、表级默认筛选、业务粒度、字段标签、业务口径
+    ├── fields/               字段实体：扫描同步与读取（只有原生字段；业务语义见 govern/business-definitions.ts）
     ├── policy/               数据范围与默认筛选的 SQL 改写、数据集授权
     ├── agent/                Agent 运行时（系统提示词、轮次登记、SSE 流、ask_user、trace 折叠）
     ├── tools/                8 个 MCP 工具（注册表 / 上下文 / 权限判定）
@@ -87,8 +87,8 @@ docs/                         设计文档（多步分析、字段实体、检�
 | GET/POST | `/api/semantic` | 纳入问数召回、同义词 |
 | GET/POST | `/api/semantic/relations` | 表关联关系（新建/改基数/启停/删除/按命名推荐/同步源库外键） |
 | GET/POST/PATCH | `/api/field-assets` | 字段标签与别名 |
-| GET/POST/PATCH | `/api/fields` | 派生字段（指标）：公式、输入、状态 |
-| GET/POST/PATCH/DELETE | `/api/metrics` | 指标（派生字段的只读视图 / 旧口径） |
+| GET | `/api/fields` | 字段只读视图（按表读字段；字段治理属性走 `/api/field-assets`） |
+| GET/POST/PATCH/PUT/DELETE | `/api/business-definitions` | 业务口径：名称 / 定义文本 / 原生字段输入绑定 / 启停与状态 / 字段选择器 |
 | GET/POST/PATCH/DELETE | `/api/quality` | 质量规则与执行 |
 | GET | `/api/lookup` | 联想（表 / 列 / 指标） |
 | GET/POST/PATCH/DELETE | `/api/admin/users` | 用户 / 角色 / 授权 / 数据范围 |

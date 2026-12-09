@@ -41,6 +41,7 @@ type Table = {
   timeDimension: string;
   columnCount: number;
   sensitiveColumns: number;
+  /** 引用了本表的业务口径数（字段名沿用 `metricCount`，值已改为业务口径数） */
   metricCount: number;
   inSemanticLayer: boolean;
 };
@@ -341,7 +342,7 @@ export function DatasourceDetail({
                           <div className="flex flex-wrap items-center gap-1">
                             {t.certified && <span className="badge-amber">已认证</span>}
                             {t.metricCount > 0 && (
-                              <span className="badge-blue" title="关联指标">
+                              <span className="badge-blue" title="引用的业务口径数">
                                 <Ruler className="h-3 w-3" />
                                 {t.metricCount}
                               </span>

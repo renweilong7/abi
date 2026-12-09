@@ -1,7 +1,7 @@
 import { redirect, notFound } from "next/navigation";
 import { db } from "@/server/db";
 import { datasources, objects } from "@/server/db/schema";
-import { loadAllDerivedFields } from "@/server/fields/store";
+import { loadRecallableDefinitions } from "@/server/govern/business-definitions";
 import { loadColumnsOfObjects } from "@/server/fields/read";
 import { and, desc, eq, inArray } from "drizzle-orm";
 import { can, getSessionUser } from "@/server/auth";
@@ -10,6 +10,7 @@ import { parseJson } from "@/lib/utils";
 import { loadFieldTags, domainOfMany, loadDomains } from "@/server/govern/field-assets";
 import { normalizeDefaultFilter } from "@/server/govern/default-filter";
 import { parseGrainKeys } from "@/server/govern/grain";
+import type { BusinessDefinitionCard } from "./types";
 import { FieldsConfig } from "./config-client";
 
 export const dynamic = "force-dynamic";
@@ -22,7 +23,7 @@ export const dynamic = "force-dynamic";
  *   右：选中表 / 字段的全部治理配置
  *
  * 覆盖原表详情页的所有配置项：
- *   表级：中文名、描述、敏感级别、负责人、认证、时间维度、问数召回、关联关系、关联指标、关联术语、样例数据
+ *   表级：中文名、描述、敏感级别、负责人、认证、时间维度、问数召回、关联关系、关联业务口径、关联术语、样例数据
  *   字段级：中文名、注释、语义类型、业务角色、敏感分类、启用开关、别名、关键词、标签
  *   列表：质量规则（增删改执行）、同义词（增删）
  *
@@ -73,23 +74,27 @@ export default async function Page({
   }
 
   /**
-   * 每张表涉及的指标（派生字段）。指标不挂表，归属由**输入的字段**反推；
-   * 跨表指标会在涉及的每张表上都出现。
+   * 每张表涉及的**业务口径**。口径不挂表（它不是字段），归属由**输入绑定的 objectId** 反推：
+   * 一条口径可以跨表、跨数据源，所以它会在它引用的每一张表上都出现。
+   *
+   * 只取可召回的（启用 + 非废弃）：停用 / 废弃的口径不参与问数，
+   * 在表详情里把它们当「这张表的关联口径」会误导治理人员的判断。
    */
-  const derivedAll = await loadAllDerivedFields();
-  const nativeObjOf = new Map(cols.map((c) => [c.id, c.objectId]));
-  const metricByObject = new Map<string, typeof derivedAll>();
-  for (const f of derivedAll) {
-    if (!f.enabled || f.derived?.status === "deprecated") continue;
-    const seen = new Set<string>();
-    for (const inp of f.derived?.inputs ?? []) {
-      // 输入是字段 id（fld_xxx），换回列 id 再查所属表
-      const oid = nativeObjOf.get(inp.fieldId.replace(/^fld_/, ""));
-      if (!oid || seen.has(oid)) continue;
-      seen.add(oid);
-      const arr = metricByObject.get(oid) ?? [];
-      arr.push(f);
-      metricByObject.set(oid, arr);
+  const recallable = await loadRecallableDefinitions();
+  const definitionsByObject = new Map<string, BusinessDefinitionCard[]>();
+  for (const d of recallable) {
+    /** 同一张表可能被一条口径引用多列：按表去重，变量按出现顺序累计 */
+    const perTable = new Map<string, string[]>();
+    for (const inp of d.inputs) {
+      if (!inp.objectId) continue;
+      const list = perTable.get(inp.objectId) ?? [];
+      if (!list.includes(inp.alias)) list.push(inp.alias);
+      perTable.set(inp.objectId, list);
+    }
+    for (const [objectId, variableAliases] of perTable) {
+      const arr = definitionsByObject.get(objectId) ?? [];
+      arr.push({ id: d.id, name: d.name, status: d.status, variableAliases });
+      definitionsByObject.set(objectId, arr);
     }
   }
 
@@ -156,14 +161,7 @@ export default async function Page({
             keywords: parseJson<string[]>(c.keywords, []),
             tags: parseJson<string[]>(c.tags, []),
           })),
-          metrics: (metricByObject.get(o.id) ?? []).map((m) => ({
-            id: m.id,
-            code: m.derived?.code ?? "",
-            name: m.displayName || m.key,
-            dataType: m.dataType,
-            status: m.derived?.status ?? "draft",
-            unit: m.derived?.unit ?? "",
-          })),
+          businessDefinitions: definitionsByObject.get(o.id) ?? [],
           aliases: parseJson<string[]>(o.aliases, []),
           keywords: parseJson<string[]>(o.keywords, []),
         };

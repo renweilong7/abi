@@ -9,7 +9,7 @@ import {
   Layers,
   Network,
   Tags,
-  Ruler,
+  BookOpen,
   ShieldCheck,
   Sparkles,
   Users,
@@ -53,7 +53,7 @@ const NAV: NavGroup[] = [
       // 业务域与标签是两件正交的事：域是表级（问数的检索导航），标签是字段级（字段的业务含义）
       { href: "/domains", label: "业务域", icon: Network, perm: "catalog:read" },
       { href: "/tags", label: "标签管理", icon: Tags, perm: "catalog:read" },
-      { href: "/metrics", label: "指标中心", icon: Ruler, perm: "metric:read" },
+      { href: "/metrics", label: "业务口径", icon: BookOpen, perm: "metric:read" },
     ],
   },
   {

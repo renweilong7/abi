@@ -294,8 +294,8 @@ export function EmptyState({ samples, onPick }: { samples: { q: string; tag: str
         </div>
         <h2 className="mt-3 text-[17px] font-semibold text-slate-900">开始一个新的会话</h2>
         <p className="mx-auto mt-1.5 max-w-md text-[13px] leading-relaxed text-slate-500">
-          不需要先选库：Agent 会在你的全部可问范围里，按业务域和问题内容定位表与指标、
-          核对口径与关联路径，并在权限范围内执行查询。同一个会话里可以接着追问。
+          不需要先选库：Agent 会在你的全部可问范围里，按业务域和问题内容定位表与业务口径、
+          核对关联路径，并在权限范围内执行查询。同一个会话里可以接着追问。
         </p>
       </div>
       <div className="mt-6 space-y-2">

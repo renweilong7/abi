@@ -3,7 +3,7 @@ import Link from "next/link";
 import {
   Database,
   Table2,
-  Ruler,
+  BookOpen,
   ShieldCheck,
   Sparkles,
   Network,
@@ -14,7 +14,7 @@ import {
 } from "lucide-react";
 import { db } from "@/server/db";
 import { datasources, objects, queryRuns, users } from "@/server/db/schema";
-import { loadAllDerivedFields } from "@/server/fields/store";
+import { loadAllDefinitions } from "@/server/govern/business-definitions";
 import { and, desc, sql, eq, inArray } from "drizzle-orm";
 import { can, getSessionUser } from "@/server/auth";
 import { PageHeader, StatCard, ProgressBar } from "@/components/ui/primitives";
@@ -32,11 +32,11 @@ export default async function OverviewPage() {
   // `audit:read` 是可单独授予的权限，不等于“可看全部用户”，所以这里按 isAdmin 判定。
   const runScope = user.isAdmin ? undefined : eq(queryRuns.userId, user.id);
 
-  const [dsRows, objCount, metRows, recentRuns, , semCount, recentObj] =
+  const [dsRows, objCount, defRows, recentRuns, , semCount, recentObj] =
     await Promise.all([
       db.select().from(datasources),
       db.select({ c: sql<number>`count(*)` }).from(objects).where(eq(objects.missing, 0)),
-      loadAllDerivedFields(),
+      loadAllDefinitions(),
       db.select().from(queryRuns).where(runScope).orderBy(desc(queryRuns.createdAt)).limit(8),
       db.select({ c: sql<number>`count(*)` }).from(users),
       db.select({ c: sql<number>`count(*)` }).from(objects).where(and(eq(objects.missing, 0), eq(objects.enabled, 1))),
@@ -54,7 +54,12 @@ export default async function OverviewPage() {
     visible += rows.filter((r) => tableAllowed(plan, `${r.schema}.${r.name}`, r.name)).length;
   }
 
-  const certified = metRows.filter((m) => m.derived?.status === "certified").length;
+  /**
+   * 业务口径统计：总数取**启用中**的口径（停用的不参与治理视图），
+   * 认证数取其中状态为 `certified` 的（废弃的不算）。
+   */
+  const activeDefs = defRows.filter((d) => d.enabled);
+  const certifiedDefs = activeDefs.filter((d) => d.status === "certified").length;
 
   const recentUsers = recentRuns.length
     ? await db.select().from(users).where(inArray(users.id, Array.from(new Set(recentRuns.map((r) => r.userId)))))
@@ -91,7 +96,14 @@ export default async function OverviewPage() {
           tone="violet"
           href={can(user, "source:read") ? "/sources" : undefined}
         />
-        <StatCard label="认证指标" value={metRows.length} sub={`其中 ${certified} 个已认证口径`} icon={<Ruler className="h-4 w-4" />} tone="amber" href={can(user, "metric:read") ? "/metrics" : undefined} />
+        <StatCard
+          label="已认证口径"
+          value={activeDefs.length}
+          sub={`其中 ${certifiedDefs} 条已认证`}
+          icon={<BookOpen className="h-4 w-4" />}
+          tone="amber"
+          href={can(user, "metric:read") ? "/metrics" : undefined}
+        />
       </div>
 
       <div className="mt-4 grid grid-cols-1 gap-4 xl:grid-cols-3">
@@ -100,13 +112,13 @@ export default async function OverviewPage() {
           <div className="card-header">
             <div>
               <h2 className="card-title">治理资产概览</h2>
-              <p className="mt-0.5 text-[12px] text-slate-500">指标承载计算口径；术语只承载解释，二者不混用</p>
+              <p className="mt-0.5 text-[12px] text-slate-500">业务口径承载业务含义与输入绑定；术语只承载解释，二者不混用</p>
             </div>
             <Network className="h-4 w-4 text-slate-300" />
           </div>
           <div className="grid grid-cols-2 divide-x divide-slate-100 sm:grid-cols-4">
             {[
-              { label: "指标口径", value: metRows.length, href: "/metrics", icon: Ruler, perm: "metric:read" },
+              { label: "业务口径", value: activeDefs.length, href: "/metrics", icon: BookOpen, perm: "metric:read" },
               { label: "纳入问数召回的表", value: semCount[0]?.c ?? 0, href: "/sources", icon: Network, perm: "catalog:read" },
             ].map((x) => {
               const Icon = x.icon;
@@ -279,7 +291,7 @@ function QuickStart() {
   const steps = [
     { n: 1, title: "接入数据源", desc: "MySQL / PostgreSQL / ClickHouse / SQLite", href: "/sources", perm: "source:write" },
     { n: 2, title: "扫描生成目录", desc: "自动识别表结构、敏感字段与业务域", href: "/sources", perm: "scan:run" },
-    { n: 3, title: "沉淀治理资产", desc: "字段语义、时间维度、术语、指标与质量规则", href: "/metrics", perm: "metric:read" },
+    { n: 3, title: "沉淀治理资产", desc: "字段语义、时间维度、术语、业务口径与质量规则", href: "/metrics", perm: "metric:read" },
     { n: 4, title: "配置数据权限", desc: "角色授权 + 行级过滤 + 列级遮蔽", href: "/admin/users", perm: "user:write" },
   ];
   return (

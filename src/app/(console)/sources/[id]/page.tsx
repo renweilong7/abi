@@ -1,7 +1,7 @@
 import { redirect, notFound } from "next/navigation";
 import { db } from "@/server/db";
 import { datasources, objects } from "@/server/db/schema";
-import { metricsCountByObject } from "@/server/fields/store";
+import { definitionsCountByObject } from "@/server/fields/store";
 import { loadColumnsOfObjects } from "@/server/fields/read";
 import { and, eq, inArray } from "drizzle-orm";
 import { can, getSessionUser } from "@/server/auth";
@@ -40,8 +40,8 @@ export default async function Page({ params }: { params: Promise<{ id: string }>
   }
 
 
-  /** 每张表涉及多少个指标（按指标的输入字段反推，跨表指标各计一次） */
-  const metricCount = await metricsCountByObject();
+  /** 每张表被多少条**业务口径**引用（按口径的输入绑定反推，跨表口径各计一次） */
+  const definitionCount = await definitionsCountByObject();
 
   const cfg = parseJson<Record<string, unknown>>(ds.config, {});
 
@@ -77,7 +77,7 @@ export default async function Page({ params }: { params: Promise<{ id: string }>
         timeDimension: o.timeDimension,
         columnCount: colCount.get(o.id)?.n ?? 0,
         sensitiveColumns: colCount.get(o.id)?.sensitive ?? 0,
-        metricCount: metricCount.get(o.id) ?? 0,
+        metricCount: definitionCount.get(o.id) ?? 0,
         inSemanticLayer: o.enabled === 1,
       }))}
       totalTables={allObjects.length}

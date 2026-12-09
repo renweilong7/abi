@@ -133,11 +133,11 @@ export async function DELETE(req: NextRequest) {
     if (rows.length > 0) {
       /**
        * 级联删字段：原生字段实体在 `fields` + `native_fields`。
-       * 派生字段不归属单张表（`objectId` 为 null），不受影响。
-       * 仍被某个派生字段引用的原生字段保留（标记停用），避免指标输入悬空——
+       * 业务口径是独立资产（不归属单张表），本身不受影响；
+       * 但**仍被某条口径的输入绑定引用的原生字段要保留**（标记停用），否则口径输入悬空——
        * 与扫描删列的 `deleteNativeFieldOfColumn` 同口径。
        */
-      const { fields, nativeFields, derivedFields, semanticRelations } = await import("@/server/db/schema");
+      const { fields, nativeFields, businessDefinitionInputs, semanticRelations } = await import("@/server/db/schema");
       const { inArray } = await import("drizzle-orm");
       /**
        * 先清依附于这些表的记录，再删字段与表本身（与 `/api/datasources` DELETE 同口径）。
@@ -147,17 +147,19 @@ export async function DELETE(req: NextRequest) {
       const tableIds = rows.map((r) => r.id);
       await db.delete(semanticRelations).where(inArray(semanticRelations.leftTableId, tableIds));
       await db.delete(semanticRelations).where(inArray(semanticRelations.rightTableId, tableIds));
-      const derivedRows = await db.select({ inputs: derivedFields.inputs }).from(derivedFields);
-      const referenced = new Set<string>();
-      for (const d of derivedRows) {
-        for (const inp of parseJson<{ fieldId?: string }[]>(d.inputs, [])) {
-          if (inp.fieldId) referenced.add(inp.fieldId);
-        }
-      }
       for (const r of rows) {
         const owned = await db.select({ id: fields.id }).from(fields).where(eq(fields.objectId, r.id));
         if (owned.length > 0) {
           const ids = owned.map((f) => f.id);
+          /**
+           * 被业务口径绑定的字段按表分批查（只查本表的字段，不全表扫）。
+           * 输入绑定以 `fieldId` 为权威，`business_definition_inputs` 就是它。
+           */
+          const bound = await db
+            .select({ fieldId: businessDefinitionInputs.fieldId })
+            .from(businessDefinitionInputs)
+            .where(inArray(businessDefinitionInputs.fieldId, ids));
+          const referenced = new Set(bound.map((b) => b.fieldId));
           const removable = ids.filter((fid) => !referenced.has(fid));
           const keep = ids.filter((fid) => referenced.has(fid));
           if (keep.length) await db.update(fields).set({ enabled: 0 }).where(inArray(fields.id, keep));

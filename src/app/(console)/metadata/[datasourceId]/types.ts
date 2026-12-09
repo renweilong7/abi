@@ -30,6 +30,15 @@ export type Column = {
   tags: string[];
 };
 
+/** 表详情里「关联业务口径」的一张卡片 */
+export type BusinessDefinitionCard = {
+  id: string;
+  name: string;
+  status: "draft" | "certified" | "deprecated";
+  /** 这条口径在本表上绑定的变量名（点击跳转到口径页时用于辨认） */
+  variableAliases: string[];
+};
+
 export type TableNode = {
   id: string;
   schema: string;
@@ -63,8 +72,13 @@ export type TableNode = {
   /** 搜索命中理由（仅搜索时有值，供左树高亮） */
   matchTableReasons?: MetadataMatchReason[];
   matchColumnReasons?: Map<string, MetadataMatchReason[]>;
-  /** 该表涉及的指标（派生字段）；归属由指标的输入字段反推，跨表指标会在每张涉及的表上出现 */
-  metrics: { id: string; code: string; name: string; dataType: string; status: string; unit: string }[];
+  /**
+   * 该表涉及的**业务口径**（问题不是「这张表有哪些指标」，而是「哪些口径引用了这张表的列」）。
+   *
+   * 口径不归属任何一张表（它不是字段），这里按 `definition.inputs[].objectId` 反推；
+   * 一条跨表口径会在它引用的每张表上都出现。只含可召回的（启用 + 非废弃）。
+   */
+  businessDefinitions: BusinessDefinitionCard[];
   /** 表级别名：这张表的其他叫法（保义，与表名可互换） */
   aliases: string[];
   /** 表级关键词：检索线索（不保义） */

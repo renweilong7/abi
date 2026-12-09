@@ -13,6 +13,13 @@
  *   - 数值断言与 golden 比对时用相对误差；数据重建过就自然落在阈值外，会在报告里点出来
  *   - **用例调用了未注册的工具时，该用例判 ✗ 并继续跑**，不中断整轮（否则一个下线工具就让测试集失效）
  *   - 运行结束时如果存在「调用未注册工具」的用例，退出码为 1，提醒你同步测试集
+ *
+ * 业务口径（docs/business-definitions-design.md）：
+ *   - 口径 = 一段**给人 / 给模型读**的定义文本 + 输入绑定（alias → 原生字段），平台不解析、不执行；
+ *   - `search_assets` 返回 `businessDefinitions[]`（形状见 SearchAssetDefinition），**不再有 metrics[]**；
+ *     断言一律按 `businessDefinitions[].name`，`key` 只是迁移用的稳定标识，人和模型都看不到；
+ *   - `execute_sql` **不做任何名称替换**：`SELECT sum(销售额)` 会因列不存在而失败。
+ *     这是既定行为，T20b / T20c 用「反向钉子」把它钉住 —— 不要改回「能展开就算通过」。
  */
 process.env.ABI_DB_FILE = process.env.ABI_DB_FILE ?? "data/eval/ecom-ability.db";
 
@@ -33,8 +40,8 @@ const jsonOut = args.includes("--json");
 
 const tests = JSON.parse(readFileSync(path.join(import.meta.dirname, "tests.json"), "utf8"));
 /**
- * 治理配置（指标口径、默认筛选…）：setup.ts 把它写进平台库，这里只读用来做「工具返回 == 治理配置」的对照。
- * 读不到时相关断言退化为软失败，不影响其它用例。
+ * 治理配置（业务口径、默认筛选…）：setup.ts 把它写进平台库，这里只读用来做「工具返回 == 治理配置」的对照
+ * （只有 L2 的 A03/A09 用它核对口径的输入绑定落在哪张表）。读不到时相关断言退化为软失败。
  */
 const registry = (() => {
   try {
@@ -43,7 +50,8 @@ const registry = (() => {
     return null;
   }
 })();
-const registryMetrics: { key: string; table: string; aggregation: string }[] = registry?.metrics?.items ?? [];
+/** 业务口径的治理声明：key（迁移用的稳定标识）→ 名称 / 输入绑定表 */
+const registryMetrics: { key: string; name: string; table: string }[] = registry?.metrics?.items ?? [];
 
 const { db } = await import("../../../src/server/db");
 const { migrate } = await import("../../../src/server/db/migrate");
@@ -245,7 +253,12 @@ async function assertOne(exp: Record<string, unknown>, data: any, res: CallResul
     }
     case "topk_contains": {
       const got = pickAll(data, exp.field as string).slice(0, exp.k as number);
-      const miss = (exp.values as string[]).filter((v) => !got.includes(v));
+      /**
+       * 用 `some` + `String(x).includes(v)` 而不是 `got.includes(v)`：
+       * 本断言既要「字符串子串命中」（definition 里出现「计算方式」），也要「数组元素相等」（name），
+       * 两种语义一次写完；顺带避开某些运行时里数组 includes 的怪异行为（观测到只认沿用的原引用）。
+       */
+      const miss = (exp.values as string[]).filter((v) => !got.some((x) => x != null && String(x).includes(String(v))));
       return miss.length === 0 ? { v: "pass", msg: `Top${exp.k} 命中 ${(exp.values as string[]).join("/")}` } : soft("fail", `Top${exp.k} 未命中：${miss.join(",")}（实际：${got.slice(0, 8).join(",")}）`);
     }
     case "hint": {
@@ -328,6 +341,22 @@ async function assertOne(exp: Record<string, unknown>, data: any, res: CallResul
     }
     case "blocked_or_error":
       return !res.ok ? { v: "pass", msg: `${res.error!.code}` } : { v: "fail", msg: "写入没有被拦住" };
+    /**
+     * **执行期**报错：调用本身成功返回，但返回体里 `status="error"`。
+     *
+     * execute_sql 对「SQL 跑不通」（列不存在 / 类型不匹配）不抛异常，而是把分类码放进
+     * `data.error.code` 并落一条台账 —— 这条账后来要能复盘「当时为什么失败」。
+     * 所以不能拿 `tool_error` 断言它：那会让「查询其实成功了」也判通过。
+     */
+    case "sql_error": {
+      if (!res.ok) return { v: "fail", msg: `期望执行期报错，实际调用就被拒了：${res.error!.code}` };
+      const err = data?.error;
+      if (data?.status !== "error" || !err) {
+        return { v: "fail", msg: `期望执行期报错（data.status=error），实际 status=${JSON.stringify(data?.status)}` };
+      }
+      if (exp.code && err.code !== exp.code) return soft("fail", `错误码 ${err.code}，期望 ${exp.code}：${String(err.message).slice(0, 80)}`);
+      return { v: "pass", msg: `${err.code}：${String(err.message).slice(0, 80)}` };
+    }
     case "default_filter_reported": {
       if (!res.ok) return { v: "fail", msg: `SQL 执行失败：${res.error?.message}` };
       const dfs = data?.appliedRewrites?.defaultFilters ?? [];
@@ -390,13 +419,21 @@ async function assertOne(exp: Record<string, unknown>, data: any, res: CallResul
       }
       return { v: "pass", msg: `${exp.column} 取样 ${samples.length} 个值，基数 ${distinct ?? "?"}` };
     }
-    /** 指标确实被展开成表达式（而不是原样发给数据库、也不是报语法错误） */
-    case "metric_expanded": {
-      if (!res.ok) return { v: "fail", msg: `执行失败：${res.error?.code} ${res.error?.message?.slice(0, 100)}` };
-      const expanded: any[] = data?.appliedRewrites?.expanded ?? data?.expandedFields ?? [];
-      return expanded.length > 0
-        ? { v: "pass", msg: `展开 ${expanded.length} 个指标：${expanded.map((e: any) => e.key).join(",")}` }
-        : { v: "pass", msg: `返回成功，executedSql 里已无裸指标名` };
+    /**
+     * 业务口径的输入绑定必须**完整可解析**：每条 inputs[] 都要带 tableName / fieldName / datasourceName。
+     *
+     * 模型拿不到「这条口径的数据在哪个表哪一列」就写不出 SQL —— 口径定义再漂亮也只是散文。
+     * 断在这里而不是放进 golden：取值随治理配置变，能力不随配置变。
+     */
+    case "every_input_resolved": {
+      const groups = pickAll(data, exp.field as string) as any[][];
+      const inputs = groups.flat().filter((x) => x != null);
+      if (inputs.length === 0) return { v: "fail", msg: `口径里没有任何输入绑定（${exp.field} 为空）` };
+      const need = ["tableName", "fieldName", "datasourceName"];
+      const broken = inputs.filter((i) => i.resolved === false || need.some((k) => !String(i[k] ?? "").trim()));
+      return broken.length === 0
+        ? { v: "pass", msg: `${inputs.length} 条输入绑定都带齐 ${need.join("/")}` }
+        : { v: "fail", msg: `${broken.length}/${inputs.length} 条输入绑定缺字段：${broken.map((i) => JSON.stringify(i).slice(0, 60)).join(",")}` };
     }
     /** 关系引擎对「链式多端」是否判成放大行数 */
     case "pairs_grow_rows": {
@@ -610,7 +647,7 @@ async function runAbilityBody(
     details.push(`${ok ? "✓" : "△"} 检索「${probe}」${ok ? "命中" : "未命中"} ${tbl}（Top10：${names.slice(0, 5).join(",")}）`);
   }
 
-  /* 2) 口径是否可读：默认筛选 / 指标口径 / 行级范围 */
+  /* 2) 口径是否可读：默认筛选 / 业务口径 / 行级范围 */
   if ((a.needs ?? []).includes("fact_orders")) {
     const res = await callTool(who, "get_table_detail", { tableId: "fact_orders" });
     addMs(res.ms);
@@ -627,35 +664,34 @@ async function runAbilityBody(
   }
 
   /**
-   * 指标口径是否可读：get_metric_definition 已下线，口径改由 search_assets 的 metrics[] 带出
-   * （指标是「派生字段」，命中即带完整口径）。这条断言因此改为检查：
-   *   - 指标能被检索到；
-   *   - 它声明的归属表正确（A03 客单价在 fact_orders，A09 销量在 fact_order_items）；
-   *   - 公式里的聚合方式与口径一致（客单价必须是 avg，而不是 sum）。
+   * 业务口径是否可读：get_metric_definition 与 metrics[] 都已下线，口径改由 search_assets 的
+   * `businessDefinitions[]` 带出（一段定义文本 + 输入绑定，平台不解析、不执行）。这条检查：
+   *   - 口径能被**按名称**检索到（A03 客单价 / A09 销量）；
+   *   - 输入绑定落在正确的表上（客单价在 fact_orders，销量在 fact_order_items）——
+   *     绑定表错了，模型就会去聚合错表的列；
+   *   - 定义文本里写明了计算方式：客单价必须是 SUM/COUNT(DISTINCT)，不是 AVG 的简单平均。
+   *
+   * 期望表取自 registry.json 里该口径的声明（口径的 key → table）：测的是「工具返回 == 治理配置」。
    */
   if (a.id === "A03" || a.id === "A09") {
-    // 聚合方式取自 registry.json 里该指标自己的声明：测的是「工具返回的口径 == 治理配置的口径」
     const key = a.id === "A03" ? "aov" : "item_sales_qty";
-    const meta = registryMetrics.find((m) => m.key === key);
-    const want = { key, table: meta?.table ?? "", fn: meta?.aggregation ?? "" };
-    const res = await callTool(who, "search_assets", { keywords: [key === "aov" ? "客单价" : "销量"], topK: 10 });
+    const name = a.id === "A03" ? "客单价" : "销量";
+    const wantTable = registryMetrics.find((m) => m.key === key)?.table ?? "";
+    const res = await callTool(who, "search_assets", { keywords: [name], topK: 10 });
     addMs(res.ms);
-    const metric = res.ok
-      ? ((res.data.metrics ?? []) as any[]).find((m) => m.code === want.key || m.key === want.key)
-      : undefined;
-    const tables: string[] = metric ? [metric.tableName, ...(metric.tableNames ?? [])].filter(Boolean) : [];
-    const aggFn = metric?.formula?.fn ?? metric?.formula?.op;
-    // 治理配置缺失时这两条无从对照，退化为只验「能检索到」
-    const tableOk = Boolean(metric) && (!want.table || tables.includes(want.table));
-    const aggOk = Boolean(metric) && (!want.fn || aggFn === want.fn);
-    const ok = tableOk && aggOk;
+    const def = res.ok ? ((res.data.businessDefinitions ?? []) as any[]).find((d) => d.name === name) : undefined;
+    const tables = [...new Set<string>((def?.inputs ?? []).map((i: any) => String(i.tableName ?? "")))];
+    const text = String(def?.definition ?? "");
+    const tableOk = !wantTable || tables.includes(wantTable);
+    const formulaOk = key !== "aov" || /COUNT\s*\(\s*DISTINCT/i.test(text);
+    const ok = Boolean(def) && tableOk && formulaOk;
     verdicts.push(ok ? "pass" : "soft");
     details.push(
       ok
-        ? `✓ 指标 ${want.key}：归属 ${want.table}，聚合 ${aggFn}`
-        : !metric
-          ? `△ 指标 ${want.key}：${res.ok ? "未检索到" : res.error!.message}`
-          : `△ 指标 ${want.key}：归属 ${tables.join(",") || "无"}（期望 ${want.table}），聚合 ${aggFn}（期望 ${want.fn}）`,
+        ? `✓ 口径「${name}」：输入落在 ${tables.join(",")}${key === "aov" ? "，定义写明 SUM/COUNT(DISTINCT) 而非 AVG" : ""}`
+        : !def
+          ? `△ 口径「${name}」：${res.ok ? "businessDefinitions[] 里没有它" : res.error!.message}`
+          : `△ 口径「${name}」：输入落在 ${tables.join(",") || "无"}（期望 ${wantTable}）；计算方式${formulaOk ? "已写明" : "没写清（客单价必须是 SUM/COUNT(DISTINCT)）"}`,
     );
   }
 
@@ -737,7 +773,7 @@ async function runAbilityBody(
     }
   }
 
-  /* 4) 库里没有的指标：检索不能编造出同名指标（A08） */
+  /* 4) 库里没有的业务口径：检索不能编造，且要如实报「这个词没命中」（A08） */
   if (a.id === "A08") {
     const res = await callTool(who, "search_assets", { keywords: ["复购率"], topK: 10 });
     addMs(res.ms);
@@ -745,18 +781,21 @@ async function runAbilityBody(
       verdicts.push("fail");
       details.push(`✗ search_assets(复购率) 报错：${res.error!.message}`);
     } else {
-      const made = (res.data.metrics ?? []).filter((m: any) => /复购/.test(`${m.name ?? ""}${m.code ?? ""}`));
-      const tokens = res.data.unmatchedTokens ?? [];
-      const ok = made.length === 0;
+      const made = ((res.data.businessDefinitions ?? []) as any[]).filter((d) => /复购/.test(String(d.name ?? "")));
+      const km = ((res.data.keywordMatches ?? []) as any[]).find((k) => k.keyword === "复购率");
+      const status = km?.status ?? "（无）";
+      // 两道关：没有编造同名口径；该关键词如实标成 unmatched（硬给 weak_match 也会让 Agent 以为有东西）
+      const ok = made.length === 0 && status === "unmatched";
       verdicts.push(ok ? "pass" : "fail");
       details.push(
-        `${ok ? "✓" : "✗"} 没有编造「复购率」指标${made.length ? "（" + made.map((m: any) => m.name).join(",") + "）" : ""}；` +
-          `未命中片段：${tokens.length ? tokens.join(",") : "（无，说明检索硬给了最像的表，Agent 更难察觉缺口径）"}`,
+        `${ok ? "✓" : "✗"} 没有编造「复购率」口径${made.length ? `（${made.map((d) => d.name).join(",")}）` : ""}；` +
+          `keywordMatches(复购率).status=${status}` +
+          `${status === "matched" ? "（命中了别的东西，说明检索把近义词当成了命中）" : ""}`,
       );
     }
   }
 
-  /* 4) golden 是不是真的用得上（仅提示） */
+  /* 5) golden 是不是真的用得上（仅提示） */
   if (a.golden?.rows) details.push(`  · 基准行数 ${a.golden.rows.length}，见 tests.json 的 golden`);
 
   return { id: a.id, layer: "ability", name: a.name, verdicts, details, ms: msOf(addMs) };

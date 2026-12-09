@@ -72,15 +72,6 @@ const FIELDS = [
   ["fld_n_cid", "obj_orders", "customer_id", "native"],
   ["fld_n_ret", "obj_returns", "return_amount", "native"],
   ["fld_n_emp", "obj_emp", "emp_id", "native"],
-  ["fld_m_refund", null, "refund_amount", "derived"],
-  ["fld_m_gmv", null, "gmv", "derived"],
-  ["fld_m_emp", null, "emp_count", "derived"],
-];
-const DERIVED = [
-  ["fld_m_refund", '[{"alias":"r","fieldId":"fld_n_ret"}]', "退款金额：退货金额合计，跨表指标的验证点", "refund_amount", "draft"],
-  ["fld_m_gmv", '[{"alias":"a","fieldId":"fld_n_amt"}]', "商品交易总额", "gmv", "certified"],
-  // 输入落在分析师够不到的表上：指标应对该用户不可见
-  ["fld_m_emp", '[{"alias":"e","fieldId":"fld_n_emp"}]', "员工数", "emp_count", "certified"],
 ];
 
 async function main() {
@@ -129,15 +120,6 @@ async function main() {
   await ins("INSERT INTO field_tags (id,key,name,enabled) VALUES (?,?,?,?)", ["tag_return", "tag:return", "退货字段", 1]);
   await ins("INSERT INTO field_tags (id,key,name,enabled) VALUES (?,?,?,?)", ["tag_hremp", "tag:hremp", "员工字段", 1]);
   await ins("INSERT INTO field_tags (id,key,name,enabled) VALUES (?,?,?,?)", ["tag_fin", "tag:fin", "费用字段", 0]);
-
-  // 原生字段已在上面的 COL 循环里随列一起写入；这里只补派生字段（指标）
-  for (const [id, obj, key, kind] of FIELDS) {
-    if (kind !== "derived") continue;
-    await ins("INSERT INTO fields (id,object_id,key,kind,display_name,enabled) VALUES (?,?,?,?,?,?)", [id, obj, key, kind, key, 1]);
-  }
-  for (const [id, inputs, description, code, status] of DERIVED) {
-    await ins("INSERT INTO derived_fields (field_id,inputs,description,code,status) VALUES (?,?,?,?,?)", [id, inputs, description, code, status]);
-  }
 
   // 账号：管理员 + 分析师（只被授权 fact_orders / fact_returns / legacy_sales / fact_fee）
   await ins("INSERT INTO users (id,email,name,password_hash,is_admin) VALUES (?,?,?,?,?)", ["u_admin", "a@x", "管理员", "x", 1]);
@@ -200,17 +182,12 @@ async function main() {
   if (info.rows.some((r) => String(r.name) === "domain")) fail("objects 表不该再有 domain 列（旧的多值字符串）");
   if (!info.rows.some((r) => String(r.name) === "domain_id")) fail("objects 应有 domain_id 列");
 
-  /* ---- 2) 指标按涉及的表归属，且尊重权限 ---- */
-  const metrics = await run(adminCtx, { assetType: "metric" });
-  const paid = await run(analystCtx, { assetType: "metric" });
-  eq(metrics.items.map((i) => i.name).sort(), ["emp_count", "gmv", "refund_amount"], "管理员应看到 3 个指标");
-  eq(paid.items.map((i) => i.name).sort(), ["gmv", "refund_amount"], "员工数涉及的表不可见，分析师不应看到它");
-  const refund = metrics.items.find((i) => i.name === "refund_amount");
-  eq(refund.domain, "销售交易", "跨表指标应归属到它涉及的表所在业务域");
-  eq(refund.tableNames, ["fact_returns"], "指标应带出涉及的表");
+  /* ---- 2) 业务口径不再是浏览对象（§3：口径只按关键词检索，没有归属表） ---- */
+  const viaMetric = await runTool(getToolDef("browse_catalog"), { assetType: "metric" }, adminCtx);
+  eq(viaMetric.result.ok, false, "assetType=metric 已下线：口径没有归属表，不能全景浏览");
+  const allTables = await run(adminCtx, { assetType: "table" });
+  if (!("totals" in allTables) || "metrics" in allTables.totals) fail("totals 里不该再有 metrics 计数");
 
-  const certifiedMetrics = await run(adminCtx, { assetType: "metric", certifiedOnly: true });
-  eq(certifiedMetrics.items.map((i) => i.name).sort(), ["emp_count", "gmv"], "certifiedOnly 应过滤草稿指标");
   const certifiedTables = await run(adminCtx, { assetType: "table", certifiedOnly: true });
   eq(certifiedTables.items.map((i) => i.name), ["fact_orders"], "certifiedOnly 应只留认证表");
 

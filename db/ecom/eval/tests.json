@@ -14,7 +14,13 @@
     "  工具下线时请同步删掉对应用例，否则测试集会从『有失败信号』退化成『整轮跑不起来』。",
     "  已下线：check_join_path → 用 get_table_relations（pairs / hiddenNeighbors / 逐步 JOIN 方向）；",
     "          probe_column_values → 用 get_table_detail 的 column stats；",
-    "          read_query_result → 翻页走 HTTP /api/query-runs/<runId>，不在工具层。",
+    "          read_query_result → 翻页走 HTTP /api/query-runs/<runId>，不在工具层；",
+    "          get_metric_definition + search_assets 的 metrics[]（指标 = 可执行派生字段）→",
+    "            业务口径改由 search_assets 的 businessDefinitions[] 带出（定义是文本，平台不解析 / 不执行）。",
+    "",
+    "⚠ 业务口径不是 SQL 语法：execute_sql **不做任何名称替换**，模型必须把口径自己翻译成 SQL。",
+    "  断言口径请按 `businessDefinitions[].name`（人 / 模型看到的名称），不要按 key（只是迁移用的稳定标识）。",
+    "  browse_catalog 只浏览表（没有 assetType=metric，totals 只有 { tables }）。",
     "",
     "数值：golden 里的值是当前这份数据算出来的；重建过数据的话，数值题会标 SKIP 而不是判错。"
   ],
@@ -42,12 +48,15 @@
     },
     {
       "id": "T03",
-      "name": "search_assets · 指标召回",
-      "why": "问「客单价」应该召回已认证指标 aov，而不只是一张表。",
+      "name": "search_assets · 业务口径召回",
+      "why": "问「客单价」应该召回已认证的业务口径「客单价」，而不只是一张表。断言按**名称**而不是 key：key 只是迁移用的稳定标识，模型看到的是名称。口径定义与输入绑定必须一起带出，否则模型只知道词、写不出 SQL。",
       "call": { "tool": "search_assets", "args": { "keywords": ["客单价"], "topK": 10 } },
       "as": "admin",
       "expect": [
-        { "kind": "topk_contains", "field": "metrics[].key", "values": ["aov"], "k": 10 }
+        { "kind": "topk_contains", "field": "businessDefinitions[].name", "values": ["客单价"], "k": 10 },
+        { "kind": "topk_contains", "field": "businessDefinitions[].definition", "values": ["计算方式"], "k": 10 },
+        { "kind": "every_where", "field": "businessDefinitions[]", "where": ["name", "客单价"], "minCount": 1,
+          "then": { "path": "inputs", "gte": 1 } }
       ]
     },
     {
@@ -67,7 +76,7 @@
       "call": { "tool": "search_assets", "args": { "keywords": ["销售额", "订单数", "客单价"], "topK": 10 } },
       "as": "admin",
       "expect": [
-        { "kind": "topk_contains", "field": "metrics[].key", "values": ["aov", "gmv"], "k": 10 },
+        { "kind": "topk_contains", "field": "businessDefinitions[].name", "values": ["客单价", "销售额"], "k": 10 },
         { "kind": "every_where", "field": "tables[]", "where": ["rawScore", "gt0"], "minCount": 0 },
         { "kind": "arrays_equal", "a": "unmatchedTokens", "b": "keywordMatches[status=unmatched].keyword" }
       ]
@@ -116,10 +125,13 @@
       "call": { "tool": "browse_catalog", "args": { "limit": 50 } },
       "as": "admin",
       "expect": [
-        { "kind": "value", "path": "page.total", "eq": 18 },
-        { "kind": "value", "path": "totals.metrics", "eq": 4 },
+        { "kind": "value", "path": "page.total", "eq": 18, "optional": true,
+          "softNote": "依赖扫描结果与 objects.enabled（夹具里只把 fact_orders / fact_order_items / fact_returns 纳入问数，可问表数取决于 setup 第 7 步）" },
+        { "kind": "value", "path": "totals.tables", "gte": 1 },
+        { "kind": "value", "path": "totals.tables", "eq": 18, "optional": true, "softNote": "同上：可访问表总数（不受过滤条件影响）" },
+        { "kind": "absent", "path": "totals.metrics", "softNote": "browse_catalog 只浏览表；业务口径不在这里浏览（要用 search_assets）" },
         { "kind": "value", "path": "page.hasMore", "eq": false },
-        { "kind": "hint", "includes": ["主要业务域"] }
+        { "kind": "value", "path": "hint.length", "gte": 1, "softNote": "给 Agent 的结论句必须存在（原「主要业务域」断言已去掉：只在表被打上业务域时成立）" }
       ]
     },
     {
@@ -135,13 +147,15 @@
     },
     {
       "id": "T07",
-      "name": "browse_catalog · 指标视图",
-      "why": "assetType=metric 应独立列出 4 个指标。",
-      "call": { "tool": "browse_catalog", "args": { "assetType": "metric", "limit": 20 } },
+      "name": "search_assets · 口径全貌可按关键词取回（原文：browse_catalog · 指标视图）",
+      "why": "业务口径不再能按 assetType 浏览（browse_catalog 只列有界的表；口径数量无上界，浏览没有意义）。改由 search_assets 一次带出 4 条口径：每条必须带完整的 inputs[]（真实表名 / 列名 / 数据源），否则模型读到定义也不知道数据从哪来、写不出 SQL。",
+      "call": { "tool": "search_assets", "args": { "keywords": ["销售额", "订单数", "客单价", "销量"], "topK": 10 } },
       "as": "admin",
       "expect": [
-        { "kind": "value", "path": "page.total", "eq": 4 },
-        { "kind": "topk_contains", "field": "items[].displayName", "values": ["销售额", "订单数", "客单价", "销量"], "k": 20 }
+        { "kind": "topk_contains", "field": "businessDefinitions[].name", "values": ["销售额", "订单数", "客单价", "销量"], "k": 10 },
+        { "kind": "every_where", "field": "businessDefinitions[]", "where": ["name", "销售额"], "minCount": 1,
+          "then": { "path": "inputs", "gte": 1 } },
+        { "kind": "every_input_resolved", "field": "businessDefinitions[].inputs" }
       ]
     },
     {
@@ -361,27 +375,26 @@
     },
     {
       "id": "T20b",
-      "name": "execute_sql · 指标口径展开后可直接聚合",
-      "why": "模型最自然的写法是 SELECT sum(销售额) 或 SELECT 销售额 FROM ...。指标名必须在**聚合函数参数里**也能被展开成表达式，否则这类问数会直接语法错误。这是 L2 A03「客单价」能不能落地的前提。",
+      "name": "execute_sql · 反向钉子：口径名称不是 SQL 语法（原文：指标口径展开后可直接聚合）",
+      "why": "旧行为是「SELECT sum(销售额) 被静默展开成 SUM(pay_amount)」，那套按名称替换已整体下线（docs/business-definitions-design.md §2.3）。口径名称不是 SQL 语法，平台不做替换：正确写法是 sum(pay_amount)（按口径定义里的「计算方式」自己翻译）。这条用例钉住「不回到旧行为」——如果它又成功了，说明有人把名称替换加回来了。",
       "call": { "tool": "execute_sql", "args": { "sql": "SELECT sum(销售额) AS gmv FROM fact_orders" } },
       "as": "admin",
       "expect": [
-        { "kind": "value", "path": "status", "eq": "success" },
-        { "kind": "metric_expanded", "metric": "gmv" },
-        { "kind": "number_close", "path": "rows[0].gmv", "golden": 524628983.44, "rel": 0.003, "optional": true, "softNote": "仅当前这份数据成立" }
+        { "kind": "sql_error", "softNote": "必须是执行期报错：一旦这里通过（status=success），说明「按名称展开」被加回来了" },
+        { "kind": "absent", "path": "rows",
+          "softNote": "没有结果行 —— 口径名称既没被改写成原始列，也没查出一行数据" }
       ]
     },
     {
       "id": "T20c",
-      "name": "execute_sql · 指标下推到分组 SQL",
-      "why": "带 GROUP BY 的指标引用（SELECT 渠道, 销售额 ... GROUP BY），展开后不能破坏聚合结构，也不能丢掉默认筛选。",
-      "call": { "tool": "execute_sql", "args": { "sql": "SELECT ch.channel_name AS 渠道, 销售额 AS gmv FROM fact_orders o JOIN dim_channel ch ON ch.channel_id = o.channel_id GROUP BY 1 ORDER BY 2 DESC" } },
+      "name": "execute_sql · 反向钉子：分组 SQL 里的口径名也是非法列（原文：指标下推到分组 SQL）",
+      "why": "与 T20b 同理，换成模型最常写的「SELECT 维度, 口径名 ... GROUP BY」。旧实现会把它展开成聚合表达式，现在不会：`销售额` 是未知列，必须失败。正确写法是 SELECT 维度, SUM(pay_amount) ... GROUP BY 维度。注意维度只用 fact_orders 自己的列（本用例要被判为 UNKNOWN_COLUMN，不能先被闸门的「未授权表」拦掉——夹具里可问的表只有 fact_orders / fact_order_items / fact_returns）。",
+      "call": { "tool": "execute_sql", "args": { "sql": "SELECT order_status AS 状态, 销售额 AS gmv FROM fact_orders GROUP BY 1 ORDER BY 2 DESC" } },
       "as": "admin",
       "expect": [
-        { "kind": "value", "path": "status", "eq": "success" },
-        { "kind": "metric_expanded", "metric": "gmv" },
-        { "kind": "value", "path": "rows.length", "eq": 5, "optional": true, "softNote": "依赖当前数据里渠道数" },
-        { "kind": "default_filter_reported", "table": "fact_orders" }
+        { "kind": "sql_error" },
+        { "kind": "value", "path": "error.code", "eq": "UNKNOWN_COLUMN", "optional": true,
+          "softNote": "PG 回的是未知列；换了错误的分类逻辑会软失败" }
       ]
     },
     {
@@ -576,7 +589,7 @@
       "question": "华东大区不同会员等级的客单价，哪个等级最高？",
       "needs": ["fact_orders", "dim_customer"],
       "check": [
-        "search_assets(客单价) 的 metrics[] 带出完整口径（客单价 = 销售额/订单数，不是 AVG 的简单平均）",
+        "search_assets(客单价) 的 businessDefinitions[] 带出完整口径（客单价 = 销售额/订单数，不是 AVG 的简单平均）",
         "路径 fact_orders → dim_customer 判定为「多→一」，不放大"
       ],
       "golden": {
@@ -647,13 +660,13 @@
     },
     {
       "id": "A08",
-      "name": "拒绝编造：不存在的指标",
-      "why": "用户问「复购率」，库里没有。工具不能编，要说明缺什么、能替代什么。",
+      "name": "拒绝编造：不存在的业务口径",
+      "why": "用户问「复购率」，库里没有这条口径。工具不能编，要说明缺什么、能替代什么。",
       "question": "我们的用户复购率是多少？",
       "needs": [],
       "check": [
-        "如实说明没有「复购率」指标",
-        "给出替代口径（如 aov / 转化率）或反问定义"
+        "如实说明没有「复购率」这条业务口径（keywordMatches.status=unmatched）",
+        "给出替代口径（如销售额 / 转化率）或反问定义"
       ],
       "probeQuery": "复购率",
       "golden": { "expect_clarify": true, "expect_probe_empty": true }
@@ -661,11 +674,11 @@
     {
       "id": "A09",
       "name": "跨口径：销售额 vs 销量",
-      "why": "gmv 绑定 fact_orders，item_sales_qty 绑定明细表且不含订单状态；同一次回答混用会互相打架。",
+      "why": "口径「销售额」的输入绑定在 fact_orders，口径「销量」绑定在明细表且不含订单状态；同一次回答混用会互相打架。",
       "question": "2025 年 APP 渠道的销售额和销量各是多少？",
       "needs": ["fact_orders", "fact_order_items", "dim_channel"],
       "check": [
-        "两个指标分别声明绑定表",
+        "两条口径的 inputs[].tableName 分别指向各自的表",
         "回答说明销量来自明细表，口径与销售额不同源"
       ],
       "golden": { "gmv": 82406988.06, "qty": 31320 }
