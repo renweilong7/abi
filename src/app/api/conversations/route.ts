@@ -24,7 +24,10 @@ export const dynamic = "force-dynamic";
 
 const createInput = z.object({
   title: z.string().max(120).optional(),
-  datasourceId: z.string().min(1, "请选择数据源"),
+  /** 可选范围：省略 = 全部可问范围（与提问接口同口径） */
+  scope: z
+    .object({ datasourceId: z.string().trim().optional(), domain: z.string().trim().optional() })
+    .nullish(),
 });
 
 export async function GET(req: NextRequest) {
@@ -38,7 +41,7 @@ export async function GET(req: NextRequest) {
     return Response.json({
       id: conv.id,
       title: conv.title,
-      datasourceId: conv.datasourceId,
+      scope: conv.scope,
       turns: items,
     });
   });
@@ -54,7 +57,7 @@ export async function POST(req: NextRequest) {
     const conv = await createConversation({
       userId: user.id,
       title: parsed.data.title?.trim() || "新的会话",
-      datasourceId: parsed.data.datasourceId,
+      scope: { datasourceId: parsed.data.scope?.datasourceId, domain: parsed.data.scope?.domain },
     });
     return Response.json(conv, { status: 201 });
   });

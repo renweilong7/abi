@@ -11,9 +11,6 @@
 import { runTask } from "./task-runner";
 import { finishRunningTurn } from "./turn-registry";
 import { finishTurn, getTurn, loadConversationHistory, touchConversation } from "./turns";
-import { db } from "@/server/db";
-import { datasources } from "@/server/db/schema";
-import { eq } from "drizzle-orm";
 import type { SessionUser } from "@/server/auth";
 import type { TaskInput, TaskPhase, TaskStep } from "./run-stream";
 
@@ -146,12 +143,13 @@ export async function resumeTurnStream(params: {
   const turn = await getTurn(params.turnId, params.userId);
   if (!turn || turn.conversationId !== params.conversationId) return null;
 
-  const [ds] = await db.select().from(datasources).where(eq(datasources.id, turn.datasourceId)).limit(1);
+  /**
+   * 复原这一轮最初的范围（而不是「它当时查了哪个库」）：
+   * 用户回答完追问后，模型仍应在同一个范围内继续挑表，不该因为上一段刚好查过 A 库就锁死在 A 库。
+   */
   const input: TaskInput = {
     question: turn.question,
-    datasourceId: turn.datasourceId,
-    datasourceName: turn.datasourceName,
-    datasourceType: (ds?.type ?? "clickhouse") as TaskInput["datasourceType"],
+    ...(Object.keys(turn.scope).length > 0 ? { scope: turn.scope } : {}),
   };
 
   /**

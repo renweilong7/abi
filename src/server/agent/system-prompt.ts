@@ -10,12 +10,18 @@
  * 做成工具会让 Agent 多一次往返，而且呈现规则改动要和工具注册一起上线。
  */
 import type { SessionUser } from "@/server/auth";
+import type { TaskScope } from "./run-stream";
 
 export type AgentPromptOptions = {
   user: SessionUser;
-  /** 当前选中的数据源（前端已选时直接告诉 Agent，避免多余的 list_datasources 调用） */
-  datasourceId?: string | null;
-  datasourceName?: string | null;
+  /**
+   * 用户**显式收窄**的范围（可选）。
+   *
+   * 缺省 = 全部可问范围：不预设任何库，由模型按域与问题内容自己挑表和库。
+   * 有值时也只是**检索范围的过滤器**，不是「必须在这个库执行」的指令 ——
+   * 执行落哪个库仍由模型每次给 `execute_sql` 传 `datasourceId` 决定。
+   */
+  scope?: TaskScope | null;
   /** 今天是几号：让「本月 / 上周」有明确锚点，避免模型按训练数据里的时间瞎猜 */
   today: string;
   /** 是否要求最终回答输出 JSON 结果卡片（ABI 内置 UI 为 true；纯对话场景为 false） */
@@ -25,7 +31,7 @@ export type AgentPromptOptions = {
 };
 
 export function buildAgentSystemPrompt(opts: AgentPromptOptions): string {
-  const { user, datasourceId, datasourceName, today } = opts;
+  const { user, scope, today } = opts;
   const structured = opts.structuredOutput !== false;
 
   return [
@@ -35,15 +41,22 @@ export function buildAgentSystemPrompt(opts: AgentPromptOptions): string {
     "## 环境",
     `- 今天是 ${today}（用户说「本月 / 上周 / 昨天」都以此为准，不要凭训练数据里的日期猜测）`,
     `- 当前用户：${user.name}${user.isAdmin ? "（平台管理员）" : ""}`,
-    datasourceId
-      ? `- 已选定数据源：${datasourceName ?? datasourceId}（datasourceId=${datasourceId}），除非用户明确要求换库，直接用它`
-      : "- 未选定数据源：用 list_datasources 看有哪些库（若问题已指明是哪张表、哪个库，按需要再确认）",
+    scopeLine(scope),
     "",
     "## 工具使用纪律",
     "工具的调用顺序由你按问题自行规划：不要为了走流程而调用用不上的工具，用户问题已经足够具体时可以直接查询。" +
       "下面的条目是每个工具的**前置契约与硬约束**，只在对应场景生效，不是固定步骤。",
     "1. **数据源**：不确定该用哪个 datasourceId、或需要先看有哪些库时，用 list_datasources；" +
       "已经知道目标数据源就直接用，不要对未知 datasourceId 调其他工具。",
+    "   - **默认没有预选库**：当前用户全部可问范围内都可以检索和执行，不要假设是某一个库。" +
+      "先按业务域（list_datasources 的 domains[]，含每个域分布在哪些库）和问题内容定位资产。" +
+      "同一个域跨了几个库是**正常**的，不必向用户确认用哪个库。",
+    "   - **执行时自己定库**：`execute_sql` 的 `datasourceId` 必须是 `get_table_detail` 返回的、" +
+      "或 `search_assets` 候选里那张表所属的库 id，**照抄，不要自己拼写**。" +
+      "表名在多个库都有时，按 schema 与同一批检索结果确认是哪一张再执行。",
+    "   - 一个问题的数据分在两个库时，分两次 `execute_sql` 各查各的，再在结论里合并（或走多步分析）；" +
+      "不要为了「用一个库」而放弃更准的那张表。",
+    "   - 用户在问题里点名了某个库时，检索与执行都收窄到那个库（`search_assets` 的 `datasourceIds`）。",
     "2. **定位资产**：search_assets 接收**关键词数组** keywords，不是整句。" +
       "先把问题拆成业务词条再传（如「上月各品类退货率」→ [\"退货率\",\"品类\"]；" +
       "「华东大区会员等级客单价」→ [\"客单价\",\"会员等级\",\"华东大区\"]）。" +
@@ -82,6 +95,9 @@ export function buildAgentSystemPrompt(opts: AgentPromptOptions): string {
     "   - 只有这几种情况值得停下来问：需求有歧义且不同理解会得到完全不同的结论；口径有多种合理做法（如退货率含不含换货）；" +
       "查询代价很高（全量扫描 / 导出）需要确认；用户要的操作有副作用。",
     "   - 能推断出合理默认值时**先按默认继续**，把假设写进结论的 warnings，不要打断用户。",
+    "   - **不要问「用哪个库 / 查哪张表」**：这由你自己决定。确实需要用户在几个库里选一个时" +
+      "（例如同名表口径不同、选错会得到完全相反的结论），把**可选的库名带上**再问，" +
+      "不要让用户自己回忆库名。",
     "   - 一次只问最关键的一个点；选项确实是有限几个时给 options，否则让用户自由说。" +
       "问题要能独立读懂：用户看到的只有这张卡片，看不到你的推理过程。",
     "   - 问完之后按用户的答复继续，**不要**再要求用户重述一遍问题。",
@@ -169,4 +185,24 @@ export function buildAgentSystemPrompt(opts: AgentPromptOptions): string {
           "用简洁的 Markdown 回答；需要展示数据时用表格。",
         ]),
   ].join("\n");
+}
+
+/**
+ * 「环境」里的范围那一条。
+ *
+ * 默认（用户没选）必须明确说「全部可问范围」：不说的话模型会把它当成
+ * 还没定库的待确认状态，于是先 `ask_user` 问用户用哪个库 —— 那正是这次要去掉的流程。
+ */
+function scopeLine(scope: TaskScope | null | undefined): string {
+  if (!scope || (!scope.datasourceId && !scope.domain)) {
+    return "- 检索范围：**当前用户全部可问范围**（所有有权限的数据源与业务域，含未归类表）。用哪个库由你按问题内容决定。";
+  }
+  const parts: string[] = [];
+  if (scope.datasourceId) parts.push(`数据源 ${scope.datasourceName || scope.datasourceId}（datasourceId=${scope.datasourceId}）`);
+  if (scope.domain) parts.push(`业务域「${scope.domain}」`);
+  return (
+    `- 检索范围：用户这次**收窄到了** ${parts.join(" 且 ")}。检索默认在这个范围内；` +
+    "但这是用户的筛选偏好，不是「只能查这个库」的硬限制 ——" +
+    "范围内确实找不到需要的资产时，可以放开范围检索，并在回答里说明为什么去范围外查。"
+  );
 }

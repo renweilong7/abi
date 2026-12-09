@@ -12,7 +12,6 @@
  *
  * 好处：前端只认这一套事件，Pi / MCP / 未来别的 SDK 的差异都被关在 `agent/` 里。
  */
-import type { SourceType } from "@/server/connectors";
 import { RESULT_TTL_SECONDS, resolveRunMeta } from "@/server/tools/result-runs";
 import { readPage } from "@/server/workspace/store";
 
@@ -24,11 +23,24 @@ import type { AgentEvent } from "./sdk";
 
 /* ------------------------------------------------------------------ 任务输入 */
 
+/**
+ * 一轮提问的**可选范围**（用户主动收窄时才存在）。
+ *
+ * 默认不存在 = 全部可问范围：模型自己去挑表、挑库（`search_assets` / `browse_catalog` /
+ * `get_table_detail` / `execute_sql` 本来就都接受自己的 datasourceId）。
+ * 这个类型只回答「用户这次想限定在哪个库 / 哪个域」，**不回答「执行落在哪个库」** ——
+ * 后者由模型每次调用工具时自己指定，并从工具的 `datasourceId` 收口成 `effectiveDatasourceIds`。
+ */
+export type TaskScope = {
+  datasourceId?: string;
+  datasourceName?: string;
+  domain?: string;
+};
+
 export type TaskInput = {
   question: string;
-  datasourceId: string;
-  datasourceName: string;
-  datasourceType: SourceType;
+  /** 用户显式收窄的范围；缺省（或空对象）= 全部可问范围 */
+  scope?: TaskScope;
 };
 
 /* ------------------------------------------------------------------ 执行步骤 */
@@ -173,6 +185,13 @@ export type TaskEvidence = {
   tables: {
     objectId?: string;
     datasourceId?: string;
+    /**
+     * 数据源名字：会话里**只在真的用到时**展示来源（「销售交易 · 山西 · holiday」）。
+     *
+     * 有了它前端不必再为每个表反查一遍数据源；缺省时前端只显示表名，
+     * 不会为了补这一格去调任何接口。
+     */
+    datasourceName?: string;
     name: string;
     displayName?: string;
     schemaName?: string;
@@ -183,6 +202,13 @@ export type TaskEvidence = {
   metrics: { id?: string; code?: string; name: string; agg?: string; expression?: string }[];
   /** 检索时问题里没命中任何资产的片段（能力缺口的信号） */
   unmatchedTokens: string[];
+  /**
+   * 本轮**实际上在哪些数据源上查了数**（由 `execute_sql` 的入参收口，不是用户选的）。
+   *
+   * 这是「会话记录实际用到的数据源」的唯一落点：一轮可以跨库，
+   * 用户选了范围也不代表这个范围真的被用到（模型可以只在其中一个库查）。
+   */
+  datasources?: { id: string; name?: string }[];
 };
 
 /** 完整成果 */
@@ -473,6 +499,13 @@ export class TaskFolder {
   private seenTables = new Set<string>();
   /** 检索得到的候选表（最终「用到的表」由执行过的 SQL 收口） */
   private candidates: TaskEvidence["tables"] = [];
+  /**
+   * 本轮真正执行过查询的数据源（按首次出现顺序，`execute_sql` 的入参收口）。
+   *
+   * 不用「检索范围」也不用「用户选的范围」：范围只说明**允许**在哪里查，
+   * 这一份说明**实际**在哪里查了 —— 会话里展示来源用的是后者。
+   */
+  private executedDatasources: { id: string; name?: string }[] = [];
   /** 本轮每次成功的 execute_sql = 一个结果集（按执行顺序），见 `TurnResult` */
   private results: TurnResult[] = [];
   /** 本轮通过 export_data 交付的文件（按调用顺序），见 `TaskExport` */
@@ -778,6 +811,20 @@ export class TaskFolder {
         this.evidence.tables = used.map((c) => ({ ...c, why: c.why }) );
         changed.evidence = { ...this.evidence };
       }
+      /**
+       * 数据源来源：只记**实际执行过**的库（入参里的 datasourceId）。
+       *
+       * `workspace` 是结果工作区，不是物理数据源，不进来源；
+       * 名字优先取入参（模型从 list_datasources 拿到的）—— 取不到就只留 id，
+       * 前端显示 id 也不影响「这一轮查了哪个库」这个事实。
+       */
+      const dsId = typeof (args as { datasourceId?: unknown } | undefined)?.datasourceId === "string"
+        ? ((args as { datasourceId: string }).datasourceId)
+        : "";
+      if (dsId && dsId !== "workspace" && !this.executedDatasources.some((x) => x.id === dsId)) {
+        const known = this.evidence.tables.find((t) => t.datasourceId === dsId)?.datasourceName;
+        this.executedDatasources.push({ id: dsId, ...(known ? { name: known } : {}) });
+      }
     }
 
     if (tool === "execute_sql" && d.status !== "error") {
@@ -921,7 +968,12 @@ export class TaskFolder {
 
   /** 增量累积的成果（dataset / results / query / evidence / exports），供 runTask 合成最终结果 */
   get accumulated(): Partial<TaskOutcome> {
-    return { ...this.outcome, results: this.results, exports: this.exports, evidence: { ...this.evidence } };
+    return {
+      ...this.outcome,
+      results: this.results,
+      exports: this.exports,
+      evidence: { ...this.evidence, datasources: [...this.executedDatasources] },
+    };
   }
 
   /** 轨迹快照（供落库） */

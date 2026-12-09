@@ -29,6 +29,14 @@ export type BuildContextOptions = {
   credential?: { kind: "pat" | "session"; patName?: string; patLast4?: string } | null;
   /** 覆盖审计落库行为（评测时通常关掉，避免污染真实审计日志） */
   enableAudit?: boolean;
+  /**
+   * 每次工具调用完成的回调（**观测用，不参与任何判定**）。
+   *
+   * 内置 Agent 用它收口「这一轮实际在哪些库上执行过」：提问前不再选库，
+   * 轮次里用到了哪些库只能在跑的过程中记下来（见 `TaskEvidence.datasources`）。
+   * 放在这里而不是各工具里，是因为「哪一个工具真的碰了哪个库」只有执行层知道。
+   */
+  onToolAudit?: (entry: ToolAuditEntry) => void;
 };
 
 export async function buildToolContext(user: SessionUser, opts: BuildContextOptions): Promise<ToolContext> {
@@ -63,6 +71,11 @@ export async function buildToolContext(user: SessionUser, opts: BuildContextOpti
   };
 
   const audit = (entry: ToolAuditEntry) => {
+    try {
+      opts.onToolAudit?.(entry);
+    } catch {
+      // 观测回调失败不能影响工具执行
+    }
     if (opts.enableAudit === false) return;
     void logAudit({
       userId: user.id,

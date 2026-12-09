@@ -23,6 +23,7 @@ import type { SessionUser } from "@/server/auth";
 import { abiToolsExtension, PI_EXCLUDED_TOOLS } from "./pi-tools";
 import { closeAskSession, getPendingQuestion, askUser, registerAskSession, type AskUserSession } from "./ask-user";
 import { buildAgentSystemPrompt } from "./system-prompt";
+import type { TaskScope } from "./run-stream";
 
 /**
  * 一次 Agent 运行的事件。
@@ -115,8 +116,13 @@ export type RunAgentParams = {
   user: SessionUser;
   /** 用户消息 */
   message: string;
-  datasourceId?: string | null;
-  datasourceName?: string | null;
+  /**
+   * 用户显式收窄的范围（可选）。缺省 = 全部可问范围，由模型自己挑库。
+   *
+   * 这里只影响系统提示词里的「检索范围」一句，**不影响任何工具的实际执行**：
+   * 执行落哪个库永远是 `execute_sql` 入参里的 `datasourceId`。
+   */
+  scope?: TaskScope | null;
   conversationId?: string | null;
   /**
    * 轮次 ID（= `turns.id`，与 runTask 的 taskId 相同）。
@@ -168,6 +174,13 @@ export type RunAgentResult = {
   /** 本次运行的总耗时 */
   durationMs: number;
   aborted: boolean;
+  /**
+   * 本次运行**真正执行过查询**的数据源（按首次出现顺序，`execute_sql` 收口）。
+   *
+   * 「提问前不选库」之后，一轮用了哪些库只能在跑的过程中知道；
+   * 任务层把它并进 `evidence.datasources`，会话里据此「必要时显示来源」。
+   */
+  executedDatasources: { id: string }[];
 };
 
 export class AgentUnavailableError extends Error {
@@ -243,10 +256,22 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
   });
   askSession.runId = `run_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 
+  /**
+   * 本轮执行过的 `execute_sql` 各自落在哪个库：只在观测回调里收集，
+   * 跑完后随 `RunAgentResult.executedDatasources` 交给任务层
+   * （记进 `evidence.datasources`，会话里「必要时显示来源」用它）。
+   */
+  const executedDatasources = new Set<string>();
   const toolCtx = await buildToolContext(params.user, {
     origin: "agent",
     conversationId: params.conversationId ?? null,
     turnId: params.turnId ?? null,
+    onToolAudit: (entry) => {
+      const id = entry.tool === "execute_sql" && entry.status === "ok" ? entry.datasourceId : null;
+      if (!id || id === "workspace") return;
+      // 只收 id：名字从工具返回里补，没有名字时前端就显示 id
+      executedDatasources.add(id);
+    },
   });
   toolCtx.ask = (input, signal) =>
     askUser(askSession, input, {
@@ -270,8 +295,7 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
 
   const systemPrompt = buildAgentSystemPrompt({
     user: params.user,
-    datasourceId: params.datasourceId ?? null,
-    datasourceName: params.datasourceName ?? null,
+    scope: params.scope ?? null,
     today: todayString(),
     structuredOutput: params.structuredOutput,
     hasHistory: (params.history?.length ?? 0) > 0,
@@ -473,6 +497,7 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
       toolDetail,
       durationMs: Date.now() - startedAt,
       aborted,
+      executedDatasources: [...executedDatasources].map((id) => ({ id })),
     };
   } catch (e) {
     const message = (e as Error)?.message ?? "Agent 运行失败";

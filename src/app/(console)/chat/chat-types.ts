@@ -105,6 +105,8 @@ export type TaskEvidence = {
   tables: {
     objectId?: string;
     datasourceId?: string;
+    /** 数据源名字：会话里「必要时显示来源」用它，缺省时只显示表名 */
+    datasourceName?: string;
     name: string;
     displayName?: string;
     schemaName?: string;
@@ -113,6 +115,8 @@ export type TaskEvidence = {
   }[];
   metrics: { id?: string; code?: string; name: string; agg?: string; expression?: string }[];
   unmatchedTokens: string[];
+  /** 本轮**实际**在哪些数据源上查过数（execute_sql 收口），跨库时会有多个 */
+  datasources?: { id: string; name?: string }[];
 };
 
 export type TaskChart = {
@@ -151,7 +155,7 @@ export type TaskStatus = "running" | "waiting" | "success" | "error" | "aborted"
 export type TurnStreamInfo = {
   running: boolean;
   turnId: string | null;
-  input: { question: string; datasourceId: string; datasourceName: string; datasourceType: string } | null;
+  input: TaskInput | null;
   awaitingAnswer: boolean;
   question: Omit<TurnQuestion, "answer" | "closedReason"> | null;
 };
@@ -171,11 +175,20 @@ export type TurnQuestion = {
   closedReason?: "timeout" | "aborted" | "run_ended" | "unavailable";
 };
 
+/**
+ * 一轮提问的**可选范围**：缺省 = 全部可问范围，由 Agent 自己按域和问题定位数据。
+ *
+ * 用户明确知道要查哪个库 / 哪个域时才收窄；它不是「执行落在哪个库」的指令。
+ */
+export type TaskScope = {
+  datasourceId?: string;
+  datasourceName?: string;
+  domain?: string;
+};
+
 export type TaskInput = {
   question: string;
-  datasourceId: string;
-  datasourceName: string;
-  datasourceType: string;
+  scope?: TaskScope;
 };
 
 /* ------------------------------------------------------------------ 会话 / 轮次 */
@@ -183,7 +196,9 @@ export type TaskInput = {
 export type Conversation = {
   id: string;
   title: string;
-  datasourceId: string | null;
+  /** 会话级可选范围（首次提问时确定） */
+  scope: TaskScope;
+  /** 最近一轮用到的数据源名 */
   datasourceName: string | null;
   turnCount: number;
   lastSummary: string;
@@ -197,6 +212,10 @@ export type TurnRecord = {
   conversationId: string;
   seq: number;
   question: string;
+  scope: TaskScope;
+  /** 本轮**实际用到**的数据源（可能多个，也可能是空：只是聊天没查数） */
+  datasourceIds: string[];
+  /** 主数据源（= datasourceIds[0]） */
   datasourceId: string;
   datasourceName: string;
   status: TaskStatus;

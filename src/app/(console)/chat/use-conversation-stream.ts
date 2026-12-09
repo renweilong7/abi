@@ -20,6 +20,7 @@ import type {
   TurnQuestion,
   TurnStreamEvent,
   TurnStreamInfo,
+  TaskScope,
 } from "./chat-types";
 import { createTurnCursor, drainFrames, patchTurn } from "./turn-stream-frames";
 
@@ -215,7 +216,7 @@ export function useConversationStream() {
    * @returns 结束时的状态与所属会话（新建会话时调用方据此刷新左侧列表）
    */
   const ask = useCallback(
-    async (params: { question: string; datasourceId: string; conversationId?: string | null }) => {
+    async (params: { question: string; scope?: TaskScope; conversationId?: string | null }) => {
       stop();
       const controller = new AbortController();
       abortRef.current = controller;

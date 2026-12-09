@@ -12,13 +12,18 @@ import { db } from "@/server/db";
 import { conversations, messages, modelConfigs, turns } from "@/server/db/schema";
 import { and, desc, eq, sql } from "drizzle-orm";
 import { nowSeconds } from "@/lib/utils";
-import type { TaskEvidence, TaskInput, TaskOutcome, TaskPhase, TaskStep, TaskStatus, TraceItem } from "./run-stream";
+import type { TaskEvidence, TaskInput, TaskOutcome, TaskPhase, TaskScope, TaskStep, TaskStatus, TraceItem } from "./run-stream";
 
 export type TurnRecord = {
   id: string;
   conversationId: string;
   seq: number;
   question: string;
+  /** 用户显式收窄的范围；`{}` = 全部可问范围 */
+  scope: TaskScope;
+  /** 本轮**实际用到**的数据源（execute_sql 收口），可能为空（只是聊天没查数） */
+  datasourceIds: string[];
+  /** 主数据源（`datasourceIds[0]`）；旧数据可能只有这一个 */
   datasourceId: string;
   datasourceName: string;
   status: TaskStatus;
@@ -37,7 +42,9 @@ export type TurnRecord = {
 export type ConversationRecord = {
   id: string;
   title: string;
-  datasourceId: string | null;
+  /** 会话级可选范围（首次提问时确定，追问沿用） */
+  scope: TaskScope;
+  /** 最近一轮实际用到的数据源名（多个用「、」连接）；没有显示意义的旧字段名保留 */
   datasourceName: string | null;
   /** 轮次数 */
   turnCount: number;
@@ -52,22 +59,24 @@ export type ConversationRecord = {
 export async function createConversation(params: {
   userId: string;
   title: string;
-  datasourceId: string;
+  /** 可选的会话级范围；不给就是「全部可问范围」 */
+  scope?: TaskScope;
 }): Promise<ConversationRecord> {
   const id = `conv_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
   const now = nowSeconds();
+  const scope = normalizeScope(params.scope);
   await db.insert(conversations).values({
     id,
     userId: params.userId,
     title: params.title.slice(0, 60) || "新的会话",
-    datasourceId: params.datasourceId,
+    scope: JSON.stringify(scope),
     createdAt: now,
     updatedAt: now,
   });
   return {
     id,
     title: params.title.slice(0, 60),
-    datasourceId: params.datasourceId,
+    scope,
     datasourceName: null,
     turnCount: 0,
     lastSummary: "",
@@ -97,7 +106,7 @@ export async function listConversations(userId: string): Promise<ConversationRec
     .select({
       id: conversations.id,
       title: conversations.title,
-      datasourceId: conversations.datasourceId,
+      scope: conversations.scope,
       createdAt: conversations.createdAt,
       updatedAt: conversations.updatedAt,
       /**
@@ -124,6 +133,12 @@ export async function listConversations(userId: string): Promise<ConversationRec
         (SELECT m.content FROM messages m WHERE m.conversation_id = conversations.id AND m.role = 'assistant' ORDER BY m.seq DESC, m.created_at DESC LIMIT 1),
         ''
       )`,
+      /**
+       * 会话的「来源」：取**最近一轮实际用到的**数据源名。
+       *
+       * 链路上有两处写法：新数据在 `turns.datasource_name`（主库名），
+       * 一轮跨库时各轮可能不同 —— 显示最近一轮即可，历史回放里每轮有自己的来源。
+       */
       datasourceName: sql<string>`COALESCE(
         (SELECT t.datasource_name FROM turns t WHERE t.conversation_id = conversations.id ORDER BY t.seq DESC LIMIT 1),
         (SELECT d.name FROM datasources d WHERE d.id = ${conversations.datasourceId}),
@@ -138,7 +153,7 @@ export async function listConversations(userId: string): Promise<ConversationRec
   return rows.map((r) => ({
     id: r.id,
     title: r.title,
-    datasourceId: r.datasourceId,
+    scope: parseScope(r.scope),
     datasourceName: r.datasourceName || null,
     turnCount: Number(r.turnCount ?? 0),
     lastSummary: r.lastSummary ?? "",
@@ -161,12 +176,14 @@ export async function deleteConversation(id: string, userId: string): Promise<vo
   await db.delete(conversations).where(eq(conversations.id, id));
 }
 
-/** 会话有活动（新轮次开始 / 结束）时刷新时间戳；标题保持首次问题不变 */
-export async function touchConversation(id: string, datasourceId?: string): Promise<void> {
-  await db
-    .update(conversations)
-    .set({ updatedAt: nowSeconds(), ...(datasourceId ? { datasourceId } : {}) })
-    .where(eq(conversations.id, id));
+/**
+ * 会话有活动（新轮次开始 / 结束）时刷新时间戳；标题保持首次问题不变。
+ *
+ * 不再写 `datasource_id`：会话不属于某个库。首次提问带了范围时由 `createConversation` 记进
+ * `scope`，实际用到哪些库由每一轮的 `datasource_ids` 各自记录。
+ */
+export async function touchConversation(id: string): Promise<void> {
+  await db.update(conversations).set({ updatedAt: nowSeconds() }).where(eq(conversations.id, id));
 }
 
 /* ------------------------------------------------------------------ 轮次 */
@@ -186,14 +203,14 @@ export async function createTurn(params: {
   const seq = (last?.seq ?? 0) + 1;
   const id = `turn_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
   const now = nowSeconds();
+  const scope = normalizeScope(params.input.scope);
   await db.insert(turns).values({
     id,
     conversationId: params.conversationId,
     userId: params.userId,
     seq,
     question: params.input.question,
-    datasourceId: params.input.datasourceId,
-    datasourceName: params.input.datasourceName,
+    scope: scopeJson(scope),
     status: "running",
     createdAt: now,
   });
@@ -202,8 +219,10 @@ export async function createTurn(params: {
     conversationId: params.conversationId,
     seq,
     question: params.input.question,
-    datasourceId: params.input.datasourceId,
-    datasourceName: params.input.datasourceName,
+    scope,
+    datasourceIds: [],
+    datasourceId: "",
+    datasourceName: "",
     status: "running",
     summary: "",
     explanation: "",
@@ -227,10 +246,21 @@ export async function finishTurn(params: {
   error?: string;
   durationMs: number;
 }): Promise<void> {
+  /**
+   * 本轮实际用到的数据源：从成果里取（`execute_sql` 收口）。
+   *
+   * 顺带把主库写进 `datasource_id` / `datasource_name`：会话首条轮次的标题是问题本身，
+   * 但「最近问数」「会话列表」这类只显示一列的地方仍然需要一个库名。
+   */
+  const used = (params.outcome?.evidence?.datasources ?? []).filter((d) => d.id && d.id !== "workspace");
+  const primary = used[0];
   await db
     .update(turns)
     .set({
       status: params.status,
+      datasourceIds: JSON.stringify(used.map((d) => d.id)),
+      datasourceId: primary?.id ?? "",
+      datasourceName: primary?.name ?? "",
       summary: params.outcome?.summary?.slice(0, 1000) ?? "",
       explanation: params.outcome?.explanation?.slice(0, 20000) ?? "",
       steps: JSON.stringify(params.steps),
@@ -304,6 +334,12 @@ function hydrate(row: typeof turns.$inferSelect): TurnRecord {
     conversationId: row.conversationId,
     seq: row.seq,
     question: row.question,
+    scope: parseScope(row.scope),
+    /**
+     * 老轮次没有 `datasource_ids`（迁移补的默认值是 `'[]'`）：这时回落到 `datasource_id` 单值，
+     * 否则「用到的库」会在回放里凭空消失。解析失败也走同一条回落。
+     */
+    datasourceIds: legacyDatasourceIds(row),
     datasourceId: row.datasourceId,
     datasourceName: row.datasourceName,
     status: (row.status as TaskStatus) ?? "running",
@@ -319,6 +355,43 @@ function hydrate(row: typeof turns.$inferSelect): TurnRecord {
   };
 }
 
+/**
+ * 本轮用到的数据源 id 列表：**空数组 = 老数据**，回落到 `datasource_id` 单列。
+ *
+ * 注意不能写成 `parseJson(ids, fallback)`：`'[]'` 是合法 JSON，parse 成功就永远不会走
+ * fallback —— 老轮次会显示成「一个库都没用」。判断「空」要在解析**之后**做。
+ */
+function legacyDatasourceIds(row: typeof turns.$inferSelect): string[] {
+  const parsed = parseJson<string[]>(row.datasourceIds, []);
+  if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+  return row.datasourceId ? [row.datasourceId] : [];
+}
+
+/** 去掉空字段：`{ datasourceId: "", domain: "" }` 与「没有范围」是同一件事，不该在库里出现两种写法 */
+function normalizeScope(scope: TaskScope | null | undefined): TaskScope {
+  const out: TaskScope = {};
+  const dsId = scope?.datasourceId?.trim();
+  if (dsId) {
+    out.datasourceId = dsId;
+    const dsName = scope?.datasourceName?.trim();
+    if (dsName) out.datasourceName = dsName;
+  }
+  const domain = scope?.domain?.trim();
+  if (domain) out.domain = domain;
+  return out;
+}
+
+/** 空范围存空串：历史数据（迁移补的默认值）与「没有范围」都解析成 `{}` */
+function scopeJson(scope: TaskScope): string {
+  return Object.keys(scope).length === 0 ? "" : JSON.stringify(scope);
+}
+
+/** 读范围：容忍空串、坏 JSON、以及老库的 `{}` */
+function parseScope(raw: string): TaskScope {
+  const value = parseJson<TaskScope>(raw, {});
+  return normalizeScope(value && typeof value === "object" ? value : {});
+}
+
 function parseJson<T>(raw: string, fallback: T): T {
   if (!raw) return fallback;
   try {
@@ -328,7 +401,7 @@ function parseJson<T>(raw: string, fallback: T): T {
   }
 }
 
-export type { TaskEvidence, TaskInput, TaskOutcome, TaskPhase, TaskStatus, TaskStep, TraceItem };
+export type { TaskEvidence, TaskInput, TaskOutcome, TaskPhase, TaskScope, TaskStatus, TaskStep, TraceItem };
 
 /**
  * 从 `messages` 表重建旧会话的轮次（只读兼容，不写回 turns 表）。
@@ -370,6 +443,8 @@ async function legacyTurnsFromMessages(conversationId: string): Promise<TurnReco
       conversationId,
       seq: out.length + 1,
       question: pendingQuestion ?? "",
+      scope: {},
+      datasourceIds: typeof payload.datasourceId === "string" && payload.datasourceId ? [payload.datasourceId] : [],
       datasourceId: typeof payload.datasourceId === "string" ? payload.datasourceId : "",
       datasourceName: "",
       status: typeof payload.error === "string" && payload.error ? "error" : "success",

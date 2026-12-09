@@ -104,8 +104,7 @@ export async function runTask(params: RunTaskParams): Promise<RunTaskResult> {
       // 轮次 ID 一起下发：execute_sql 的台账据此按轮分组（资产面板）
       turnId: params.taskId,
       message: params.input.question,
-      datasourceId: params.input.datasourceId,
-      datasourceName: params.input.datasourceName,
+      scope: params.input.scope ?? null,
       history: params.history,
       structuredOutput: true,
       captureFullTrace: true,
@@ -118,6 +117,14 @@ export async function runTask(params: RunTaskParams): Promise<RunTaskResult> {
 
     const status: TaskStatus = run.aborted ? "aborted" : "success";
     const outcome = buildOutcome(folder, run.text, run.toolDetail);
+    /**
+     * 「本轮实际用到了哪些库」以 **execute_sql 的入参**为准（`run.executedDatasources`），
+     * 而不是 SQL 文本里认出来的表：后者只能推断「可能来自哪个库」，
+     * 前者是执行层真实连过的库，会话里显示来源必须用这个。
+     */
+    const sources = mergeDatasources(outcome.evidence?.datasources, run.executedDatasources);
+    if (outcome.evidence) outcome.evidence.datasources = sources;
+    else outcome.evidence = { tables: [], metrics: [], unmatchedTokens: [], datasources: sources };
 
     // 收尾：仍处于 running 的步骤 / 轨迹项（如被中断的调用）标成 error，避免前端永远转圈
     folder.settle();
@@ -332,3 +339,24 @@ function dedupe(list: string[]): string[] {
 
 /** 导出给测试：判定某个工具是否独立成行 */
 export { isStandalone, summarizeToolResult };
+
+/**
+ * 合并两份「用到的数据源」：执行层的事实（id）优先，名字能补上就补上。
+ *
+ * 两边的来源不同 —— 一个是 `execute_sql` 的入参，一个是工具返回里的表所属库 ——
+ * 但都描述同一件事，所以按 id 去重成一个列表，顺序以先出现者为准。
+ */
+function mergeDatasources(
+  fromTables: { id: string; name?: string }[] | undefined,
+  executed: { id: string }[],
+): { id: string; name?: string }[] {
+  const out: { id: string; name?: string }[] = [];
+  const seen = new Set<string>();
+  for (const d of [...(fromTables ?? []), ...executed]) {
+    if (!d.id || d.id === "workspace" || seen.has(d.id)) continue;
+    seen.add(d.id);
+    const known = (fromTables ?? []).find((x) => x.id === d.id)?.name;
+    out.push({ id: d.id, ...(known ? { name: known } : {}) });
+  }
+  return out;
+}

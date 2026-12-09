@@ -2,7 +2,11 @@
  * 会话内执行一轮（SSE）
  *
  *   POST /api/conversations/turn
- *   { conversationId?, question, datasourceId }
+ *   { conversationId?, question, scope? }        scope = { datasourceId?, domain? }
+ *
+ * **默认在全部可问范围内提问**：不传 `scope` 时，模型自己去挑表、挑库 ——
+ * 「执行落在哪个库」是模型每次调 `execute_sql` 时自己给的 `datasourceId`。
+ * `scope` 只是用户主动收窄时的**可选筛选**（知道要查哪个库 / 哪个域时才有）。
  *
  * 语义：**一次调用 = 会话里的一轮**。
  *   - 有 conversationId：在该会话里追加一轮，并带上之前的轮次作为上下文
@@ -19,7 +23,7 @@
  */
 import { NextRequest } from "next/server";
 import { requirePermission } from "@/server/auth";
-import { fail } from "@/server/http";
+import { ApiError, fail } from "@/server/http";
 import { db } from "@/server/db";
 import { datasources } from "@/server/db/schema";
 import { eq } from "drizzle-orm";
@@ -27,7 +31,7 @@ import { z } from "zod";
 import { streamTurn } from "@/server/agent/turn-runner";
 import { getPendingQuestion } from "@/server/agent/ask-user";
 import { getRunningTurn, type TurnStreamInfo } from "@/server/agent/turn-registry";
-import type { TaskInput } from "@/server/agent/run-stream";
+import type { TaskInput, TaskScope } from "@/server/agent/run-stream";
 import {
   createConversation,
   createTurn,
@@ -39,10 +43,18 @@ import {
 export const maxDuration = 300;
 export const dynamic = "force-dynamic";
 
+const scopeInput = z
+  .object({
+    datasourceId: z.string().trim().optional(),
+    domain: z.string().trim().optional(),
+  })
+  .nullish();
+
 const input = z.object({
   conversationId: z.string().nullish(),
   question: z.string().min(1, "请输入问题").max(2000),
-  datasourceId: z.string().min(1, "请选择数据源"),
+  /** 可选的范围筛选；省略 = 全部可问范围 */
+  scope: scopeInput,
 });
 
 export async function POST(req: NextRequest) {
@@ -55,8 +67,15 @@ export async function POST(req: NextRequest) {
   const parsed = input.safeParse(await req.json().catch(() => ({})));
   if (!parsed.success) return fail(400, parsed.error.issues[0]?.message ?? "参数不合法");
 
-  const [ds] = await db.select().from(datasources).where(eq(datasources.id, parsed.data.datasourceId)).limit(1);
-  if (!ds) return fail(404, "数据源不存在");
+  /**
+   * 范围（可选）：**不做「数据源必须有可问表」的拒绝**，只验证它存在。
+   *
+   * 为什么值得放宽：今天成立的「没有可问表就不许提问」，前提是「必须先选一个库」。
+   * 现在默认就是全部可问范围，把这一点卡死反而会让「库刚接入、还没扫描」时连问题都问不出去；
+   * 而且模型自己看 `list_datasources` 就能判断「这个库现在查不到东西」，
+   * 比在入口处把用户挡回去的体验更好。权限仍在执行层（`execute_sql`）硬拦。
+   */
+  const scope = await resolveScope(parsed.data.scope);
 
   // 会话：有则复用（校验归属），无则新建
   let conversationId = parsed.data.conversationId ?? null;
@@ -67,20 +86,18 @@ export async function POST(req: NextRequest) {
     const conv = await createConversation({
       userId: user.id,
       title: parsed.data.question.trim(),
-      datasourceId: ds.id,
+      scope,
     });
     conversationId = conv.id;
   }
 
   const taskInput: TaskInput = {
     question: parsed.data.question.trim(),
-    datasourceId: ds.id,
-    datasourceName: ds.name,
-    datasourceType: ds.type as TaskInput["datasourceType"],
+    ...(Object.keys(scope).length > 0 ? { scope } : {}),
   };
 
   const turn = await createTurn({ conversationId, userId: user.id, input: taskInput });
-  await touchConversation(conversationId, ds.id);
+  await touchConversation(conversationId);
 
   const history = await loadConversationHistory(conversationId, user.id);
 
@@ -143,4 +160,23 @@ export async function GET(req: NextRequest) {
       : null,
   };
   return Response.json(info);
+}
+
+/**
+ * 把前端传来的可选范围解析成 `TaskScope`。
+ *
+ * 只有两件事要做：**库必须存在**（否则让模型对着一个不存在的 id 检索，它只会白跑），
+ * **库名顺带补上**（提示词里写库名比写 id 好读，也免得模型为拿名字再调一次 list_datasources）。
+ */
+async function resolveScope(raw: z.infer<typeof scopeInput>): Promise<TaskScope> {
+  const scope: TaskScope = {};
+  const dsId = raw?.datasourceId?.trim();
+  if (dsId) {
+    const [ds] = await db.select().from(datasources).where(eq(datasources.id, dsId)).limit(1);
+    if (!ds) throw new ApiError(404, "数据源不存在");
+    scope.datasourceId = ds.id;
+    scope.datasourceName = ds.name;
+  }
+  if (raw?.domain?.trim()) scope.domain = raw.domain.trim();
+  return scope;
 }

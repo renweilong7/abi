@@ -87,6 +87,14 @@ const COLUMNS: { table: string; column: string; ddl: string }[] = [
   { table: "query_runs", column: "export_sql", ddl: "ALTER TABLE query_runs ADD COLUMN export_sql TEXT NOT NULL DEFAULT ''" },
   // 导出：是否可当明细导出（1 = purpose=export 且 SQL 不含 GROUP BY）
   { table: "query_runs", column: "export_ready", ddl: "ALTER TABLE query_runs ADD COLUMN export_ready INTEGER NOT NULL DEFAULT 0" },
+  // 提问时的**可选范围**（JSON TaskScope）：空串 = 全部可问范围。
+  // 老库补成 ''，读取侧一律按「全部可问范围」解释 —— 与老数据「用户当时选过一个库」相比更宽，
+  // 但老轮次已经跑完，这一列只影响回放展示里的「范围」一句，不会放宽任何已发生的权限判定。
+  { table: "turns", column: "scope", ddl: "ALTER TABLE turns ADD COLUMN scope TEXT NOT NULL DEFAULT ''" },
+  // 本轮**实际用到**的数据源（JSON id 数组）：老数据补 '[]'，读取侧回落到 datasource_id 单值。
+  { table: "turns", column: "datasource_ids", ddl: "ALTER TABLE turns ADD COLUMN datasource_ids TEXT NOT NULL DEFAULT '[]'" },
+  // 会话级可选范围：'{}' = 全部可问范围（老会话从不写这个字段，行为不变）。
+  { table: "conversations", column: "scope", ddl: "ALTER TABLE conversations ADD COLUMN scope TEXT NOT NULL DEFAULT '{}'" },
 ];
 
 /**

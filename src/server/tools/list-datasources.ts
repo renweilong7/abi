@@ -251,9 +251,21 @@ export async function listDatasources(
       return sum(b) - sum(a);
     });
 
-  // 状态正常、表多的排在前面：Agent 通常优先问主数据源
+  /**
+   * 排序：**有可问表的库在前**，其次状态正常、表多。
+   *
+   * 「有表可问」必须排在连接状态前面：现在默认没有预选库，模型看到的第一屏就是这张表。
+   * 一个连得上但一张表都问不了的库（典型：还没扫描 / 没授权）排在前面，
+   * 会把它引向一个注定查不到东西的库 —— 这正是「零可问表的库不出现」那条规则要防的事，
+   * 而管理员 + 空库这个例外仍然会出现（用来感知「库存在，只是还没有表」）。
+   */
   return {
-    datasources: out.sort((a, b) => Number(b.status === "ok") - Number(a.status === "ok") || b.accessibleTableCount - a.accessibleTableCount),
+    datasources: out.sort(
+      (a, b) =>
+        Number(b.askableTableCount > 0) - Number(a.askableTableCount > 0) ||
+        Number(b.status === "ok") - Number(a.status === "ok") ||
+        b.accessibleTableCount - a.accessibleTableCount,
+    ),
     domains: domainsOut,
     unclassifiedTableCount: unclassified,
   };

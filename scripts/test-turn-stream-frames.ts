@@ -69,7 +69,7 @@ await test("首轮：占位 id 先收帧，turn_start 之后换成真 id", () =>
     turnId: "turn_real",
     seq: 1,
     question: "q",
-    input: { question: "q", datasourceId: "d", datasourceName: "d", datasourceType: "clickhouse" },
+    input: { question: "q" },
     startedAt: 1234,
   });
   assert.equal(id, "turn_real");
@@ -97,7 +97,7 @@ await test("第 N 轮（会话里已有历史）：同样能贴上，不会落�
     turnId: "turn_second",
     seq: 2,
     question: "追问",
-    input: { question: "追问", datasourceId: "d", datasourceName: "d", datasourceType: "clickhouse" },
+    input: { question: "追问" },
     startedAt: 5000,
   });
   turns = patchTurn(turns, [id, cursor.previousId], (t) => ({ ...t, turnId: "turn_second" }));

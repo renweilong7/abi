@@ -34,7 +34,10 @@ export const askUserInput = z.object({
     .min(2)
     .max(6)
     .optional()
-    .describe("可选项（2~6 个）。只在答案确实是有限几个之一时给；开放性问题不要给，留空让用户自由回答"),
+    .describe(
+      "可选项（2~6 个）。只在答案确实是有限几个之一时给；开放性问题不要给，留空让用户自由回答。" +
+        "选项要能让用户**脱离上下文直接看懂**：问「用哪个库」时写库名，别只写 datasourceId",
+    ),
   allowCustom: z
     .boolean()
     .optional()

@@ -36,6 +36,11 @@ export type RunRow = {
   /** 产出这条结果的轮次（`turns.id`）；MCP / 评测等没有轮次概念时为空串 */
   turnId: string;
   datasourceId: string;
+  /**
+   * 数据源名字：只喂给「本轮实际用到了哪些库」的展示（`TaskEvidence.datasources`），
+   * **不落库**（`query_runs` 只有 id，名字按需 join）。
+   */
+  datasourceName?: string;
   label: string;
   inputSql: string;
   executedSql: string;

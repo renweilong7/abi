@@ -60,8 +60,7 @@ async function main() {
     const res = await runAgent({
       user,
       message: c.question,
-      datasourceId: ds.id,
-      datasourceName: ds.name,
+      scope: { datasourceId: ds.id, datasourceName: ds.name },
       structuredOutput: false,
       onEvent: (e) => {
         if (e.type === "tool_start") trace.push(e.tool);

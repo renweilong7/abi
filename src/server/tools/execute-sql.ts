@@ -208,10 +208,13 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
   let blockedColumns: string[] = [];
   let dialect: Dialect = "postgres";
   let driver: Driver | null = null;
+  /** 物理数据源名（台账观测用；workspace 模式为空） */
+  let datasourceName = "";
 
   if (!isWorkspace) {
     const [ds] = await db.select().from(datasources).where(eq(datasources.id, input.datasourceId)).limit(1);
     if (!ds) throw new ToolError(`数据源 ${input.datasourceId} 不存在`, "not_found", ["先用 list_datasources 确认 datasourceId"]);
+    datasourceName = ds.name;
     const resolved = await ctx.driver(input.datasourceId);
     driver = resolved.driver;
     dialect = resolved.dialect;
@@ -650,6 +653,7 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
       conversationId: ctx.conversationId ?? null,
       turnId: ctx.turnId ?? "",
       datasourceId: input.datasourceId,
+      datasourceName,
       label: input.label ?? "",
       inputSql: input.sql,
       executedSql: sql,

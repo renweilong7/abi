@@ -146,6 +146,23 @@ export function ConversationStream({
                   </div>
                 )}
 
+                {/*
+                  来源：**只在需要时显示**。
+                  默认全部可问范围时，用户会想知道「这次到底查了哪个库」——出现两个及以上库才说，
+                  一个库时代理会把它写进解释里，不必在界面上重复一行；一个都没查（纯聊天）也不显示。
+                */}
+                {(turn.outcome.evidence?.datasources?.length ?? 0) > 1 && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-slate-500">
+                    <Database className="h-3 w-3 shrink-0 text-slate-400" />
+                    <span>来源</span>
+                    {turn.outcome.evidence!.datasources!.map((d) => (
+                      <span key={d.id} className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-600">
+                        {d.name || d.id}
+                      </span>
+                    ))}
+                  </div>
+                )}
+
                 {/* 执行中的实时反馈：当前动作 + 秒表 + 最近轨迹 */}
                 {isLive && (
                   <LiveActivity
@@ -235,6 +252,9 @@ function processSummary(turn: TurnItem): string {
   if (search?.summary) parts.push(search.summary.split("：")[0]);
   const evidence = turn.outcome.evidence;
   if (evidence?.tables?.length) parts.push(`${evidence.tables.length} 张表`);
+  // 跨库是这个平台才有的能力，摘要行里要能看见：单库时不占位，免得每个轮次都挂一句废话
+  const dsCount = evidence?.datasources?.length ?? 0;
+  if (dsCount > 1) parts.push(`${dsCount} 个数据源`);
   // 导出是「数据离开平台」的动作：收起状态下也必须能看见发生过几次
   const exported = turn.outcome.exports?.length ?? 0;
   if (exported > 0) parts.push(`导出 ${exported} 个文件`);
@@ -274,8 +294,8 @@ export function EmptyState({ samples, onPick }: { samples: { q: string; tag: str
         </div>
         <h2 className="mt-3 text-[17px] font-semibold text-slate-900">开始一个新的会话</h2>
         <p className="mx-auto mt-1.5 max-w-md text-[13px] leading-relaxed text-slate-500">
-          Agent 会在治理资产里定位表与指标、核对口径与关联路径，在权限范围内执行查询。
-          同一个会话里可以接着追问。
+          不需要先选库：Agent 会在你的全部可问范围里，按业务域和问题内容定位表与指标、
+          核对口径与关联路径，并在权限范围内执行查询。同一个会话里可以接着追问。
         </p>
       </div>
       <div className="mt-6 space-y-2">

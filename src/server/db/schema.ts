@@ -551,6 +551,14 @@ export const conversations = sqliteTable(
     id: id(),
     userId: text("user_id").notNull(),
     title: text("title").notNull().default("新的问数"),
+    /**
+     * 会话级**可选范围**（JSON TaskScope："{}" = 全部可问范围）。
+     *
+     * 用户在第一条提问里显式收窄库或域时记在这里，追问沿用；
+     * 它不是「这个库的会话」——实际用到哪些库见 `evidence.datasources`。
+     */
+    scope: text("scope").notNull().default("{}"),
+    /** 【遗留】旧链路强制单库时的字段，已不再写入；保留只为老数据可读 */
     datasourceId: text("datasource_id"),
     /** 会话内已命中的上下文（表/指标），用于多轮追问 */
     context: text("context").notNull().default("{}"),
@@ -761,7 +769,18 @@ export const turns = sqliteTable(
     /** 会话内序号（从 1 递增），用于稳定排序 */
     seq: integer("seq").notNull().default(0),
     question: text("question").notNull(),
-    datasourceId: text("datasource_id").notNull(),
+    /** 用户显式收窄的范围（JSON TaskScope，空串 = 全部可问范围）；不是「执行落在哪个库」 */
+    scope: text("scope").notNull().default(""),
+    /**
+     * 本轮**实际用到**的数据源。
+     *
+     * 提问前没有库可选，所以这条信息只能在跑完之后才有：由 `execute_sql` 的入参收口
+     * （见 `TaskEvidence.datasources`），落库时顺带把主库写进 `datasource_id`，
+     * 让「最近问数」「会话列表」这类只看一列的地方仍然有东西可显示。
+     */
+    datasourceIds: text("datasource_ids").notNull().default("[]"),
+    /** 主数据源：`datasourceIds` 的第一个。只为兼容「一列显示一个库」的旧位置 */
+    datasourceId: text("datasource_id").notNull().default(""),
     datasourceName: text("datasource_name").notNull().default(""),
     /** running | success | error | aborted */
     status: text("status").notNull().default("running"),

@@ -16,13 +16,16 @@
  * 结果本身在对话流里：结论、表格预览、SQL、导出链接都在回答里，
  * 不再用一个「结果」标签把同一件事拆到第二处。
  * 窄屏（< xl）时右栏收成抽屉，避免把对话挤没。
+ *
+ * **提问前不选库**：默认在当前用户全部可问范围内提问，由 Agent 按业务域和问题内容定位数据。
+ * 顶栏只留一个**可选的范围筛选**（知道要查哪个库 / 哪个域时收窄），
+ * 以及一行只读的当前范围摘要；「这一轮实际查了哪个库」由每轮结束时的事实给出，见对话流。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Sparkles,
   Send,
   Square,
-  Database,
   MessageSquarePlus,
   MessageSquare,
   Trash2,
@@ -31,42 +34,68 @@ import {
   PanelRightOpen,
   X,
   ListTree,
+  Filter,
 } from "lucide-react";
 import Link from "next/link";
 import { cn } from "@/components/ui/cn";
-import { Select } from "@/components/ui/select";
+import { MultiSelect } from "@/components/ui/select";
 import { api, useToast } from "@/components/ui/toast";
 import { formatRelative } from "@/lib/utils";
 import { ConversationAssets } from "./conversation-assets";
 import { TracePanel } from "./trace-panel";
 import { ConversationStream, EmptyState } from "./conversation-stream";
 import { useConversationStream } from "./use-conversation-stream";
-import type { Conversation, TurnQuestion, TurnRecord } from "./chat-types";
+import type { Conversation, TaskScope, TurnQuestion, TurnRecord } from "./chat-types";
 
-type Source = { id: string; name: string; type: string; status: string; tables: number; accessible: boolean };
+/** 可选的范围来源：能问的表数量已经按授权算好（没有可问表的库不出现在筛选里） */
+type ScopeSource = { id: string; name: string; type: string; tables: number };
+type ScopeDomain = { key: string; name: string; tables: number };
 
 export function ChatWorkspace({
-  sources,
+  scopeSources,
+  scopeDomains,
+  askableTables,
   hasModel,
   canManageModel,
   samples,
   initialQuestion,
-  initialDatasourceId,
+  initialScope,
   initialConversationId,
 }: {
-  sources: Source[];
+  /** 范围筛选里可选的库（只含有可问表的库） */
+  scopeSources: ScopeSource[];
+  /** 范围筛选里可选的业务域 */
+  scopeDomains: ScopeDomain[];
+  /** 当前用户可问的表总数：0 表示问不出去，输入框直接禁用并说明原因 */
+  askableTables: number;
   hasModel: boolean;
   canManageModel: boolean;
   samples: { q: string; tag: string }[];
   initialQuestion: string;
-  initialDatasourceId: string;
+  /** URL 带入的初始范围（`?ds=` / `?domain=`，从数据源页「就这个库提问」进来时用） */
+  initialScope: TaskScope;
   initialConversationId?: string;
 }) {
   const toast = useToast();
   const { turns, conversationId, running, pendingQuestion, ask, answer, attach, loadConversation, reset, stop } =
     useConversationStream();
 
-  const [dsId, setDsId] = useState(initialDatasourceId);
+  /**
+   * 范围（可选）。空 = 全部可问范围。
+   *
+   * 这里只决定**检索默认在哪里**，不决定执行：执行落在哪个库由 Agent 每次调
+   * `execute_sql` 时自己指定，用户不需要在提问前先想清楚「查哪个库」。
+   */
+  const [scope, setScope] = useState<TaskScope>(initialScope);
+  const [scopeOpen, setScopeOpen] = useState(false);
+  /**
+   * 本会话创建时用的范围。
+   *
+   * 用户中途改了范围就**不能**继续在当前会话里追问：历史里的表可能已经不在新范围里，
+   * 模型会照着上一轮的表写 SQL 而范围又说「只看这个库」——两者打架，结论说不清依据。
+   * 与旧的「换库立刻清空会话」的区别：这里不丢上下文，只是下一条提问开新会话。
+   */
+  const [convScope, setConvScope] = useState<TaskScope>(initialScope);
   const [input, setInput] = useState("");
   const [list, setList] = useState<Conversation[]>([]);
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
@@ -94,8 +123,6 @@ export function ChatWorkspace({
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const autoRan = useRef(false);
 
-  const activeSource = sources.find((s) => s.id === dsId);
-
   /**
    * 资产清单的刷新信号：**已完成轮次数**。
    *
@@ -105,6 +132,16 @@ export function ChatWorkspace({
   const turnRefreshKey = turns.filter((t) => t.status !== "running").length;
   /** 右栏「资产」标签上的数量：只数有 runId 的（= 真正产出了结果集的轮次） */
   const assetCount = turns.filter((t) => Boolean(t.outcome?.dataset?.runId)).length;
+
+  const hasScope = Boolean(scope.datasourceId || scope.domain);
+  const scopeChanged =
+    (scope.datasourceId ?? "") !== (convScope.datasourceId ?? "") || (scope.domain ?? "") !== (convScope.domain ?? "");
+  /** 范围摘要：没有范围时说清「全部可问范围」——用户要能一眼看出自己在问多大的盘子 */
+  const scopeSummary = hasScope
+    ? [scope.datasourceName || scopeSources.find((s) => s.id === scope.datasourceId)?.name, scope.domain]
+        .filter(Boolean)
+        .join(" · ")
+    : null;
 
   /* ---------------------------------------------------------------- 数据 */
 
@@ -130,11 +167,13 @@ export function ChatWorkspace({
     async (id: string) => {
       if (running) return;
       try {
-        const detail = await api<{ id: string; title: string; datasourceId: string | null; turns: TurnRecord[] }>(
+        const detail = await api<{ id: string; title: string; scope: TaskScope; turns: TurnRecord[] }>(
           `/api/conversations?id=${id}`,
         );
         loadConversation(detail);
-        if (detail.datasourceId) setDsId(detail.datasourceId);
+        // 回放时顶栏显示这个会话当时的范围（不是「用过哪个库」）
+        setScope(detail.scope ?? {});
+        setConvScope(detail.scope ?? {});
         // 默认展示最后一轮的结果
         const last = detail.turns[detail.turns.length - 1];
         setActiveTurnId(last?.id ?? null);
@@ -168,12 +207,21 @@ export function ChatWorkspace({
         toast.push({ kind: "info", title: "请先回答上面的问题", description: "模型正在等你的回答，答完会自动继续" });
         return;
       }
-      if (!dsId) {
-        toast.push({ kind: "warning", title: "请先选择数据源" });
+      if (askableTables === 0) {
+        toast.push({
+          kind: "warning",
+          title: "当前账号没有任何可问的表",
+          description: "需要管理员先接入数据源并给你表授权，见「数据源」与「用户与权限」。",
+        });
         return;
       }
       setInput("");
-      const res = await ask({ question: text, datasourceId: dsId, conversationId });
+      const res = await ask({
+        question: text,
+        ...(hasScope ? { scope } : {}),
+        // 范围变了就不续用旧会话：历史里的表可能已经不在新范围里（见范围筛选里的提示）
+        conversationId: scopeChanged ? null : conversationId,
+      });
       // 新一轮的结果默认在右栏展示
       setActiveTurnId((prev) => (res.conversationId ? (lastTurnIdRef.current ?? prev) : prev));
       /**
@@ -188,7 +236,7 @@ export function ChatWorkspace({
         toast.push({ kind: "error", title: "本轮失败", description: "可在对话流里查看原因" });
       }
     },
-    [ask, conversationId, dsId, pendingQuestion, refreshList, running, toast],
+    [ask, askableTables, conversationId, hasScope, pendingQuestion, refreshList, running, scope, toast],
   );
 
   /**
@@ -242,6 +290,7 @@ export function ChatWorkspace({
   const newConversation = () => {
     reset();
     setActiveTurnId(null);
+    setConvScope(scope);
     setInput("");
     inputRef.current?.focus();
   };
@@ -259,11 +308,11 @@ export function ChatWorkspace({
 
   /* ---------------------------------------------------------------- 派生 */
 
+  const askDisabled = running || !hasModel || askableTables === 0;
   const activeTurn = turns.find((t) => t.turnId === activeTurnId) ?? turns[turns.length - 1] ?? null;
   /** 轨迹视图看的那一轮：显式选过就用它，否则跟随当前选中的轮次 */
   const traceTurn = turns.find((t) => t.turnId === traceTurnId) ?? activeTurn;
   const groups = useMemo(() => groupByDay(list), [list]);
-  const askDisabled = running || !hasModel || !activeSource?.accessible;
 
   return (
     <div className="-mx-4 -my-5 flex h-[calc(100vh-2.5rem)] flex-col sm:-mx-6 lg:-mx-7">
@@ -279,27 +328,86 @@ export function ChatWorkspace({
             </h1>
             <p className="truncate text-[11.5px] text-slate-500">
               {turns.length > 0 ? `${turns.length} 轮 · 追问会自动带上上文` : "描述想查什么，Agent 自主选表与校验口径"}
+              {" · "}
+              <span className={cn(hasScope && "font-medium text-brand-800")}>{scopeSummary ?? "全部可问范围"}</span>
             </p>
           </div>
         </div>
         <div className="flex items-center gap-2">
-          <div className="flex items-center gap-1.5">
-            <Database className="h-4 w-4 text-slate-400" />
-            <Select
-              width="w-[190px]"
-              value={dsId}
-              onChange={(v) => {
-                setDsId(v);
-                // 换数据源意味着上下文失效：新会话更安全
-                if (turns.length > 0) newConversation();
-              }}
-              options={sources.map((s) => ({
-                value: s.id,
-                label: `${s.name}${s.accessible ? "" : "（无授权）"}`,
-                hint: `${s.type.toUpperCase()} · ${s.tables} 张表`,
-              }))}
-              ariaLabel="选择数据源"
-            />
+          {/*
+            范围筛选是**可选**的：不展开时只有一个小按钮，不占据「必须先做一次选择」的位置。
+            展开后是多选（库 + 域），空选择 = 全部可问范围。
+          */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setScopeOpen((v) => !v)}
+              aria-expanded={scopeOpen}
+              aria-label="范围筛选"
+              title={hasScope ? `当前范围：${scopeSummary}（点击调整）` : "默认在全部可问范围内提问，点击可收窄"}
+              className={cn("btn-secondary btn-sm", hasScope && "border-brand-300 bg-brand-50/60 text-brand-900")}
+            >
+              <Filter className="h-3.5 w-3.5" />
+              {hasScope ? "已收窄范围" : "全部可问范围"}
+            </button>
+            {scopeOpen && (
+              <div className="absolute right-0 z-40 mt-1.5 w-[300px] rounded-xl border border-slate-200 bg-white p-3 shadow-pop animate-fade-in">
+                <p className="mb-2 text-[11.5px] leading-relaxed text-slate-500">
+                  默认在全部可问范围内提问，Agent 按业务域和问题内容自己定位数据。
+                  只有明确知道要查哪个库 / 哪个域时才收窄。
+                </p>
+                <label className="mb-1 block text-[11.5px] font-medium text-slate-600">数据源</label>
+                <MultiSelect
+                  value={scope.datasourceId ? [scope.datasourceId] : []}
+                  onChange={(v) => {
+                    const id = v[v.length - 1] ?? "";
+                    const src = scopeSources.find((x) => x.id === id);
+                    setScope((prev) => ({ ...prev, datasourceId: src?.id, datasourceName: src?.name }));
+                  }}
+                  options={scopeSources.map((s) => ({
+                    value: s.id,
+                    label: s.name,
+                    hint: `${s.type.toUpperCase()} · ${s.tables} 张可问表`,
+                  }))}
+                  placeholder="不限（全部可问的数据源）"
+                  ariaLabel="范围筛选：数据源"
+                />
+                <label className="mb-1 mt-2.5 block text-[11.5px] font-medium text-slate-600">业务域</label>
+                <MultiSelect
+                  value={scope.domain ? [scope.domain] : []}
+                  onChange={(v) => {
+                    const key = v[v.length - 1] ?? "";
+                    setScope((prev) => ({ ...prev, domain: key || undefined }));
+                  }}
+                  options={scopeDomains.map((d) => ({ value: d.key, label: d.name, hint: `${d.tables} 张可问表` }))}
+                  placeholder="不限（全部业务域）"
+                  ariaLabel="范围筛选：业务域"
+                />
+                <div className="mt-3 flex items-center justify-between">
+                  <button
+                    type="button"
+                    className="text-[12px] text-slate-500 hover:text-slate-800 disabled:opacity-40"
+                    onClick={() => setScope({})}
+                    disabled={!hasScope}
+                  >
+                    清空（回到全部）
+                  </button>
+                  <button type="button" className="btn-primary btn-sm" onClick={() => setScopeOpen(false)}>
+                    完成
+                  </button>
+                </div>
+                {/*
+                  范围换了、而当前会话已经跑过：提示下一条会开新会话。
+                  与旧的「换库立刻清空会话」不同：这里不会在用户没心理准备时丢掉上下文，
+                  但也不假装追问能跨范围（历史里用的表可能已经不在新范围里）。
+                */}
+                {turns.length > 0 && (
+                  <p className="mt-2 text-[11px] leading-relaxed text-amber-800">
+                    改动范围后，下一条提问会在新会话里开始（旧会话保留）。
+                  </p>
+                )}
+              </div>
+            )}
           </div>
           <button type="button" className="btn-secondary btn-sm" onClick={newConversation}>
             <MessageSquarePlus className="h-3.5 w-3.5" />
@@ -505,11 +613,11 @@ export function ChatWorkspace({
                   placeholder={
                     pendingQuestion
                       ? "回答上面的问题后按 Enter 发送"
-                      : activeSource?.accessible
-                        ? turns.length > 0
+                      : askableTables === 0
+                        ? "当前账号没有可问的表，需要先由管理员接入数据源并授权"
+                        : turns.length > 0
                           ? "接着追问，例如：那上个月呢"
-                          : "描述想查什么，例如：统计某张表近 30 天的记录数趋势"
-                        : "当前账号在此数据源上没有可访问的表"
+                          : "描述想查什么，例如：上月各品类退货率是多少"
                   }
                   className="max-h-40 min-h-[36px] flex-1 resize-none bg-transparent px-2 py-1.5 text-[13.5px] leading-relaxed outline-none placeholder:text-slate-400"
                   aria-label="输入问题"

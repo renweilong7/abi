@@ -344,9 +344,10 @@ export function FieldsConfig({
               </button>
             )}
             {canAsk && selTable && (
-              <Link href={`/ask?ds=${datasource.id}`} className="btn-primary">
+              // 带上 ds 只是把范围预填成这个库（可一键清空回到全部）；提问前不再强制选库
+              <Link href={`/chat?ds=${datasource.id}`} className="btn-primary">
                 <Sparkles className="h-4 w-4" />
-                用它问数
+                就用这个库问数
               </Link>
             )}
             <Link href={`/sources/${datasource.id}`} className="btn-secondary">
