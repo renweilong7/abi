@@ -24,7 +24,7 @@
       "id": "T01",
       "name": "search_assets · 业务概念召回",
       "why": "用户说「退货退款」时要先找到 fact_returns，而不是让模型猜表名。",
-      "call": { "tool": "search_assets", "args": { "query": "退货退款", "topK": 5 } },
+      "call": { "tool": "search_assets", "args": { "keywords": ["退货退款"], "topK": 5 } },
       "as": "admin",
       "expect": [
         { "kind": "topk_contains", "field": "tables[].name", "values": ["fact_returns"], "k": 5 }
@@ -33,8 +33,8 @@
     {
       "id": "T02",
       "name": "search_assets · 中文注释召回",
-      "why": "英文表名 + 中文注释，中文 query 也要命中 fact_orders。",
-      "call": { "tool": "search_assets", "args": { "query": "销售额 订单金额", "topK": 8 } },
+      "why": "英文表名 + 中文注释：中文关键词也要命中 fact_orders。注意这里必须传**两个关键词**，不是「销售额 订单金额」一个短语（工具不切词）。",
+      "call": { "tool": "search_assets", "args": { "keywords": ["销售额", "订单金额"], "topK": 8 } },
       "as": "admin",
       "expect": [
         { "kind": "topk_contains", "field": "tables[].name", "values": ["fact_orders"], "k": 8 }
@@ -44,7 +44,7 @@
       "id": "T03",
       "name": "search_assets · 指标召回",
       "why": "问「客单价」应该召回已认证指标 aov，而不只是一张表。",
-      "call": { "tool": "search_assets", "args": { "query": "客单价", "topK": 10 } },
+      "call": { "tool": "search_assets", "args": { "keywords": ["客单价"], "topK": 10 } },
       "as": "admin",
       "expect": [
         { "kind": "topk_contains", "field": "metrics[].key", "values": ["aov"], "k": 10 }
@@ -54,12 +54,61 @@
       "id": "T04",
       "name": "search_assets · 相关词不串味",
       "why": "「库存」要命中库存快照，而不是被「金额/销售额」这类高频词挤掉。",
-      "call": { "tool": "search_assets", "args": { "query": "库存余量", "topK": 5 } },
+      "call": { "tool": "search_assets", "args": { "keywords": ["库存余量"], "topK": 5 } },
       "as": "admin",
       "expect": [
         { "kind": "topk_contains", "field": "tables[].name", "values": ["fact_inventory_snapshot"], "k": 5 }
       ]
     },
+    {
+      "id": "T04b",
+      "name": "search_assets · 多关键词逐表说明命中了哪些词",
+      "why": "§9.2：一张表只命中「订单数」不等于同时覆盖「销售额」。matchedKeywords 必须是该表真实命中的词集合，且与 matchReasons 一致，否则模型会把部分命中当成全覆盖。",
+      "call": { "tool": "search_assets", "args": { "keywords": ["销售额", "订单数", "客单价"], "topK": 10 } },
+      "as": "admin",
+      "expect": [
+        { "kind": "topk_contains", "field": "metrics[].key", "values": ["aov", "gmv"], "k": 10 },
+        { "kind": "every_where", "field": "tables[]", "where": ["rawScore", "gt0"], "minCount": 0 },
+        { "kind": "arrays_equal", "a": "unmatchedTokens", "b": "keywordMatches[status=unmatched].keyword" }
+      ]
+    },
+    {
+      "id": "T04c",
+      "name": "search_assets · 未命中要如实报出（不得硬给候选）",
+      "why": "§9.7：库里没有的词条必须 status=unmatched，且不能因为表已认证就把表塞进候选。unmatchedTokens 与 keywordMatches 必须同一口径（§9.8）。",
+      "call": { "tool": "search_assets", "args": { "keywords": ["复购率"], "topK": 10 } },
+      "as": "admin",
+      "expect": [
+        { "kind": "value", "path": "keywordMatches[0].status", "eq": "unmatched" },
+        { "kind": "value", "path": "tables.length", "eq": 0 },
+        { "kind": "value", "path": "unmatchedTokens.length", "eq": 1 },
+        { "kind": "value", "path": "unmatchedTokens[0]", "eq": "复购率" },
+        { "kind": "arrays_equal", "a": "unmatchedTokens", "b": "keywordMatches[].keyword" }
+      ]
+    },
+    {
+      "id": "T04d",
+      "name": "search_assets · 域过滤是范围而不是加分",
+      "why": "§9.5/§9.6：传 domains 后域外表不得出现，scope.includesUnclassified 必须为 false，且 scope.domains 如实回带所选域。",
+      "call": { "tool": "search_assets", "args": { "keywords": ["销售额", "品类"], "domains": ["trade"], "topK": 20 } },
+      "as": "admin",
+      "expect": [
+        { "kind": "value", "path": "scope.includesUnclassified", "eq": false },
+        { "kind": "length", "field": "scope.domains[]", "eq": 1 },
+        { "kind": "not_contains", "field": "tables[].name", "values": ["dim_customer", "dim_region"] }
+      ]
+    },
+    {
+      "id": "T04e",
+      "name": "search_assets · 越权与未知输入不泄露资产名",
+      "why": "§9.16：未知域必须报 invalid_input，且错误信息里不能出现表名（否则等于给了一个探测资产存在性的接口）。",
+      "call": { "tool": "search_assets", "args": { "keywords": ["销售额"], "domains": ["no_such_domain"] } },
+      "as": "admin",
+      "expect": [
+        { "kind": "error", "code": "invalid_input", "mustNotContain": ["fact_", "dim_", "v_order"] }
+      ]
+    },
+
     {
       "id": "T05",
       "name": "browse_catalog · 冷启动全景",

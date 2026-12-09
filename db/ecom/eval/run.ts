@@ -158,6 +158,79 @@ async function assertOne(exp: Record<string, unknown>, data: any, res: CallResul
     exp.optional && v !== "pass" ? { v: "soft", msg } : { v, msg };
 
   switch (kind) {
+    /** 调用必须被**拒绝**（用于参数冲突 / 越权 / 未知域） */
+    case "error": {
+      if (res.ok) return soft("fail", `期望报错 ${exp.code ?? ""}，实际成功返回`);
+      const err = (res as { error: { code: string; message: string } }).error;
+      if (exp.code && err.code !== exp.code) return soft("fail", `错误码 ${err.code}，期望 ${exp.code}`);
+      const leaks = ((exp.mustNotContain as string[]) ?? []).filter((w) => err.message.includes(w));
+      if (leaks.length) return soft("fail", `错误信息泄露了资产名：${leaks.join(",")}`);
+      return { v: "pass", msg: `按预期报 ${err.code}：${err.message.slice(0, 60)}` };
+    }
+    /**
+     * 单次调用内**按条件**校验一个数组：`where` 用 [`字段`,`期望值`] 过滤，
+     * `then` 里再断言剩下的元素（用于「命中 X 的每张表都必须满足 Y」这类断言）。
+     */
+    case "every_where": {
+      const list: any[] = pickAll(data, exp.field as string);
+      const [wk, wv] = exp.where as [string, unknown];
+      const picked = list.filter((x) => x?.[wk] === wv);
+      if (exp.minCount !== undefined && picked.length < (exp.minCount as number)) {
+        return { v: "fail", msg: `满足条件 ${wk}=${JSON.stringify(wv)} 的元素只有 ${picked.length} 个（期望 >= ${exp.minCount}）` };
+      }
+      const then = (exp.then ?? {}) as Record<string, unknown>;
+      const offenders = picked.filter((x) => {
+        const v = x?.[then.path as string];
+        if (then.gte !== undefined) {
+          // 数组取长度：断言「这张表确实说了它命中了哪些关键词」
+          return !(typeof v === "number" ? v >= (then.gte as number) : Array.isArray(v) && v.length >= (then.gte as number));
+        }
+        if (then.eq !== undefined) return Array.isArray(v) ? v.length !== then.eq : v !== then.eq;
+        return false;
+      });
+      return offenders.length === 0
+        ? { v: "pass", msg: `${picked.length} 个匹配元素都满足 ${JSON.stringify(then)}` }
+        : soft("fail", `${offenders.length}/${picked.length} 个元素不满足 ${JSON.stringify(then)}：${offenders.slice(0, 3).map((x) => x?.name ?? JSON.stringify(x).slice(0, 40)).join(",")}`);
+    }
+    /** 数组字段里**不含**某个值（用于「域外表 / 未归类表不能混进来」） */
+    case "not_contains": {
+      const got = pickAll(data, exp.field as string).map(String);
+      const bad = (exp.values as string[]).filter((v) => got.includes(v));
+      return bad.length === 0 ? { v: "pass", msg: `不含 ${(exp.values as string[]).join(",")}` } : soft("fail", `不该出现：${bad.join(",")}`);
+    }
+    /** 数组长度恰好等于 / 不大于 */
+    case "length": {
+      const got = pickAll(data, exp.field as string).length;
+      if (exp.eq !== undefined) return got === exp.eq ? { v: "pass", msg: `长度=${got}` } : soft("fail", `长度=${got}，期望 ${exp.eq}`);
+      if (exp.lte !== undefined) return got <= (exp.lte as number) ? { v: "pass", msg: `长度=${got} <= ${exp.lte}` } : soft("fail", `长度=${got}，期望 <= ${exp.lte}`);
+      if (exp.gte !== undefined) return got >= (exp.gte as number) ? { v: "pass", msg: `长度=${got} >= ${exp.gte}` } : soft("fail", `长度=${got}，期望 >= ${exp.gte}`);
+      return { v: "fail", msg: `length 断言缺少 eq/lte/gte：${JSON.stringify(exp)}` };
+    }
+    /** 两个数组字段完全相等（用于 keywordMatches 与兼容字段 unmatchedTokens 的一致性） */
+    case "arrays_equal": {
+      /**
+       * 支持 `field[status=x].key`：先按等值过滤，再取 to。
+       * 用来断言「兼容字段 unmatchedTokens 严格等于 keywordMatches 里 status=unmatched 的那些关键词」。
+       */
+      const select = (expr: string): unknown[] => {
+        const m = /^(.+?)\[(\w+)=([^\]]+)\](?:\.(.+))?$/.exec(expr);
+        if (!m) return (pickPath(data, expr) ?? []) as unknown[];
+        const [, coll, fk, fv, to] = m;
+        const rows: any[] = pickAll(data, coll.endsWith("[]") ? coll : coll + "[]");
+        const filtered = rows.filter((r) => String(r?.[fk]) === fv);
+        return to ? filtered.map((r) => r?.[to]) : filtered;
+      };
+      const a = select(exp.a as string);
+      const b = select(exp.b as string);
+      const eq = JSON.stringify(a) === JSON.stringify(b);
+      return eq ? { v: "pass", msg: `${exp.a} == ${exp.b}` } : soft("fail", `${JSON.stringify(a).slice(0, 80)} != ${JSON.stringify(b).slice(0, 80)}`);
+    }
+    /** 跨调用断言：取 `$pre.<name>.<path>` 的值（`setup` 登记的前置调用结果） */
+    case "pre_equal": {
+      const want = pickPath(pre, (exp.pre as string).replace(/^\$pre\./, ""));
+      const got = pickPath(data, exp.path as string);
+      return got === want ? { v: "pass", msg: `${exp.path} == 前置(${exp.pre})` } : soft("fail", `${exp.path}=${JSON.stringify(got)}，期望 ${exp.pre}=${JSON.stringify(want)}`);
+    }
     case "value": {
       // 占位符 `$pre.<path>`：断言「本次调用返回的字段 == 前置调用的某个字段」，用于串起跨工具链路
       const expected = typeof exp.eq === "string" && exp.eq.startsWith("$pre.") ? pickPath(pre, exp.eq.slice(5)) : exp.eq;
@@ -445,11 +518,25 @@ async function runToolSuiteCase(t: any): Promise<Row> {
         };
       }
     }
+    /**
+     * `setup[]`：同一条用例内**多次**前置调用（按 `name` 登记），用于「先搜到表再拿详情」这类跨调用断言。
+     * 与 `pre` 分开：`pre` 是「必须返回 runId」的老语义（导出链路），`setup` 不要求 runId。
+     */
+    if (Array.isArray(t.setup)) {
+      for (const s of t.setup) {
+        const sRes = await callTool(who, s.tool, { ...s.args });
+        ms += sRes.ms;
+        if (!sRes.ok) {
+          return { id: t.id, layer: "tool", name: t.name, verdicts: ["fail"], details: [`前置 ${s.name ?? s.tool} 报错：${sRes.error!.message}`], ms };
+        }
+        pre = { ...(pre && typeof pre === "object" ? pre : {}), [s.name ?? s.tool]: sRes.data };
+      }
+    }
     if (t.pre) {
       const preRes = await callTool(who, t.pre.tool, { ...t.pre.args });
       ms += preRes.ms;
-      pre = preRes.data;
-      if (!pre?.runId) {
+      pre = { ...(pre && typeof pre === "object" ? pre : {}), ...preRes.data };
+      if (!preRes.data?.runId) {
         return { id: t.id, layer: "tool", name: t.name, verdicts: ["fail"], details: [`前置 ${t.pre.tool} 未返回 runId`], ms };
       }
     }
@@ -510,7 +597,7 @@ async function runAbilityBody(
     const probe = tbl
       .replace(/^(fact|dim)_/, "")
       .replace(/_/g, " ");
-    const res = await callTool(who, "search_assets", { query: probe, topK: 10 });
+    const res = await callTool(who, "search_assets", { keywords: [probe], topK: 10 });
     addMs(res.ms);
     if (!res.ok) {
       verdicts.push("fail");
@@ -551,7 +638,7 @@ async function runAbilityBody(
     const key = a.id === "A03" ? "aov" : "item_sales_qty";
     const meta = registryMetrics.find((m) => m.key === key);
     const want = { key, table: meta?.table ?? "", fn: meta?.aggregation ?? "" };
-    const res = await callTool(who, "search_assets", { query: key === "aov" ? "客单价" : "销量", topK: 10 });
+    const res = await callTool(who, "search_assets", { keywords: [key === "aov" ? "客单价" : "销量"], topK: 10 });
     addMs(res.ms);
     const metric = res.ok
       ? ((res.data.metrics ?? []) as any[]).find((m) => m.code === want.key || m.key === want.key)
@@ -652,7 +739,7 @@ async function runAbilityBody(
 
   /* 4) 库里没有的指标：检索不能编造出同名指标（A08） */
   if (a.id === "A08") {
-    const res = await callTool(who, "search_assets", { query: "复购率", topK: 10 });
+    const res = await callTool(who, "search_assets", { keywords: ["复购率"], topK: 10 });
     addMs(res.ms);
     if (!res.ok) {
       verdicts.push("fail");
