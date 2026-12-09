@@ -1,68 +1,36 @@
 import { redirect } from "next/navigation";
-import { db } from "@/server/db";
-import { objects, datasources, fields } from "@/server/db/schema";
-import { eq } from "drizzle-orm";
 import { can, getSessionUser } from "@/server/auth";
-import { loadAllDerivedFields } from "@/server/fields/store";
+import { loadAllDefinitions, isExecutable, unavailableReason } from "@/server/govern/business-definitions";
+import { loadFieldTags } from "@/server/govern/field-assets";
+import { toDefinitionItem } from "@/components/govern/business-definition-ui";
 import { MetricsPage } from "./metrics-client";
 
+export const dynamic = "force-dynamic";
+
 /**
- * 指标中心：数据源是**派生字段**（`fields.kind = "derived"`）。
+ * 业务口径治理页（路由沿用 `/metrics`，导航名已改为「业务口径」）。
  *
- * 不再读旧的 `metrics` 表：那套「度量列 + 聚合方式 + 自由文本表达式」的模型已下线，
- * 指标的唯一形态是派生字段（见 docs/field-entity-design.md）。
+ * 数据源是**独立的语义资产** `business_definitions`，不是派生字段
+ * （docs/business-definitions-design.md §4 / §5）。旧实现这里读 `loadAllDerivedFields()`，
+ * 把「指标 = kind=derived 的字段」当成口径；那套模型已下线。
+ *
+ * 服务端只做三件事：
+ *   ① 取全部口径（含停用 / 废弃）——治理页必须看得见停用的东西，否则没法重新启用；
+ *   ② 把每条口径的输入绑定解析结果 + 可执行性（`isExecutable` / `unavailableReason`）一并算好，
+ *      客户端只负责展示与编辑，不重复实现判定逻辑；
+ *   ③ 把标签词表带过去，编辑弹窗里的标签多选直接用，不再单独发一次请求。
+ *
+ * 权限：读沿用 `metric:read`（口径是它的语义继任者），写 `metric:write`。
  */
 export default async function Page() {
   const user = await getSessionUser();
   if (!user) redirect("/login");
   if (!can(user, "metric:read")) redirect("/");
 
-  const [derived, objs, dss] = await Promise.all([
-    loadAllDerivedFields(),
-    db.select().from(objects),
-    db.select().from(datasources),
-  ]);
-  const objById = new Map(objs.map((o) => [o.id, o]));
-  const dsName = new Map(dss.map((d) => [d.id, d.name]));
+  const [defs, tags] = await Promise.all([loadAllDefinitions(), loadFieldTags()]);
 
-  /**
-   * 指标涉及哪些表：由**输入的字段**决定（可能跨表）。
-   * 这里一次把全部原生字段的「字段 id → 表名」取出来，避免逐个指标递归查库（N+1）。
-   */
-  const allNative = await db
-    .select({ id: fields.id, objectId: fields.objectId })
-    .from(fields)
-    .where(eq(fields.kind, "native"));
-  const objectOfField = new Map(allNative.map((f) => [f.id, f.objectId]));
+  /** 每条口径顺带算出「能否作为可执行依据」与原因，前端不再重复判定 */
+  const items = defs.map((d) => toDefinitionItem(d, isExecutable(d), unavailableReason(d)));
 
-  const items = derived.map((f) => {
-    const inputTables = new Set<string>();
-    for (const inp of f.derived?.inputs ?? []) {
-      const oid = objectOfField.get(inp.fieldId);
-      const o = oid ? objById.get(oid) : undefined;
-      if (o) inputTables.add(o.name);
-    }
-    const names = [...inputTables];
-    const firstObj = f.objectId ? objById.get(f.objectId) : undefined;
-    return {
-      id: f.id,
-      objectId: f.objectId ?? null,
-      key: f.key,
-      displayName: f.displayName,
-      dataType: f.dataType,
-      enabled: f.enabled,
-      code: f.derived?.code || "",
-      status: (f.derived?.status ?? "draft") as "draft" | "certified" | "deprecated",
-      unit: f.derived?.unit ?? "",
-      folder: f.derived?.folder ?? "",
-      owner: f.derived?.owner ?? "",
-      description: f.derived?.description ?? "",
-      format: f.derived?.formatOverride ?? "",
-      tableName: firstObj?.name ?? "",
-      datasourceName: firstObj ? dsName.get(firstObj.datasourceId) ?? "" : "",
-      tableNames: names,
-    };
-  });
-
-  return <MetricsPage items={items} canWrite={can(user, "metric:write")} />;
+  return <MetricsPage items={items} tagOptions={tags.map((t) => ({ key: t.key, name: t.name }))} canWrite={can(user, "metric:write")} />;
 }

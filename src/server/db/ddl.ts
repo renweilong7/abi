@@ -134,18 +134,38 @@ export const DDL: string[] = [
     synced_comment TEXT NOT NULL DEFAULT ''
   )`,
   `CREATE INDEX IF NOT EXISTS native_fields_name_idx ON native_fields(name)`,
-  `CREATE TABLE IF NOT EXISTS derived_fields (
-    field_id TEXT PRIMARY KEY,
-    inputs TEXT NOT NULL DEFAULT '[]',
-    formula TEXT NOT NULL DEFAULT '{}',
-    description TEXT NOT NULL DEFAULT '',
-    format_override TEXT NOT NULL DEFAULT '',
-    unit TEXT NOT NULL DEFAULT '',
-    code TEXT NOT NULL DEFAULT '',
-    folder TEXT NOT NULL DEFAULT '',
+  /**
+   * 业务口径（docs/business-definitions-design.md §4）
+   *
+   * 与 `derived_fields`（已删除）的根本区别：这里**没有公式、没有归属表**。
+   * 定义是一段给人 / 给模型读的文本，输入绑定只是「定义里的变量 → 原生字段」的映射。
+   */
+  `CREATE TABLE IF NOT EXISTS business_definitions (
+    id TEXT PRIMARY KEY,
+    key TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    definition TEXT NOT NULL DEFAULT '',
+    aliases TEXT NOT NULL DEFAULT '[]',
+    keywords TEXT NOT NULL DEFAULT '[]',
+    tags TEXT NOT NULL DEFAULT '[]',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'draft',
+    version TEXT NOT NULL DEFAULT '',
+    effective_from INTEGER NOT NULL DEFAULT 0,
     owner TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT 'draft'
+    review_needed INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch())
   )`,
+  `CREATE INDEX IF NOT EXISTS business_definitions_enabled_idx ON business_definitions(enabled)`,
+  `CREATE TABLE IF NOT EXISTS business_definition_inputs (
+    id TEXT PRIMARY KEY,
+    definition_id TEXT NOT NULL,
+    alias TEXT NOT NULL,
+    field_id TEXT NOT NULL,
+    position INTEGER NOT NULL DEFAULT 0
+  )`,
+  `CREATE INDEX IF NOT EXISTS bdi_definition_idx ON business_definition_inputs(definition_id)`,
+  `CREATE INDEX IF NOT EXISTS bdi_field_idx ON business_definition_inputs(field_id)`,
   `CREATE TABLE IF NOT EXISTS semantic_relations (
     id TEXT PRIMARY KEY,
     left_datasource_id TEXT NOT NULL,

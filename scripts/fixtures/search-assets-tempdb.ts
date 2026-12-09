@@ -1,8 +1,9 @@
 /**
  * search_assets 检索夹具（临时 SQLite 库）
  *
- * 为什么需要它：真实 `data/abi.db` 里**一个派生字段（指标）都没有**，
- * §6.3 的「指标自有分数 / 依赖表 / 域外依赖 / datasourceIds 硬过滤」整条路径无从验证。
+ * 为什么需要它：真实 `data/abi.db` 里**一条业务口径都没有**，
+ * docs/business-definitions-design.md §3 的「口径自有分数 / 输入绑定 / 按输入表判定域 /
+ * datasourceIds 硬过滤 / 越权整条不下发」整条路径无从验证。
  * 而 `db/ecom/eval` 需要 PG 业务库，链路太重。
  *
  * 所以这里把一份最小数据集写成脚本文本，由 `scripts/test-tools.ts` 落盘到临时目录，
@@ -15,12 +16,13 @@
  *   表      fact_orders（trade，显式）/ vpp_long_positions（继承 ds_vpp 默认域 vpp）
  *           fact_fee（trade）/ legacy_sales（未归类）/ stale_orders（未归类）
  *           old_price（显式指向**停用域** → 必须按未归类处理）
- *   指标    refund_amount（依赖 fact_returns，跨域，用于「域外依赖」）
- *           gmv（依赖 fact_orders，单域）
- *           fee_avg（依赖 fact_fee，**挂靠**在 fact_orders 上 → 验证「不用挂靠表决定域」）
- *           cross_ds（依赖 fact_orders + vpp_long_positions，跨数据源 → 验证 datasourceIds 硬过滤）
+ *   口径    GMV（输入 fact_orders.order_amt）
+ *           退款金额（输入 fact_returns.return_amt，用于「按域过滤」）
+ *           费用均值（输入 fact_fee.fee_amt → 验证「域由输入表决定」）
+ *           跨库指标（输入 fact_orders + vpp_long_positions → 验证跨库绑定与 datasourceIds 硬过滤）
+ *           失效口径（绑定一个不存在的字段 → 验证「失效绑定整条不下发但计数可见」）
  *   授权    分析师**只**被授权 fact_orders + fact_returns：
- *           指标若依赖它看不到的表，必须整条不返回（§4.1 / §6.3）
+ *           口径若输入了它看不到的表，必须整条不返回（§3 / §7 场景 3）
  *
  * 断言对应实施方案 §9 的第 4/6/7/8/10/11/12/16 条等条目，编号见每段注释。
  */
@@ -71,22 +73,34 @@ const COLS = [
   ["obj_vpp", "electricity", "持仓电量", "持仓", "中长期持仓", "", []],
   ["obj_vpp", "position_ratio", "持仓比例", "", "", "", []],
 ];
-/** 指标：key/displayName/inputs/description/status/挂靠 objectId */
-const DERIVED = [
-  ["gmv", "GMV", [{ alias: "a", fieldId: "fld_obj_orders_order_amt" }], "商品交易总额", "certified", "obj_orders"],
-  ["refund_amount", "退款金额", [{ alias: "r", fieldId: "fld_obj_returns_return_amt" }], "退货金额合计", "certified", "obj_returns"],
+/**
+ * 业务口径：key / name / inputs / definition / status / 标签
+ *
+ * 与旧的「指标（派生字段）」相比少了两样东西：**公式**和**挂靠表**。
+ * 口径不归属表，所以「这条口径属于哪个域」完全由它的输入绑定决定——
+ * 这正是 §3 / §9.11 要验证的：不能靠一个虚构的归属表把口径带进错误的域。
+ */
+const DEFINITIONS = [
+  ["gmv", "GMV", [{ alias: "a", fieldId: "fld_obj_orders_order_amt" }], "商品交易总额 = 订单金额合计", "certified", []],
+  ["refund_amount", "退款金额", [{ alias: "r", fieldId: "fld_obj_returns_return_amt" }], "退货金额合计", "certified", []],
   /*
-   * 「不用挂靠表决定指标域」的正反两向验证（§6.3 / §9.11）：
-   *   - 挂靠 fact_orders（trade 域），**真实依赖**是 fact_fee（fin 域）
-   *   - domains=[trade]：挂靠表在域内但依赖表全在域外 → **不返回**
-   *   - domains=[fin]  ：挂靠表在域外但依赖表在域内 → **返回**
+   * 域由**输入绑定**决定（§9.11）：
+   *   - 输入在 fact_fee（fin 域）
+   *   - domains=[trade]：没有输入表落在 trade → **不返回**
+   *   - domains=[fin]  ：输入表在域内 → **返回**
    */
-  ["fee_avg", "费用均值", [{ alias: "f", fieldId: "fld_obj_fee_fee_amt" }], "费用均值口径", "certified", "obj_orders"],
-  // 跨数据源指标：依赖一张交易表 + 一张储能表
+  ["fee_avg", "费用均值", [{ alias: "f", fieldId: "fld_obj_fee_fee_amt" }], "费用均值口径", "certified", []],
+  // 跨数据源口径：一张交易表 + 一张储能表
   ["cross_ds", "跨库指标", [
     { alias: "a", fieldId: "fld_obj_orders_order_amt" },
     { alias: "e", fieldId: "fld_obj_vpp_electricity" },
-  ], "跨库计算", "certified", null],
+  ], "跨库计算", "certified", []],
+  /*
+   * 失效绑定（§9 / 阶段 B 验收）：绑定指向一个不存在的字段。
+   * 这条口径**不得下发**——否则 Agent 会拿一个解析不到的数据来源去写 SQL。
+   * 它必须体现在 keywordMatches.withheldDefinitionCount 上，而不是消失得无声无息。
+   */
+  ["broken_bind", "失效口径", [{ alias: "x", fieldId: "fld_does_not_exist" }], "输入字段已被删除的口径", "certified", []],
 ];
 
 async function main() {
@@ -121,13 +135,18 @@ async function main() {
   await ins("SELECT 1");
   await ins("UPDATE fields SET tags = ? WHERE id = ?", [JSON.stringify(["tag:settle"]), "fld_obj_fee_fee_amt"]);
 
-  for (const [key, display, inputs, desc, status, anchor] of DERIVED) {
-    const fid = "fld_m_" + key;
-    await ins("INSERT INTO fields (id,object_id,key,kind,display_name,comment,enabled) VALUES (?,?,?,'derived',?,'',1)", [fid, anchor, key, display]);
+  for (const [key, name, inputs, def, status, tags] of DEFINITIONS) {
+    const id = "bd_" + key;
     await ins(
-      "INSERT INTO derived_fields (field_id,inputs,description,code,status) VALUES (?,?,?,?,?)",
-      [fid, JSON.stringify(inputs), desc, key, status],
+      "INSERT INTO business_definitions (id,key,name,definition,aliases,keywords,tags,enabled,status) VALUES (?,?,?,?,'[]','[]',?,1,?)",
+      [id, key, name, def, JSON.stringify(tags), status],
     );
+    for (let i = 0; i < inputs.length; i++) {
+      await ins(
+        "INSERT INTO business_definition_inputs (id,definition_id,alias,field_id,position) VALUES (?,?,?,?,?)",
+        ["bdi_" + key + "_" + i, id, inputs[i].alias, inputs[i].fieldId, i],
+      );
+    }
   }
 
   await ins("INSERT INTO users (id,email,name,password_hash,is_admin) VALUES (?,?,?,?,1)", ["u_admin", "a@x", "管理员", "x"]);
@@ -171,54 +190,58 @@ async function main() {
   if (!names(all).includes("legacy_sales")) fail("省略 domains 时未归类表 legacy_sales 必须能被召回：" + names(all));
   if (names(all).includes("stale_orders")) fail("objects.enabled=0 的表不该被召回");
 
-  /* ---- §6.3 指标：自有分数、不与表分混排、requiredTables ---- */
+  /* ---- 业务口径：自有分数、不与表分混排、输入绑定完整可见 ---- */
+  const names_of = (d) => d.businessDefinitions.map((x) => x.name);
   const gmv = await search(adminCtx, { keywords: ["GMV"] });
-  eq(gmv.metrics.map((m) => m.key), ["gmv"], "应召回 GMV 指标");
-  const g = gmv.metrics[0];
-  eq(g.requiredTables.map((t) => t.tableName), ["fact_orders"], "GMV 的依赖表应是 fact_orders");
-  eq(g.scopeStatus, "in_scope", "依赖表都在范围内");
-  if (typeof g.rawScore !== "number" || g.rawScore <= 0) fail("指标必须有正的 rawScore");
-  // 指标分不转移给依赖表：只有指标词命中时，表候选列表可以为空
-  eq(names(gmv), [], "只命中指标时 tables[] 允许为空（指标分不抬升 fact_orders）");
-  eq(gmv.keywordMatches[0].matchedMetricCount, 1, "keywordMatches 应把指标命中计入 matchedMetricCount");
+  eq(names_of(gmv), ["GMV"], "应召回 GMV 口径");
+  const g = gmv.businessDefinitions[0];
+  eq(g.inputs.map((i) => i.tableName), ["fact_orders"], "GMV 的输入表应是 fact_orders");
+  eq(g.inputs.map((i) => i.fieldName), ["order_amt"], "输入必须解析成真实列名，而不是字段 id");
+  eq(g.inputs[0].datasourceName, "交易库", "输入必须带数据源名（写 SQL 时要落到正确的库）");
+  if (typeof g.rawScore !== "number" || g.rawScore <= 0) fail("口径必须有正的 rawScore");
+  // 口径分不转移给输入表：只有口径词命中时，表候选可以为空
+  eq(names(gmv), [], "只命中口径时 tables[] 允许为空（口径分不抬升 fact_orders）");
+  eq(gmv.keywordMatches[0].matchedDefinitionCount, 1, "keywordMatches 应把口径命中计入 matchedDefinitionCount");
+  eq(gmv.keywordMatches[0].withheldDefinitionCount, 0, "GMV 的输入可见，不应有 withheld");
   eq(gmv.unmatchedTokens, [], "命中的关键词不能算未命中");
+  // 定义正文可召回（§3「定义文本的词项匹配」）
+  const byText = await search(adminCtx, { keywords: ["商品交易总额"] });
+  eq(names_of(byText), ["GMV"], "定义正文里的词也应能召回到口径");
 
-  /* ---- §9.10 指定域内命中跨域指标 → 返回并标记域外依赖；域外表不进 tables ---- */
+  /* ---- §9.11 域由输入绑定决定，不靠任何归属表 ---- */
   const refund = await search(adminCtx, { keywords: ["退款金额"], domains: ["trade"] });
-  // 「退款金额」只出现在指标与字段中文名上，**没有**出现在任何表级词条 —— 这正是 §6.3 要的场景：
-  // 只命中指标时 tables[] 可以为空，由 requiredTables 告诉 Agent 该去读哪张表。
-  eq(names(refund), [], "只命中指标时不应把依赖表伪装成关键词召回的候选");
-  eq(refund.metrics.map((m) => m.key), ["refund_amount"], "退款金额指标应在 trade 域内命中");
-  eq(refund.metrics[0].requiredTables.map((t) => t.tableName), ["fact_returns"], "依赖表必须由 requiredTables 给出");
-  eq(refund.metrics[0].scopeStatus, "in_scope", "退货表也在 trade 域，属于 in_scope");
+  eq(names(refund), [], "只命中口径时不应把输入表伪装成关键词召回的候选");
+  eq(names_of(refund), ["退款金额"], "退款金额口径应在 trade 域内命中（输入表 fact_returns 在 trade）");
+  eq(refund.businessDefinitions[0].inputs.map((i) => i.tableName), ["fact_returns"], "输入绑定必须给出真实表名");
 
   const refundFin = await search(adminCtx, { keywords: ["退款金额"], domains: ["fin"] });
   eq(refundFin.tables.map((t) => t.name), [], "fin 域里不该出现 fact_returns（域外表不进 tables）");
-  eq(refundFin.metrics.map((m) => m.key), [], "fin 域内没有任何依赖表 → 不返回指标");
+  eq(names_of(refundFin), [], "输入表全在域外 → 口径不属于该域");
 
-  /* ---- §6.3 / §9.11 不用挂靠表决定指标域（fee_avg 挂靠 trade，依赖 fin） ---- */
   const feeInFin = await search(adminCtx, { keywords: ["费用均值"], domains: ["fin"] });
-  eq(feeInFin.metrics.map((m) => m.key), ["fee_avg"], "挂靠表在域外但依赖表在域内 → 应返回指标");
-  eq(feeInFin.metrics[0].scopeStatus, "in_scope", "依赖表都在 fin 域");
-  if (names(feeInFin).includes("fact_orders")) fail("挂靠表不该因为指标而进入 tables[]");
+  eq(names_of(feeInFin), ["费用均值"], "输入表在 fin 域 → 应返回口径");
+  if (names(feeInFin).includes("fact_orders")) fail("没有任何归属表会因口径而进入 tables[]");
 
-  // 反过来：domains=[trade] 时挂靠表在域内、依赖表全在域外 → 必须不返回
   const feeInTrade = await search(adminCtx, { keywords: ["费用均值"], domains: ["trade"] });
-  eq(feeInTrade.metrics.map((m) => m.key), [], "依赖表全在域外时，挂靠位置不能把指标带进来");
+  eq(names_of(feeInTrade), [], "输入表全在域外时口径不能出现");
 
-  /* ---- §9.12 datasourceIds 硬过滤：跨数据源指标缺一半依赖就不返回 ---- */
-  /* ---- §9.10 跨域依赖：域内命中、依赖有域外表 → 返回并标记 ---- */
+  /* ---- §9.12 datasourceIds 硬过滤：跨数据源口径缺一半输入就不下发 ---- */
   const crossWithDomain = await search(adminCtx, { keywords: ["跨库指标"], domains: ["vpp"] });
-  eq(crossWithDomain.metrics.map((m) => m.key), ["cross_ds"], "至少一个依赖表在域内 → 返回指标");
-  eq(crossWithDomain.metrics[0].scopeStatus, "cross_domain_dependencies", "存在域外依赖时必须标记");
-  eq(crossWithDomain.metrics[0].outOfDomainTableNames, ["fact_orders"], "域外依赖表必须列出");
-  if (names(crossWithDomain).includes("fact_orders")) fail("域外依赖不能混进 tables[] 候选");
+  eq(names_of(crossWithDomain), ["跨库指标"], "至少一个输入表在域内 → 返回口径");
+  eq(crossWithDomain.businessDefinitions[0].inputs.map((i) => i.tableName).sort(), ["fact_orders", "vpp_long_positions"], "应列出全部输入表（跨库绑定可见）");
+  if (names(crossWithDomain).includes("fact_orders")) fail("域外输入表不能混进 tables[] 候选");
 
   const crossAll = await search(adminCtx, { keywords: ["跨库指标"] });
-  eq(crossAll.metrics.map((m) => m.key), ["cross_ds"], "不限定数据源时应能召回跨库指标");
-  eq(crossAll.metrics[0].requiredTables.map((t) => t.tableName).sort(), ["fact_orders", "vpp_long_positions"], "应列出全部依赖表");
+  eq(names_of(crossAll), ["跨库指标"], "不限定数据源时应能召回跨库口径");
   const crossOne = await search(adminCtx, { keywords: ["跨库指标"], datasourceIds: ["ds_trade"] });
-  eq(crossOne.metrics.map((m) => m.key), [], "任一依赖表不在所选数据源内 → 不返回该指标");
+  eq(names_of(crossOne), [], "任一输入表不在所选数据源内 → 不返回该口径");
+
+  /* ---- 失效绑定：整条不下发，但计数如实上报（§7 场景 9） ---- */
+  const broken = await search(adminCtx, { keywords: ["失效口径"] });
+  eq(names_of(broken), [], "输入字段已删除的口径不得下发");
+  eq(broken.keywordMatches[0].withheldDefinitionCount, 1, "失效口径必须计入 withheld，Agent 才知道是治理问题而不是没有");
+  eq(broken.keywordMatches[0].matchedDefinitionCount, 0, "不下发的口径不能算命中数");
+  if (JSON.stringify(broken).includes("fld_does_not_exist")) fail("失效绑定的字段 id 不应泄漏到结果里");
 
   /* ---- §9.5 域与数据源取交集 ---- */
   const inter = await search(adminCtx, { keywords: ["金额"], domains: ["trade"], datasourceIds: ["ds_vpp"] });
@@ -248,15 +271,27 @@ async function main() {
   eq(mix.unmatchedTokens, mix.keywordMatches.filter((k) => k.status === "unmatched").map((k) => k.keyword), "unmatchedTokens 必须严格来自 keywordMatches");
   eq(mix.keywordMatches.map((k) => k.status), ["matched", "unmatched"], "逐关键词状态应可追踪");
 
-  /* ---- §9.16 越权：分析师的指标与表都要过可见性 ---- */
+  /* ---- §9.16 越权：分析师的表与口径都要过可见性 ---- */
   const analyst = await search(analystCtx, { keywords: ["GMV", "退款金额"] });
-  eq(analyst.metrics.map((m) => m.key).sort(), ["gmv", "refund_amount"], "分析师有权访问依赖表的指标应返回");
+  eq(names_of(analyst).sort(), ["GMV", "退款金额"], "分析师有权访问输入表的准则，口径应返回");
   const analystFee = await search(analystCtx, { keywords: ["费用金额"] });
   if (analystFee.tables.some((t) => t.name === "fact_fee")) fail("未授权的表不能出现在结果里");
-  // 指标依赖不可见的表（vpp）→ 不返回，且不得泄露它的表名
+  // 口径输入了不可见的表（vpp）→ 整条不下发，且不得泄露字段名 / 表名 / 数据源名
   const analystCross = await search(analystCtx, { keywords: ["跨库指标"] });
-  eq(analystCross.metrics.map((m) => m.key), [], "依赖表不可见时指标必须整条不返回");
+  eq(names_of(analystCross), [], "输入表不可见时口径必须整条不返回");
+  eq(analystCross.keywordMatches[0].withheldDefinitionCount, 1, "部分输入不可见也应计入 withheld（§7 场景 3）");
   if (JSON.stringify(analystCross).includes("vpp_long_positions")) fail("结果里泄露了不可见表名");
+  /**
+   * 只检查口径专属的字段：tables[] 里仍可能出现订单表上那条叫「跨库指标」的字段别名
+   * （那是订单表自己的治理资产，分析师本来就看得见），不算泄露。
+   * 泄露指的是：businessDefinitions[] 里出现了它，或 keywordMatches 里带了字段细节。
+   */
+  if (JSON.stringify(analystCross.businessDefinitions).includes("跨库指标")) fail("结果里泄露了不可访问口径的名称");
+  if (JSON.stringify(analystCross.businessDefinitions).includes("vpp")) fail("不管有没有下发，都不得出现");
+  for (const k of analystCross.keywordMatches) {
+    const keys = Object.keys(k).sort().join(",");
+    eq(keys, "keyword,matchedDefinitionCount,matchedTableCount,status,withheldDefinitionCount", "keywordMatches 只回计数，不带任何字段细节");
+  }
 
   /* ---- 未知域 / 未知数据源：报 invalid_input / not_found，且不泄露资产名 ---- */
   const badDomain = await searchErr(adminCtx, { keywords: ["金额"], domains: ["no_such_domain"] });

@@ -1,7 +1,7 @@
 import { NextRequest } from "next/server";
 import { db } from "@/server/db";
 import { objects, fields, datasources, domains } from "@/server/db/schema";
-import { loadAllDerivedFields } from "@/server/fields/store";
+import { loadRecallableDefinitions } from "@/server/govern/business-definitions";
 import { and, desc, eq, inArray } from "drizzle-orm";
 import { requireUser, requirePermission, can } from "@/server/auth";
 import { handle, json, fail } from "@/server/http";
@@ -36,11 +36,13 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
 
     const cols = await loadColumnsOfObjects([id]);
     /**
-     * 该表涉及的指标：指标不挂表，归属由**输入的字段**反推。
-     * 用列 id ↔ 字段 id 的稳定映射（`fld_xxx` ↔ `xxx`）避免再查一次字段表。
+     * 该表涉及的业务口径：口径不挂表，归属由**输入绑定反推**——
+     * 只要有一条输入绑定指向本表的字段，就算这张表被这条口径引用。
+     * `ResolvedInput.objectId` 是服务端现场解析出来的，直接按它匹配，
+     * 不必再去做列 id ↔ 字段 id 的手工映射（字段被删 / 不是原生字段时它为空或不等于本表 id，
+     * 那种绑定本来也不该算作「本表涉及的口径」）。
      */
-    const colIdSet = new Set(cols.map((c) => c.id));
-    const derivedAll = await loadAllDerivedFields();
+    const recallableDefs = await loadRecallableDefinitions();
 
     /** 表级业务域：一张表至多一个，未归类为空数组 */
     const domSelf = await domainOf(id);
@@ -155,16 +157,22 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
           ? conditionTreeSql(normalizeDefaultFilter(obj.defaultFilter), "", true, ds.type as "clickhouse" | "mysql" | "postgres" | "sqlite")
           : "",
       },
-      metrics: derivedAll
-        .filter((f) => f.enabled && f.derived?.status !== "deprecated")
-        .filter((f) => (f.derived?.inputs ?? []).some((i) => colIdSet.has(i.fieldId.replace(/^fld_/, ""))))
-        .map((f) => ({
-          id: f.id,
-          code: f.derived?.code ?? "",
-          name: f.displayName || f.key,
-          dataType: f.dataType,
-          status: f.derived?.status ?? "draft",
-          unit: f.derived?.unit ?? "",
+      /**
+       * 引用本表的业务口径。字段名仍是 `metrics`（前端契约不变），值是业务口径。
+       *
+       * `definitionSummary` 只给一段摘要：表详情侧栏用它说明「这条口径跟这张表什么关系」，
+       * 完整定义最长 8000 字，塞进表详情没有意义，要看全文去业务口径页。
+       */
+      metrics: recallableDefs
+        .filter((d) => d.inputs.some((i) => i.objectId === id))
+        .map((d) => ({
+          id: d.id,
+          name: d.name,
+          key: d.key,
+          status: d.status,
+          definitionSummary: summarize(d.definition),
+          /** 本表是哪几个变量的来源（空 = 经由关联输入间接涉及） */
+          inputAliases: d.inputs.filter((i) => i.objectId === id && i.resolved).map((i) => i.alias),
         })),
       inSemanticLayer: obj.enabled === 1,
       sample,
@@ -362,6 +370,17 @@ function tagNumeric(group: PredicateGroup, typeOf: Map<string, string>): void {
     }
     item.numeric = isNumericType(typeOf.get(item.column) ?? "");
   }
+}
+
+/**
+ * 定义摘要：把多行定义压成一行短文本。
+ *
+ * 只截断、不改写——删改措辞就等于替业务重新定义口径了。
+ */
+const DEFINITION_SUMMARY_MAX = 120;
+function summarize(definition: string): string {
+  const flat = definition.replace(/\s+/g, " ").trim();
+  return flat.length > DEFINITION_SUMMARY_MAX ? `${flat.slice(0, DEFINITION_SUMMARY_MAX)}…` : flat;
 }
 
 /** 判断字段类型是否应走数值/日期比较（文本、编码类字段一律加引号） */

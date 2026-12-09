@@ -22,7 +22,7 @@
 | 文档 | 状态 | 被代码引用 |
 | --- | --- | --- |
 | [agent-intelligence-roadmap.md](agent-intelligence-roadmap.md) | 规划中，未实施（工具 / 语义检索 / 上下文 / 记忆 / AI 治理） | 0 处 |
-| [metric-roadmap.md](metric-roadmap.md) | 规划中，未实施 | 0 处 |
+| [metric-roadmap.md](metric-roadmap.md) | **已作废**：描述的是「指标 = 派生字段」方向，已被 `business-definitions-design.md` 取代（§5：旧指标整体迁移并删除） | 0 处 |
 | [mcp-branch-roadmap.md](mcp-branch-roadmap.md) | 方案稿，待确认后实施 | 1 处（评测集 `tests.json` 的说明） |
 
 ## 3. 实现说明（描述**当前**代码，可照着改）
@@ -32,9 +32,10 @@
 | [mcp-tools-design.md](mcp-tools-design.md) | Phase 0–5 已实现 | 2 处（`tools/context.ts` 等） |
 | [domain-and-crossdb-design.md](domain-and-crossdb-design.md) | 第一/三阶段已实现，第二阶段（按域检索）未做 | 多处（`govern/field-assets.ts`、`tools/list-datasources.ts`、`govern/join-check.ts`…） |
 | [multi-step-analysis-landing.md](multi-step-analysis-landing.md) | 已实施（2026-12-02，步骤 0–10 全部落地） | **10 处**（`workspace/*`、`execute-sql.ts`、`schema.ts`…） |
-| [field-entity-design.md](field-entity-design.md) | 文首写「方案稿」，**实际已实现**（`fields/formula.ts` 等 7 处引用） | 7 处 |
+| [field-entity-design.md](field-entity-design.md) | **历史稿**：其「指标 = 可执行派生字段」方向已于 2026-12-09 被 `business-definitions-design.md` 取代，公式引擎与执行期展开均已删除 | 0 处 |
 | [semantic-assets-concept.md](semantic-assets-concept.md) | 概念定稿，部分落地 | 4 处 |
-| [search-assets-recall-implementation-plan.md](search-assets-recall-implementation-plan.md) | 已实施（2026-12-09）：匹配 / 打分 / 范围 / 输出结构的规格与验收；现状与遗留见其 §11–§13 | 0 处（`tools/search-assets.ts` 注释指向它） |
+| [search-assets-recall-implementation-plan.md](search-assets-recall-implementation-plan.md) | 已实施（2026-12-09）。⚠️ 其中 §6.3 的 `metrics[]` 指标召回已被 `business-definitions-design.md` 取代（现为 `businessDefinitions[]`）；表召回与打分部分仍然有效 | 0 处（`tools/search-assets.ts` 注释指向它） |
+| [business-definitions-design.md](business-definitions-design.md) | **已实施**（2026-12-09，阶段 A–D）：业务口径为独立语义资产（名称 / 定义文本 / 原生字段绑定），经 `search_assets` 的 `businessDefinitions[]` 下发；旧派生字段的公式存储与执行期展开已删除 | 多处（`govern/business-definitions.ts`、`tools/search-assets.ts`、`db/schema.ts`…） |
 
 ## 4. 历史稿（中间设计方案，保留备查）
 

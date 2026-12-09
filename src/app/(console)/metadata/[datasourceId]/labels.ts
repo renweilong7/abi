@@ -23,5 +23,17 @@ export const SEMANTIC_LABEL: Record<string, string> = {
   boolean: "布尔",
   unknown: "未识别",
 };
-export const ROLE_LABEL: Record<string, string> = { metric: "指标", dimension: "维度", none: "未归类" };
+/**
+ * 字段业务角色。
+ *
+ * `measure` 是「度量列」（可加总的数值列），**不是**业务口径：
+ * 口径是独立语义资产（/metrics 页面），与字段角色无关。旧的 `metric` 键只作兼容保留
+ * （`normalizeRole` 会把 metric 归一到 measure，见 field-entity-design.md §4）。
+ */
+export const ROLE_LABEL: Record<string, string> = {
+  measure: "度量",
+  dimension: "维度",
+  metric: "度量",
+  none: "未归类",
+};
 export const CLASS_LABEL: Record<string, string> = { none: "无", pii: "个人信息", sensitive: "敏感", financial: "财务" };

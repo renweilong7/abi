@@ -10,7 +10,7 @@
  */
 import { eq, and } from "drizzle-orm";
 import { db } from "@/server/db";
-import { fields, nativeFields, derivedFields } from "@/server/db/schema";
+import { businessDefinitionInputs, fields, nativeFields } from "@/server/db/schema";
 import { normalizeRole, normalizeDataType } from "./store";
 
 export type ColumnValues = {
@@ -105,16 +105,16 @@ export async function upsertNativeField(objectId: string, columnId: string, valu
 /**
  * 源端删列时清理字段。
  *
- * 若该原生字段仍被某个派生字段引用，**保留字段**（标记停用而不是删除），
- * 否则指标的输入会悬空。用户需要到指标中心处理后再删。
+ * 若该原生字段仍被某条**业务口径**的输入绑定引用，**保留字段**（标记停用而不是删除），
+ * 否则口径的绑定会悬空。口径不会被自动改绑（docs/business-definitions-design.md §4），
+ * 因此这里宁可留一个停用字段，让人在治理页重新选字段。
  */
 export async function deleteNativeFieldOfColumn(columnId: string): Promise<void> {
   const fieldId = fieldIdOfColumn(columnId);
   const [field] = await db.select().from(fields).where(eq(fields.id, fieldId));
   if (!field || field.kind !== "native") return;
 
-  const referrers = await referencedBy(fieldId);
-  if (referrers.length > 0) {
+  if (await isReferencedByDefinition(fieldId)) {
     await db.update(fields).set({ enabled: 0 }).where(eq(fields.id, fieldId));
     return;
   }
@@ -122,15 +122,14 @@ export async function deleteNativeFieldOfColumn(columnId: string): Promise<void>
   await db.delete(fields).where(eq(fields.id, fieldId));
 }
 
-/** 找出引用了某字段的派生字段 */
-export async function referencedBy(fieldId: string): Promise<string[]> {
-  const rows = await db.select().from(derivedFields);
-  const out: string[] = [];
-  for (const r of rows) {
-    const inputs = JSON.parse(r.inputs || "[]") as { fieldId?: string }[];
-    if (inputs.some((i) => i.fieldId === fieldId)) out.push(r.fieldId);
-  }
-  return out;
+/** 该字段是否被任何业务口径的输入绑定引用 */
+export async function isReferencedByDefinition(fieldId: string): Promise<boolean> {
+  const rows = await db
+    .select({ id: businessDefinitionInputs.id })
+    .from(businessDefinitionInputs)
+    .where(eq(businessDefinitionInputs.fieldId, fieldId))
+    .limit(1);
+  return rows.length > 0;
 }
 
 export { and, eq };

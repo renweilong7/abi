@@ -31,7 +31,6 @@ import { tableAllowed } from "@/server/policy/access";
 import { loadRecallEnabledIds } from "./access-scope";
 import { applyRowRules, scanFromTables } from "@/server/policy/scope";
 import { guardSql } from "@/server/sql/guard";
-import { expandDerivedFields } from "@/server/fields/expand";
 import { fixChineseIdentifiers } from "@/server/sql/fixup";
 import { buildSchemaIndex, qualifyTableRefs } from "@/server/sql/qualify";
 import { loadDefaultFilters } from "@/server/govern/default-filter";
@@ -279,29 +278,19 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
   const qualified = qualifyTableRefs(sql, dialect, schemaIndex);
   if (qualified.added.length > 0) sql = qualified.sql;
 
-  /* ================================================================ ②.5 派生字段展开
+  /* ================================================================ ②.5 业务口径不参与 SQL 改写
    *
-   * 模型可能直接引用指标名（SELECT 客单价 / ORDER BY avg_order_value）。
-   * 在这里把它改写成治理口径的表达式，**放在安全闸门之前**：
-   * 于是闸门校验的是展开后的真实列与真实表，权限与白名单都不会被绕过。
+   * **这里曾经是 `expandDerivedFields()`**：把 SQL 里出现的指标名称（`SELECT 客单价`）
+   * 就地替换成编译后的公式。该机制已整体下线（docs/business-definitions-design.md §2.3 / §3）：
+   *
+   *   - 按名称扫描分不清「业务口径引用」「物理列名」与「SQL 别名」，
+   *     列名恰好和口径名相同时会被静默改写成一个完全不同含义的表达式；
+   *   - 替换发生在闸门之前，模型因此永远看不到自己写的 SQL 实际变成了什么。
+   *
+   * 现在业务口径只是**语义依据**：模型从 `search_assets` 读到定义与输入绑定后，
+   * 自己把它们翻译成标准 SQL（`SUM(...)` / `CASE WHEN ...`），原样交给闸门校验与执行。
+   * 所以这里没有任何改写步骤 —— 这不是遗漏，**不要加回来**。
    */
-  const tableNames = scanFromTables(sql).map((r) => ({ raw: r.raw, alias: r.alias }));
-  const aliasByTable = new Map<string, string>();
-  for (const t of tableNames) {
-    const bare = t.raw.replace(/["`\[\]]/g, "").split(".").pop() ?? t.raw;
-    aliasByTable.set(bare.toLowerCase(), t.alias);
-  }
-  const expand = await expandDerivedFields(
-    sql,
-    dialect,
-    visible.map((o) => o.id),
-    (_column, objectId) => {
-      const o = visible.find((x) => x.id === objectId);
-      if (!o) return null;
-      return aliasByTable.get(o.name.toLowerCase()) ?? null;
-    },
-  );
-  if (expand.expanded.length > 0) sql = expand.sql;
 
   /* ================================================================ ②.5b 结果表引用
    *

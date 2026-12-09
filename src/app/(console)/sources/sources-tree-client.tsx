@@ -40,6 +40,7 @@ type TableNode = {
   configured: boolean;
   columns: number;
   sensitive: number;
+  /** 引用了本表的业务口径数（字段名沿用 `metrics`，值已改为业务口径数） */
   metrics: number;
   inSemantic: boolean;
   domain: string;
@@ -303,7 +304,7 @@ export function SourcesPage({
                         </span>
                       )}
                       {table.metrics > 0 && (
-                        <span className="badge-blue" title="关联指标">
+                        <span className="badge-blue" title="引用的业务口径数">
                           {table.metrics}
                         </span>
                       )}
@@ -507,7 +508,7 @@ export function SourcesPage({
                                         )}
                                         {t.inSemantic && <span className="badge-slate mt-0.5 shrink-0" title="已纳入问数召回">问数</span>}
                                         {t.metrics > 0 && (
-                                          <span className="badge-blue mt-0.5 shrink-0" title="关联指标">
+                                          <span className="badge-blue mt-0.5 shrink-0" title="引用的业务口径数">
                                             {t.metrics}
                                           </span>
                                         )}

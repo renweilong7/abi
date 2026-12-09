@@ -10,15 +10,16 @@
  *
  * 输出三类证据，分数**互不混排**：
  *   - `tables[]`：普通表候选，score = Σ(该表对每个关键词的**最强单条**证据 × IDF)（§6.1/§6.2）
- *   - `metrics[]`：指标（派生字段），有自己的 `metricScore`（§6.3）——
- *     **指标命中的分数不转移给任何依赖表**，只通过 `requiredTables` 告诉 Agent 该去读哪些表
+ *   - `businessDefinitions[]`：业务口径，有自己的 `definitionScore`（docs/business-definitions-design.md §3）——
+ *     **口径命中的分数不转移给任何表**：命中「竞价空间」不说明某张表更相关。
+ *     口径不是可执行物，它只说「business 上这个词怎么定义、数据从哪些列来」
  *   - `keywordMatches[]`：逐关键词命中状态，是「未命中」判断的**唯一来源**
  *
- * 一个工具返回表与指标两类资产，而不是拆成 search_tables / search_metrics：
+ * 一个工具返回表与业务口径两类资产，而不是拆成 search_tables / search_definitions：
  * Agent 无法预判业务概念落在哪个注册表，拆开只会让它盲猜式地连调（设计文档 §2）。
  */
 import { z } from "zod";
-import { loadFieldsOfTables, type Field } from "@/server/fields/store";
+import { loadRecallableDefinitions } from "@/server/govern/business-definitions";
 import { loadVisibleScopeMulti } from "./access-scope";
 import { domainByObject, loadDomains } from "@/server/govern/field-assets";
 import { columnRuleAction } from "./policy";
@@ -101,11 +102,11 @@ export type MatchField =
   | "columnTag"
   | "columnKeyword"
   | "columnComment"
-  | "metricName"
-  | "metricKey"
-  | "metricAlias"
-  | "metricKeyword"
-  | "metricComment";
+  | "definitionName"
+  | "definitionAlias"
+  | "definitionKeyword"
+  | "definitionTag"
+  | "definitionText";
 
 export type MatchMode = "exact" | "phrase_contains";
 
@@ -130,13 +131,20 @@ export type SearchMatchReason = {
 export type SearchKeywordMatch = {
   keyword: string;
   /**
-   * matched：至少一张表有强证据（表名 / 指标 / 字段 / 标签 / 关键词类）
+   * matched：至少一张表有强证据（表名 / 字段 / 标签 / 关键词类），或命中一条业务口径
    * weak_match：只被注释类证据支撑（§6.1「注释不能单独形成强候选」）
-   * unmatched：本次范围内没有任何表或指标命中
+   * unmatched：本次范围内没有任何表或业务口径命中
    */
   status: "matched" | "weak_match" | "unmatched";
   matchedTableCount: number;
-  matchedMetricCount: number;
+  /** 命中了多少条业务口径（已下发的那种） */
+  matchedDefinitionCount: number;
+  /**
+   * 命中了口径、但**没有下发**的数量。不给名称、不给字段、不给来源，
+   * 只让 Agent 知道「这里有东西，只是你的权限不够」——否则它会一直换词重试。
+   * 成因见 §3：输入字段超出访问范围，或绑定已失效（治理配置问题）。
+   */
+  withheldDefinitionCount: number;
 };
 
 export type SearchAssetTable = {
@@ -164,47 +172,63 @@ export type SearchAssetTable = {
   }[];
   /** **相对分**：本次候选里的最高分记为 1。只用于同次候选之间比较 */
   score: number;
-  /** **绝对分**：本次匹配算法给出的 tableScore（仅对 tables[] 有意义，不要与 metrics[].rawScore 比） */
+  /** **绝对分**：本次匹配算法给出的 tableScore（仅对 tables[] 有意义，不要与 businessDefinitions[].rawScore 比） */
   rawScore: number;
 };
 
-export type SearchAssetMetric = {
+/**
+ * 命中一条业务口径时返回的形状（docs/business-definitions-design.md §3）。
+ *
+ * 它**不是**可执行的东西：没有公式、没有 SQL、也不存在「引用这个名字就能查到数」。
+ * 给出的信息只服务于一件事：让 Agent 看懂这条口径在说什么、数据从哪来，
+ * 然后自己写 SQL（按 `inputs[]` 里的真实表与列）。
+ */
+export type SearchAssetDefinition = {
   id: string;
-  kind: "derived";
-  code: string;
   name: string;
-  key: string;
-  description: string;
-  inputs: { alias: string; fieldId: string; tableName?: string; resolvedAlias: string }[];
-  formula: unknown;
-  dataType: string;
-  format: string;
-  unit: string;
+  /** 业务定义原文。平台不解析它，模型据此理解含义与计算步骤 */
+  definition: string;
+  aliases: string[];
+  keywords: string[];
+  tags: string[];
+  /** draft | certified | deprecated */
   status: string;
-  /** 首个依赖表（旧字段，保留） */
-  tableName?: string;
-  /** 依赖表的物理名（旧字段，保留） */
-  tableNames: string[];
-  /** 依赖表 + 所处业务域（结构化，供 Agent 判断是否需要跨域取数） */
-  tableDomains: { tableName: string; domainId?: string; domainName: string }[];
-  /** 计算该指标所需的全部表 —— 这不是关键词召回的候选，调用 get_table_detail 用它 */
-  requiredTables: {
+  /** 规则版本（人工维护的文本；空串 = 未标注） */
+  version: string;
+  /** 生效时间（Unix 秒；0 = 未设置）。只是提示，平台不据此自动启停 */
+  effectiveFrom: number;
+  owner: string;
+  /**
+   * 维护者尚未确认这条口径（典型情况：从旧派生指标机械迁移过来）。
+   * 使用时应在回答里说明「该口径尚待复核」，不要当作已认证结论。
+   */
+  reviewNeeded: boolean;
+  /**
+   * 输入绑定：定义里的变量 → **真实存在的原生字段**。
+   *
+   * 只包含当前用户有权访问的字段（无权 / 已失效的绑定会让整条口径不下发，见 §3）。
+   * 表名、数据源名都是现场解析的展示信息；写 SQL 时用 `tableName` + `fieldName`。
+   */
+  inputs: {
+    alias: string;
+    fieldId: string;
+    fieldName: string;
+    fieldDisplayName: string;
     objectId: string;
-    datasourceId: string;
-    schemaName: string;
     tableName: string;
-    domainId?: string;
-    domainName: string;
+    tableDisplayName: string;
+    datasourceId: string;
+    datasourceName: string;
+    dataType: string;
   }[];
-  /** 在所选 domains 之外、但计算该指标仍需要的依赖表 */
-  outOfDomainTableNames: string[];
-  /** in_scope：依赖表都在所选范围内；cross_domain_dependencies：有依赖表在所选域之外 */
-  scopeStatus: "in_scope" | "cross_domain_dependencies";
-  /** **指标分**：只与其它指标比较，不与 tables[].rawScore 比（§6.3） */
-  rawScore: number;
-  /** metrics[] 内部的相对分（最高 = 1） */
-  score: number;
+  /** 关键定位：这条口径的输出粒度与分组建议（从定义文本与字段粒度推断，仅供提示） */
+  grainHint: string;
+  /** 每个已命中关键词的最强一条证据 */
   matchReasons: SearchMatchReason[];
+  /** **口径分**：只与其它口径比较，不与 tables[].rawScore 比 */
+  rawScore: number;
+  /** businessDefinitions[] 内部的相对分（最高 = 1） */
+  score: number;
 };
 
 export type SearchAssetsOutput = {
@@ -218,12 +242,18 @@ export type SearchAssetsOutput = {
     tableCount: number;
   };
   tables: SearchAssetTable[];
-  metrics: SearchAssetMetric[];
+  /**
+   * 命中的业务口径 —— 与 tables[] **分数不混排**，类型也完全不同。
+   *
+   * 它告诉模型「业务上这个词是怎么定义的」，而不是「用这个就能查到数」。
+   * 输入字段在当前用户访问范围之外的口径不会出现在这里（见 keywordMatches.withheldDefinitionCount）。
+   */
+  businessDefinitions: SearchAssetDefinition[];
   /** 逐关键词命中状态：未命中的关键词在这里，agent 据此决定换词 / 换域 / 全局兜底 */
   keywordMatches: SearchKeywordMatch[];
   /** 【兼容字段】严格等于 keywordMatches 里 status=unmatched 的关键词 */
   unmatchedTokens: string[];
-  /** 是否还有未展示的候选（表或指标被 topK 截断） */
+  /** 是否还有未展示的候选（表或业务口径被 topK 截断） */
   truncated: boolean;
 };
 
@@ -247,16 +277,25 @@ export const TABLE_FIELD_WEIGHTS: Record<MatchField, number> = {
   columnTag: 2.5,
   columnKeyword: 1.5,
   columnComment: 0.5,
-  // 指标不参与普通表打分（§6.3），这三项只用于指标自己的 metricScore
-  metricName: 3.0,
-  metricKey: 3.0,
-  metricAlias: 3.0,
-  metricKeyword: 1.5,
-  metricComment: 0.5,
+  /*
+   * 业务口径的字段信号权重 —— 只用于口径自己的 definitionScore，**不转移给任何表**。
+   * 名称 / 别名 / 关键词是「人工刻意配置的召回入口」，权重与同类的表字段对齐；
+   * 定义正文权重低：它很长，几乎什么词都能在里头找到，靠它单独命中一票只算弱证据。
+   */
+  definitionName: 3.0,
+  definitionAlias: 3.0,
+  definitionKeyword: 1.5,
+  definitionTag: 2.5,
+  definitionText: 0.5,
 };
 
-/** 注释类证据：只能「补充证据」，不能单独形成强候选（决定 weak_match） */
-const COMMENT_FIELDS = new Set<MatchField>(["tableComment", "columnComment", "metricComment"]);
+/**
+ * 弱证据：只能「补充证据」，不能单独形成强候选（决定 weak_match）。
+ *
+ * 注释类证据来自 §6.1；业务口径的**定义正文**同理——它可能写了几百字，
+ * 任何常见词都能在里面找到，靠它单独命中一票不能说明「这条口径就是在讲这个」。
+ */
+const COMMENT_FIELDS = new Set<MatchField>(["tableComment", "columnComment"]);
 
 /** 匹配强度（§5.2） */
 export const EXACT_STRENGTH = 1.0;
@@ -452,38 +491,40 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
   };
   const matchableCols = enabledCols.filter((c) => actionFor(c.objectId, c.name) !== "deny");
 
-  /* ---------------------------------------------------------------- 字段与指标 */
+  /* ---------------------------------------------------------------- 业务口径（独立于表候选） */
 
   /**
-   * 指标（派生字段）的召回**独立于表候选**（§6.3）：
-   * 它们的依赖表可能在所选域之外，所以不能只从 `loadFieldsOfTables(范围内表)` 里取。
+   * 业务口径的召回**与表候选互不影响**：
+   *   - 口径没有「归属表」，它的输入可以横跨多表 / 多库，甚至包含本次范围之外的域，
+   *     所以不能从 `loadFieldsOfTables(范围内表)` 里取；
+   *   - 口径的分数**不转移给任何表**（与旧指标同一纪律）：命中「竞价空间」不代表某张表更相关。
    *
-   * `loadFieldsOfTables(可见表)` 已经带回「输入涉及本批可见表的派生字段」，那是主集合；
-   * 它同时给出原生字段，供依赖解析使用。指标自身的输入（含跨域）在 `resolveDependencies` 里逐条核验。
+   * 权限过滤（§3）：**只下发输入全部可访问的口径**。任何一条绑定的字段 / 表 / 数据源
+   * 不在当前用户的访问范围内，整条口径都不下发 —— 只要返回其中一个输入，
+   * 就等于泄露了一张表的列名与库名。不下发的数量记在 keywordMatches 里，让 Agent 知道
+   * 是「权限不够」而不是「库里没有」，别一直换词重试。
    */
-  const allFieldList: Field[] = await loadFieldsOfTables([...visibleIds]);
-  const nativeById = new Map(allFieldList.filter((f) => f.kind === "native").map((f) => [f.id, f]));
-  const derivedFieldList = allFieldList.filter((f) => f.kind === "derived" && f.enabled && f.derived && f.derived.status !== "deprecated");
+  const allDefinitions = await loadRecallableDefinitions();
 
   /* ---------------------------------------------------------------- 词典（每个关键词 × 每个条目） */
 
   type Entry = {
     field: MatchField;
     term: string;
-    /** 归属：普通表 = 表 id；指标 = 指标字段 id */
+    /** 归属：普通表 = 表 id；业务口径 = 口径 id */
     ownerId: string;
-    target: "table" | "metric";
+    target: "table" | "definition";
     /** 字段级命中时的字段名 */
     columnName?: string;
   };
   const entries: Entry[] = [];
 
-  const push = (field: MatchField, term: string | null | undefined, ownerId: string, target: "table" | "metric", columnName?: string) => {
+  const push = (field: MatchField, term: string | null | undefined, ownerId: string, target: "table" | "definition", columnName?: string) => {
     const t = (term ?? "").trim();
     if (t.length < 2) return;
     entries.push({ field, term: t, ownerId, target, columnName });
   };
-  const pushMany = (field: MatchField, terms: string[], ownerId: string, target: "table" | "metric", columnName?: string) => {
+  const pushMany = (field: MatchField, terms: string[], ownerId: string, target: "table" | "definition", columnName?: string) => {
     for (const t of terms) push(field, t, ownerId, target, columnName);
   };
 
@@ -506,19 +547,26 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
     }
     push("columnComment", c.comment, c.objectId, "table", c.name);
   }
-  for (const f of derivedFieldList) {
-    push("metricName", f.displayName, f.id, "metric");
-    push("metricKey", f.key, f.id, "metric");
-    push("metricKey", f.derived?.code ?? "", f.id, "metric");
-    pushMany("metricAlias", f.aliases, f.id, "metric");
-    pushMany("metricKeyword", f.keywords, f.id, "metric");
-    push("metricComment", f.derived?.description, f.id, "metric");
-    push("metricComment", f.comment, f.id, "metric");
+  /**
+   * 业务口径的词典条目（§3「先采用名称、别名、关键词、定义文本的词项匹配」）。
+   *
+   * 定义正文按**行**切条：一条口径的定义常是多段文字（含义 / 步骤 / 例外），
+   * 整段拿来匹配只会得到一条又长又没用的 matchedTerm；按行切还能让人一眼看到命中的是哪一句。
+   */
+  for (const d of allDefinitions) {
+    push("definitionName", d.name, d.id, "definition");
+    pushMany("definitionAlias", d.aliases, d.id, "definition");
+    pushMany("definitionKeyword", d.keywords, d.id, "definition");
+    for (const key of d.tags) {
+      const t = tagMap.get(key);
+      if (t?.enabled) push("definitionTag", t.name, d.id, "definition");
+    }
+    for (const line of d.definition.split(/\n+/)) push("definitionText", line, d.id, "definition");
   }
 
   /* ---------------------------------------------------------------- 逐关键词 × 逐条目的命中 */
 
-  /** 某个关键词对某张表 / 某个指标的最强一条证据 */
+  /** 某个关键词对某张表 / 某条业务口径的最强一条证据 */
   type BucketHit = { reason: SearchMatchReason; weight: number; supports?: SearchMatchReason[] };
 
   /**
@@ -542,8 +590,8 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
   const commentBest = new Map<string, Map<string, BucketHit>>();
   /** tableId → (columnName → reasons) */
   const colReasons = new Map<string, Map<string, SearchMatchReason[]>>();
-  /** metricId → (keyword → 最强证据) */
-  const metricBest = new Map<string, Map<string, BucketHit>>();
+  /** definitionId → (keyword → 最强证据) */
+  const definitionBest = new Map<string, Map<string, BucketHit>>();
 
   for (const e of entries) {
     for (const kw of keywords) {
@@ -559,11 +607,11 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
         ...(e.columnName ? { columnName: e.columnName } : {}),
       };
 
-      if (e.target === "metric") {
-        const bucket = metricBest.get(e.ownerId) ?? new Map<string, BucketHit>();
+      if (e.target === "definition") {
+        const bucket = definitionBest.get(e.ownerId) ?? new Map<string, BucketHit>();
         const prev = bucket.get(kw);
         if (!prev || weight > prev.weight) bucket.set(kw, { reason, weight });
-        metricBest.set(e.ownerId, bucket);
+        definitionBest.set(e.ownerId, bucket);
         continue;
       }
 
@@ -687,101 +735,137 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
     };
   });
 
-  /* ---------------------------------------------------------------- 指标（§6.3） */
+  /* ---------------------------------------------------------------- 业务口径（§3） */
 
-  type MetricRow = SearchAssetMetric;
-  const metricRows: MetricRow[] = [];
-  for (const f of derivedFieldList) {
-    const best = metricBest.get(f.id);
+  /**
+   * 一条口径在当前用户面上是否**完整可访问**。
+   *
+   * 判据逐层收严，任何一层不过就整条不下发：
+   *   ① 绑定本身能解析（字段 / 表 / 数据源都还在）—— 失效绑定是治理问题，不能当依据；
+   *   ② 字段未对当前用户 deny（列级规则把这一列藏起来，等同于无权看）；
+   *   ③ 表在访问范围内，且纳入问数（`objects.enabled`）—— 与表候选同一套判定；
+   *   ④ 数据源在本次 `datasourceIds` 范围内（硬过滤，与表候选一致）；
+   *   ⑤ 限定 `domains` 时，至少一张输入表落在所选域内 —— 同样「硬过滤」，
+   *      否则按域搜索会冒出域外口径。
+   */
+  const definitionAccess = (d: (typeof allDefinitions)[number]) => {
+    const inputs = d.inputs;
+    if (inputs.length === 0) return { ok: false as const, why: "unbound" as const };
+    const broken = inputs.find((i) => !i.resolved);
+    if (broken) return { ok: false as const, why: "broken" as const };
+    const denied = inputs.find((i) => actionFor(i.objectId, i.fieldName) === "deny");
+    if (denied) return { ok: false as const, why: "denied" as const };
+    const invisible = inputs.find((i) => !visibleIds.has(i.objectId));
+    if (invisible) return { ok: false as const, why: "denied" as const };
+    if (norm.datasourceSpecified && inputs.some((i) => !datasourceIds.includes(i.datasourceId))) {
+      return { ok: false as const, why: "range" as const };
+    }
+    if (chosenIds) {
+      const anyInDomain = inputs.some((i) => chosenIds.has(domainOf.get(i.objectId)?.id ?? ""));
+      if (!anyInDomain) return { ok: false as const, why: "range" as const };
+    }
+    return { ok: true as const };
+  };
+
+  /**
+   * 口径的粒度提示：只影响「模型怎么理解这条口径的输出形状」，不参与打分。
+   *
+   * 平台**不存**输出粒度（§2.3）：粒度由模型按用户问题与字段治理信息决定。
+   * 这里只做两件确定性的事：跨表就提醒 JOIN 尺度，有日期 / 时间字段就提醒按时间分组。
+   */
+  const grainHintOf = (d: (typeof allDefinitions)[number]): string => {
+    const tables = new Set(d.inputs.map((i) => i.objectId));
+    const bits: string[] = [];
+    if (tables.size > 1) {
+      bits.push(`输入跨 ${tables.size} 张表，JOIN 前先确认关联键与基数，避免扇出重复计数`);
+    }
+    const timeCols = d.inputs.filter((i) => i.dataType === "timestamp").map((i) => i.fieldName);
+    if (timeCols.length) bits.push(`时间列：${timeCols.join("、")}（时间范围按用户问题自行收敛）`);
+    return bits.join("；");
+  };
+
+  type DefinitionRow = SearchAssetDefinition;
+  const definitionRows: DefinitionRow[] = [];
+  /** 命中了、但因权限 / 范围 / 绑定失效而没有下发的口径数（逐关键词统计用） */
+  const withheld: { id: string; keyword: string; why: "broken" | "unbound" | "denied" | "range" }[] = [];
+
+  for (const d of allDefinitions) {
+    const best = definitionBest.get(d.id);
     if (!best || best.size === 0) continue;
 
-    // 依赖表：从 derived.inputs 解析真实依赖字段 → 依赖表（**不用 objectId 挂靠表**，§6.3）
-    const deps = resolveDependencies(f, nativeById, visibleById);
-    // 依赖表必须全部可访问、纳入问数；否则这个指标算不出来，不返回
-    if (deps.missing) continue;
-    // datasourceIds 硬过滤：任一依赖表不在所选数据源内 → 不返回
-    if (norm.datasourceSpecified && deps.tables.some((t) => !datasourceIds.includes(t.datasourceId))) continue;
-
-    const depsInScope = new Set(deps.tables.filter((t) => inScopeIds.has(t.objectId)).map((t) => t.objectId));
-    if (chosenIds) {
-      // 传了 domains：至少一个**真实依赖表**落在本次域内才返回（挂靠表在域内不算）
-      const anyInDomain = deps.tables.some((t) => inScopeIds.has(t.objectId) && chosenIds.has(domainOf.get(t.objectId)?.id ?? ""));
-      if (!anyInDomain) continue;
+    const access = definitionAccess(d);
+    if (!access.ok) {
+      for (const kw of best.keys()) withheld.push({ id: d.id, keyword: kw, why: access.why });
+      continue;
     }
 
-    const outOfDomainTableNames = chosenIds ? deps.tables.filter((t) => !depsInScope.has(t.objectId)).map((t) => t.name) : [];
     const reasons = [...best.values()].sort((a, b) => b.weight - a.weight).map((x) => x.reason);
-    const metricScore = Number([...best.entries()].reduce((sum, [kw, hit]) => sum + hit.weight * idfFor(kw), 0).toFixed(4));
-    const tableDomains = deps.tables.map((t) => {
-      const d = domainOf.get(t.objectId);
-      return { tableName: t.name, domainId: d?.id, domainName: d?.name ?? "" };
-    });
+    const rawScore = Number([...best.entries()].reduce((sum, [kw, hit]) => sum + hit.weight * idfFor(kw), 0).toFixed(4));
 
-    metricRows.push({
-      id: f.id,
-      kind: "derived",
-      code: f.derived!.code || f.key,
-      name: f.displayName || f.key,
-      key: f.key,
-      description: f.derived!.description,
-      inputs: f.derived!.inputs.map((i) => ({
+    definitionRows.push({
+      id: d.id,
+      name: d.name,
+      definition: d.definition,
+      aliases: d.aliases,
+      keywords: d.keywords,
+      tags: d.tags,
+      status: d.status,
+      version: d.version,
+      effectiveFrom: d.effectiveFrom,
+      owner: d.owner,
+      reviewNeeded: d.reviewNeeded,
+      inputs: d.inputs.map((i) => ({
         alias: i.alias,
         fieldId: i.fieldId,
-        tableName: nativeById.get(i.fieldId)?.objectId ? visibleById.get(nativeById.get(i.fieldId)!.objectId!)?.name : undefined,
-        resolvedAlias: i.alias,
+        fieldName: i.fieldName,
+        fieldDisplayName: i.fieldDisplayName,
+        objectId: i.objectId,
+        tableName: i.tableName,
+        tableDisplayName: i.tableDisplayName,
+        datasourceId: i.datasourceId,
+        datasourceName: i.datasourceName,
+        dataType: i.dataType,
       })),
-      formula: f.derived!.formula,
-      dataType: f.dataType,
-      format: f.derived!.formatOverride || (f.dataType === "percentage" ? "percent" : f.dataType === "integer" ? "integer" : "number"),
-      unit: f.derived!.unit,
-      status: f.derived!.status,
-      tableName: deps.tables[0]?.name,
-      tableNames: deps.tables.map((t) => t.name),
-      tableDomains,
-      requiredTables: deps.tables.map((t) => {
-        const d = domainOf.get(t.objectId);
-        return {
-          objectId: t.objectId,
-          datasourceId: t.datasourceId,
-          schemaName: t.schemaName,
-          tableName: t.name,
-          domainId: d?.id,
-          domainName: d?.name ?? "",
-        };
-      }),
-      outOfDomainTableNames,
-      scopeStatus: outOfDomainTableNames.length > 0 ? "cross_domain_dependencies" : "in_scope",
-      rawScore: metricScore,
-      score: 0, // 下面统一归一化
+      grainHint: grainHintOf(d),
       matchReasons: reasons,
+      rawScore,
+      score: 0, // 下面统一归一化
     });
   }
 
-  metricRows.sort((a, b) => b.rawScore - a.rawScore);
-  const truncatedMetrics = metricRows.length > topK;
-  const maxMetricScore = Math.max(0, ...metricRows.map((m) => m.rawScore));
-  const metrics = metricRows.slice(0, topK).map((m) => ({
-    ...m,
-    score: maxMetricScore > 0 ? Number((m.rawScore / maxMetricScore).toFixed(3)) : 0,
+  definitionRows.sort((a, b) => b.rawScore - a.rawScore);
+  const truncatedDefinitions = definitionRows.length > topK;
+  const maxDefinitionScore = Math.max(0, ...definitionRows.map((d) => d.rawScore));
+  const businessDefinitions = definitionRows.slice(0, topK).map((d) => ({
+    ...d,
+    score: maxDefinitionScore > 0 ? Number((d.rawScore / maxDefinitionScore).toFixed(3)) : 0,
   }));
 
   /* ---------------------------------------------------------------- keywordMatches（唯一未命中来源） */
 
-  const matchedMetricIds = new Set(metricRows.map((m) => m.id));
+  const shownDefinitionIds = new Set(businessDefinitions.map((d) => d.id));
   const keywordMatches: SearchKeywordMatch[] = keywords.map((kw) => {
     const hitTables = [...tableBest.entries()].filter(([, b]) => b.has(kw));
     const matchedTableCount = hitTables.length;
-    const matchedMetricCount = [...metricBest.entries()].filter(([id, b]) => b.has(kw) && matchedMetricIds.has(id)).length;
+
+    /**
+     * 口径计数只统计**实际下发**的（含被 topK 截掉的），
+     * 否则 Agent 会看到「matchedDefinitionCount=2」却一条都没有，以为自己解析错了。
+     */
+    const hitDefinitions = [...definitionBest.entries()].filter(([id, b]) => b.has(kw) && (shownDefinitionIds.has(id) || definitionRows.some((d) => d.id === id)));
+    const matchedDefinitionCount = hitDefinitions.length;
+    const withheldDefinitionCount = withheld.filter((w) => w.keyword === kw).length;
+
     let status: SearchKeywordMatch["status"];
-    if (matchedTableCount === 0 && matchedMetricCount === 0) {
+    if (matchedTableCount === 0 && matchedDefinitionCount === 0) {
       status = "unmatched";
     } else {
-      // 强证据 = 除注释外的任何字段；只有注释撑着的证据算 weak（§6.1 / §7）
+      // 强证据 = 除注释外的任何字段；只有注释 / 定义正文撑着的证据算 weak（§6.1 / §7）
       const strongTable = hitTables.some(([, b]) => !COMMENT_FIELDS.has(b.get(kw)!.reason.field));
-      const strongMetric = [...metricBest.entries()].some(([id, b]) => id && matchedMetricIds.has(id) && b.has(kw) && !COMMENT_FIELDS.has(b.get(kw)!.reason.field));
-      status = strongTable || strongMetric ? "matched" : "weak_match";
+      const strongDefinition = hitDefinitions.some(([, b]) => !COMMENT_FIELDS.has(b.get(kw)!.reason.field));
+      status = strongTable || strongDefinition ? "matched" : "weak_match";
     }
-    return { keyword: kw, status, matchedTableCount, matchedMetricCount };
+    return { keyword: kw, status, matchedTableCount, matchedDefinitionCount, withheldDefinitionCount };
   });
 
   return {
@@ -792,10 +876,10 @@ export async function searchAssets(input: SearchAssetsInput, ctx: ToolContext): 
       tableCount: N,
     },
     tables,
-    metrics,
+    businessDefinitions,
     keywordMatches,
     unmatchedTokens: keywordMatches.filter((k) => k.status === "unmatched").map((k) => k.keyword),
-    truncated: truncatedTables || truncatedMetrics,
+    truncated: truncatedTables || truncatedDefinitions,
   };
 }
 
@@ -808,41 +892,18 @@ export function idf(_keyword: string, df: number, N: number): number {
   return 1 + Math.min(1, Math.max(0, raw));
 }
 
-/**
- * 指标的真实依赖表（从 derived.inputs 解析，**不用挂靠的 objectId**，§6.3）。
- *
- * `nativeById` 覆盖「本次可见范围内」的原生字段；依赖字段不在其中，
- * 说明它的表不可见 / 未纳入问数 / 输入不可解析 —— 两种情况都让这个指标算不出来，直接判为 missing。
- */
-function resolveDependencies(
-  f: Field,
-  nativeById: Map<string, Field>,
-  visibleById: Map<string, { datasourceId: string; schemaName: string; name: string }>,
-): {
-  tables: { objectId: string; datasourceId: string; schemaName: string; name: string }[];
-  missing: boolean;
-} {
-  const inputs = f.derived?.inputs ?? [];
-  if (inputs.length === 0) return { tables: [], missing: true };
-  const seen = new Set<string>();
-  const tables: { objectId: string; datasourceId: string; schemaName: string; name: string }[] = [];
-  for (const inp of inputs) {
-    const src = nativeById.get(inp.fieldId);
-    const obj = src?.objectId ? visibleById.get(src.objectId) : undefined;
-    if (!src || !obj) return { tables: [], missing: true };
-    if (seen.has(src.objectId!)) continue;
-    seen.add(src.objectId!);
-    tables.push({ objectId: src.objectId!, datasourceId: obj.datasourceId, schemaName: obj.schemaName, name: obj.name });
-  }
-  return { tables, missing: false };
-}
-
 function emptyResult(scope: SearchAssetsOutput["scope"], keywords: string[]): SearchAssetsOutput {
   return {
     scope,
     tables: [],
-    metrics: [],
-    keywordMatches: keywords.map((k) => ({ keyword: k, status: "unmatched" as const, matchedTableCount: 0, matchedMetricCount: 0 })),
+    businessDefinitions: [],
+    keywordMatches: keywords.map((k) => ({
+      keyword: k,
+      status: "unmatched" as const,
+      matchedTableCount: 0,
+      matchedDefinitionCount: 0,
+      withheldDefinitionCount: 0,
+    })),
     unmatchedTokens: keywords,
     truncated: false,
   };
@@ -860,11 +921,14 @@ function parseJson<T>(raw: string | null | undefined, fallback: T): T {
 export const searchAssetsTool = {
   name: "search_assets",
   description:
-    "统一的语义检索：把**关键词 / 关键词短语**映射到治理资产，一次返回 表候选 / 指标 / 逐词命中状态。" +
+    "统一的语义检索：把**关键词 / 关键词短语**映射到治理资产，一次返回 表候选 / 业务口径 / 逐词命中状态。" +
     "keywords 传模型从问题里提取的词条数组（如 [\"退货率\",\"品类\"]），不要再传整句——本工具不切词，每个元素按完整词条匹配。" +
     "tables[] 只是候选索引（不含字段与默认筛选），matchedKeywords 说明这张表命中了哪几个词，" +
     "matchReasons 说明命中的是哪个治理资产（表名/字段/标签/关键词/注释）以及匹配方式。" +
-    "metrics[] 只命中指标时，tables[] 可以为空：按 metrics[].requiredTables 去取表，指标分与表分不可比。" +
+    "businessDefinitions[] 是**业务口径**（如「竞价空间 = A + B」）：只命中口径时 tables[] 可以为空，" +
+    "按口径的 inputs[]（真实表名 / 列名 / 数据源）自己去 get_table_detail 与写 SQL —— " +
+    "口径名称**不能**直接写进 SQL，平台不做任何名称替换；口径分与表分不可比。" +
+    "keywordMatches.withheldDefinitionCount > 0 表示命中了口径但你的权限不够（不附名称与字段），不要换词反复重试。" +
     "keywordMatches 给出每个关键词的匹配状态：unmatched = 本次范围内没有对应资产（换词或省略 domains 全局兜底），" +
     "weak_match = 只有注释类证据，可信度低。" +
     "domains / datasourceIds 是范围过滤（不是加分项）：不确定属于哪个域时省略，不要瞎猜。",

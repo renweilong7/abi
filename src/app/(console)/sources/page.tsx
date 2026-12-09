@@ -2,7 +2,7 @@ import { redirect } from "next/navigation";
 import { can, getSessionUser } from "@/server/auth";
 import { db } from "@/server/db";
 import { datasources, objects } from "@/server/db/schema";
-import { metricsCountByObject } from "@/server/fields/store";
+import { definitionsCountByObject } from "@/server/fields/store";
 import { loadColumnsOfObjects } from "@/server/fields/read";
 import { eq } from "drizzle-orm";
 import { SourcesPage } from "./sources-tree-client";
@@ -52,7 +52,8 @@ export default async function Page() {
     if (c.classification !== "none") cur.sensitive++;
     colInfo.set(c.objectId, cur);
   }
-  const metricByObject = await metricsCountByObject();
+  /** 每张表被多少条**业务口径**引用（按口径的输入绑定反推，跨表口径各计一次） */
+  const definitionByObject = await definitionsCountByObject();
 
   // 表数 / 字段数按「可见表」重算，避免用统计数字泄露不可见数据源的规模
   const tableCount = new Map<string, number>();
@@ -74,6 +75,7 @@ export default async function Page() {
         configured: boolean;
         columns: number;
         sensitive: number;
+        /** 引用了本表的业务口径数（字段名沿用 `metrics`，值已改为业务口径数） */
         metrics: number;
         inSemantic: boolean;
         domain: string;
@@ -96,7 +98,7 @@ export default async function Page() {
       configured: Boolean(o.displayName || o.description || o.timeDimension || o.certified),
       columns: colInfo.get(o.id)?.n ?? 0,
       sensitive: colInfo.get(o.id)?.sensitive ?? 0,
-      metrics: metricByObject.get(o.id) ?? 0,
+      metrics: definitionByObject.get(o.id) ?? 0,
       inSemantic: o.enabled === 1,
       domain: domainsOf.get(o.id)?.name ?? "",
     });

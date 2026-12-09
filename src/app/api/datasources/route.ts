@@ -1,8 +1,8 @@
 import { NextRequest } from "next/server";
 import { loadAllColumns } from "@/server/fields/read";
 import { db } from "@/server/db";
-import { datasources, datasourceGrants, objects, semanticRelations, fields, nativeFields, derivedFields } from "@/server/db/schema";
-import { metricsCountByObject } from "@/server/fields/store";
+import { datasources, datasourceGrants, objects, semanticRelations, fields, nativeFields, businessDefinitionInputs } from "@/server/db/schema";
+import { definitionsCountByObject } from "@/server/fields/store";
 import { eq, inArray } from "drizzle-orm";
 import { requirePermission, requireUser, can } from "@/server/auth";
 import { handle, json, fail } from "@/server/http";
@@ -36,9 +36,10 @@ export async function GET() {
     /** 表级业务域：`objects.domainId` 直接指定（与 browse_catalog / search_assets 同口径） */
     const domainsByTable = await domainByObject(allObjects.map((o) => o.id));
 
-    /** 每张表涉及多少个指标（按指标输入字段反推，跨表指标各计一次） */
-    const metricByObject = await metricsCountByObject();
+    /** 每张表被多少条业务口径引用（按口径的输入绑定反推，跨表口径各计一次） */
+    const definitionByObject = await definitionsCountByObject();
 
+    /** `metrics` 字段名保留给前端，值是「引用本表的业务口径数」 */
     type TreeNode = { id: string; name: string; configured: boolean; columns: number; sensitive: number; metrics: number; inSemantic: boolean; domain: string };
     const treeByDs = new Map<string, { schema: string; tables: TreeNode[] }[]>();
     for (const o of allObjects) {
@@ -55,7 +56,7 @@ export async function GET() {
         configured: Boolean(o.displayName || o.description || o.timeDimension || o.certified),
         columns: colInfo.get(o.id)?.n ?? 0,
         sensitive: colInfo.get(o.id)?.sensitive ?? 0,
-        metrics: metricByObject.get(o.id) ?? 0,
+        metrics: definitionByObject.get(o.id) ?? 0,
         inSemantic: o.enabled === 1,
         /** 推导出的首个业务域；空串 = 未分类 */
         domain: domainsByTable.get(o.id)?.name ?? "",
@@ -231,18 +232,12 @@ export async function DELETE(req: NextRequest) {
         .delete(semanticRelations)
         .where(inArray(semanticRelations.rightTableId, tableIds));
       // ② 「纳入问数」开关随表一起删（objects.enabled 与 objects 同生共死，无需单独清理）
-      // ③ 字段实体：被指标引用的**保留并停用**（与 deleteNativeFieldOfColumn 同口径），
-      //    否则派生字段的输入会悬空，类型推导与编译都会失败
+      // ③ 字段实体：被业务口径引用的**保留并停用**（与 deleteNativeFieldOfColumn 同口径），
+      //    否则口径的输入绑定会悬空——这里只停用不删，治理页才能把它显示成「待重新选择字段」
       const ownedFields = await db.select({ id: fields.id }).from(fields).where(inArray(fields.objectId, tableIds));
       if (ownedFields.length > 0) {
         const fieldIds = ownedFields.map((f) => f.id);
-        const derivedRows = await db.select({ inputs: derivedFields.inputs }).from(derivedFields);
-        const referenced = new Set<string>();
-        for (const d of derivedRows) {
-          for (const inp of parseJson<{ fieldId?: string }[]>(d.inputs, [])) {
-            if (inp.fieldId) referenced.add(inp.fieldId);
-          }
-        }
+        const referenced = await fieldsReferencedByDefinitions(fieldIds);
         const keep = fieldIds.filter((fid) => referenced.has(fid));
         const removable = fieldIds.filter((fid) => !referenced.has(fid));
         if (keep.length) await db.update(fields).set({ enabled: 0 }).where(inArray(fields.id, keep));
@@ -269,3 +264,17 @@ export async function DELETE(req: NextRequest) {
   });
 }
 
+/**
+ * 哪些字段正被业务口径引用（输入绑定以 `fieldId` 为权威）。
+ *
+ * 只查传入的这批字段，不做全表扫：删数据源可能是几千个字段，
+ * 但真正需要判断的是「在这批里、哪些还被口径绑着」。
+ */
+async function fieldsReferencedByDefinitions(fieldIds: string[]): Promise<Set<string>> {
+  if (fieldIds.length === 0) return new Set();
+  const rows = await db
+    .select({ fieldId: businessDefinitionInputs.fieldId })
+    .from(businessDefinitionInputs)
+    .where(inArray(businessDefinitionInputs.fieldId, fieldIds));
+  return new Set(rows.map((r) => r.fieldId));
+}

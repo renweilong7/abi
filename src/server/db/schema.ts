@@ -243,40 +243,33 @@ export const objects = sqliteTable(
 /* ------------------------------------------------------------------ 统一字段实体 */
 
 /**
- * 字段（Field）—— 原生列与指标的**共同父实体**。
+ * 字段（Field）—— 数据库里真实存在的列。
  *
- * 设计动机（docs/field-entity-design.md）：
- *   智能问数的检索召回完全建立在「列」上。指标若是一个独立对象，就必须另起一套召回、
- *   另一套别名/标签/权限，且它的命中不会让所属表排到前面。
- *   把指标定义为**字段的子类（派生字段）**，两者同构：
+ * 历史：这里曾是「原生列 + 派生字段（指标）」的共同父实体，指标以
+ * `fields.kind = "derived"` + `derived_fields.formula` 的形式寄生在字段上，
+ * 并在执行期由 `expandDerivedFields()` 把 SQL 里的裸标识符替换成公式。
+ * 该方向已被 docs/business-definitions-design.md 取代：
  *
- *     字段
- *     ├── 原生字段 native  = 数据库里真实存在的列
- *     └── 派生字段 derived = 指标，由字段计算得出
+ *   - 业务语义（含条件、阈值、多步骤规则）无法自然表示成一个公式字段；
+ *   - 「按名称扫描并替换 SQL」分不清指标引用、物理列名与 SQL 别名；
+ *   - 指标必须虚构一张归属表，跨库 / 跨表口径无处安放。
  *
- *   两者都有：别名 / 关键词 / 标签 / 确定性类型 / 语义角色 / 敏感级 / 启用开关，
- *   差别只有一处——原生字段是**存的**，派生字段是**算的**。
- *
- * 子类型特有属性分别存在 native_fields / derived_fields，这里的表只放共有属性。
+ * 现在：字段只描述**物理列**，语义资产是独立的 `business_definitions`（见上）。
+ * `kind` 列作为历史残留保留（恒为 `native`），读取侧一律按原生字段处理。
  */
 export const fields = sqliteTable(
   "fields",
   {
     id: id(),
-    /**
-     * 所属表。
-     *   - 原生字段：必填，就是它所在的表
-     *   - 派生字段（指标）：**可空**。指标是两个（或多个）表字段的组合，
-     *     不归属任何单张表，表之间是平等关系，没有"主表"概念
-     */
+    /** 所属表（原生字段必有；列约束对 NULL 不生效，历史派生行可能为空） */
     objectId: text("object_id"),
-    /** 表内的唯一标识：原生字段 = 物理列名；派生字段 = 用户指定的 key */
+    /** 表内的唯一标识 = 物理列名 */
     key: text("key").notNull(),
-    /** native | derived */
+    /** 【历史列】恒为 native。派生字段已迁出为独立的 business_definitions */
     kind: text("kind").notNull().default("native"),
     displayName: text("display_name").notNull().default(""),
     comment: text("comment").notNull().default(""),
-    /** 展示顺序（派生字段排在原生字段之后，用大偏移） */
+    /** 展示顺序（表内物理列序） */
     position: integer("position").notNull().default(0),
     /** 确定性类型：string | integer | decimal | timestamp | boolean | percentage */
     dataType: text("data_type").notNull().default(""),
@@ -319,31 +312,107 @@ export const nativeFields = sqliteTable(
   (t) => [index("native_fields_name_idx").on(t.name)],
 );
 
+/* ------------------------------------------------------------------ 业务口径 */
+
 /**
- * 派生字段（指标）—— 三项配置：
- *   ① inputs   输入：引用哪些字段（必须存在于 fields 中，带别名供公式使用）
- *   ② formula  计算逻辑：结构化可解析的表达式树（聚合写在公式里）
- *   ③ 输出格式 由公式与输入类型**推导**，用户可覆盖
+ * 业务口径（Business Definition）—— 一类**独立的语义资产**，不是字段。
  *
- * 公式里只允许：输入别名 / 字段引用 / 四则运算 / 聚合函数 / 括号。
- * **不允许**自由 SQL 片段、子查询、JOIN——否则依赖图与类型推导都无从建立。
+ * 设计依据：docs/business-definitions-design.md。
+ *
+ * 它与表、字段共用治理与检索机制，但：
+ *   - **不是**数据库里的表或列，也没有「归属表」——它的输入可以横跨多表 / 多库；
+ *   - **不生成 SQL、不被执行**：平台不解析 definition，也不把口径名称替换进 SQL。
+ *     模型读到定义与输入绑定后，自己判断是否适用、自己写查询。
+ *
+ * 因此它故意**不**挂在 `fields` 下（旧形态是 `fields.kind = "derived"` + 结构化公式树），
+ * 那会把「算出来的列」和「业务语义」混成一个概念：公式树既不能表达带条件、阈值、
+ * 多步骤的规则，又逼着每个口径虚构一张归属表。
+ *
+ * 第一版边界（§2.3）：
+ *   - 输入绑定只允许**原生字段**（`native_fields`），不允许口径引用口径 —— 无递归、无循环检测；
+ *   - 不保存公式 AST / 可执行 SQL / 输出格式 / 自动展开规则；
+ *   - 不配置固定输出粒度，粒度由模型按问题与字段治理信息判断。
  */
-export const derivedFields = sqliteTable("derived_fields", {
-  fieldId: text("field_id").primaryKey(),
-  /** ① 输入：[{ alias, fieldId }]，fieldId 可指向原生字段，也可指向另一个派生字段（父子指标） */
-  inputs: text("inputs").notNull().default("[]"),
-  /** ② 计算逻辑：结构化表达式树（JSON），见 lib 里的 FormulaNode 类型 */
-  formula: text("formula").notNull().default("{}"),
-  /** 自然语言描述：给人看/给模型解释用，**不参与执行** */
-  description: text("description").notNull().default(""),
-  /** 用户覆盖的输出格式；为空表示由类型推导 */
-  formatOverride: text("format_override").notNull().default(""),
-  unit: text("unit").notNull().default(""),
-  code: text("code").notNull().default(""),
-  folder: text("folder").notNull().default(""),
-  owner: text("owner").notNull().default(""),
-  status: text("status").notNull().default("draft"), // draft | certified | deprecated
-});
+export const businessDefinitions = sqliteTable(
+  "business_definitions",
+  {
+    id: id(),
+    /** 稳定标识（可读，用于运维与迁移幂等），与 name 解耦：改名不影响绑定 */
+    key: text("key").notNull().unique(),
+    /** 规范名称，如「竞价空间」 */
+    name: text("name").notNull(),
+    /**
+     * 业务定义：自然语言或表达式文本，说明含义、计算步骤与必要条件。
+     * 系统**不解析、不执行**它 —— 它只是给模型读的语义依据。
+     */
+    definition: text("definition").notNull().default(""),
+    /** 别名：含义等价、可替代名称，参与召回 */
+    aliases: text("aliases").notNull().default("[]"),
+    /** 关键词：有助于找到它的词，**不声明语义等价**，只提召回 */
+    keywords: text("keywords").notNull().default("[]"),
+    /** 标签：field_tags 的 key 列表（与字段同一套标签体系） */
+    tags: text("tags").notNull().default("[]"),
+    /** 启用状态：停用则不参与召回 */
+    enabled: integer("enabled").notNull().default(1),
+    /** draft | certified | deprecated —— 与旧指标的认证语义保持一致 */
+    status: text("status").notNull().default("draft"),
+    /**
+     * 规则版本：人工维护的文本（如 `2026-Q4`、`v3`）。
+     * 第一版不做版本历史，只记录「这条定义说的是哪一版业务规则」。
+     */
+    version: text("version").notNull().default(""),
+    /**
+     * 生效时间（Unix 秒；0 = 未设置）。
+     *
+     * 只做**提示**：下发给模型供其判断定义是否适用于用户问的时间范围，
+     * 平台不据此自动启用 / 停用口径，也不做时间区间传播。
+     */
+    effectiveFrom: integer("effective_from").notNull().default(0),
+    /** 维护人：口径错了找谁 —— 定义里的阈值、规则版本需要有人负责 */
+    owner: text("owner").notNull().default(""),
+    /**
+     * 迁移复核标记（§5.4）：从旧派生指标机械迁移过来、语义未经验证的口径置 1。
+     * 置 1 的口径照常参与召回，但返回时会带上 reviewNeeded，提醒模型与治理人员这是待复核状态；
+     * 人工确认后清 0 即视为已复核。**不编造映射**，无法确定的部分留在定义里写清楚。
+     */
+    reviewNeeded: integer("review_needed").notNull().default(0),
+    createdAt: integer("created_at").notNull().default(now),
+  },
+  (t) => [index("business_definitions_enabled_idx").on(t.enabled)],
+);
+
+/**
+ * 业务口径的输入绑定：定义里出现的变量 ↔ 来源原生字段。
+ *
+ * `alias` 是**定义文本里用的变量名**（如「竞价空间 = A + B」里的 `A`、`B`），
+ * 它只在一条口径内部有意义；`fieldId` 是权威引用，指向 `fields` 中的**原生字段**
+ * （`fields.kind = 'native'`，且必有 `object_id`）。
+ *
+ * 为什么以 fieldId 为权威（§2.2）：字段改名时绑定不能漂移。
+ * 表名、字段名只是**展示用**的派生信息，永远通过 `fieldId → fields → objects → datasources`
+ * 现算，不落库复制。
+ *
+ * 失效（§4）：字段被删除后，`field_id` 指向不存在的行 —— 这条绑定即为**悬空**。
+ * 悬空绑定的口径不能作为可执行依据下发（见 search-assets.ts 的输入解析），
+ * 并且**不要**尝试「按同名字段自动改绑」：那会把业务口径悄悄指向另一列。
+ */
+export const businessDefinitionInputs = sqliteTable(
+  "business_definition_inputs",
+  {
+    id: text("id").primaryKey(),
+    definitionId: text("definition_id").notNull(),
+    /** 定义文本里的变量名（一条口径内唯一） */
+    alias: text("alias").notNull(),
+    /** 权威引用：原生字段 id */
+    fieldId: text("field_id").notNull(),
+    /** 展示顺序（等定义里出现顺序） */
+    position: integer("position").notNull().default(0),
+  },
+  (t) => [
+    index("bdi_definition_idx").on(t.definitionId),
+    index("bdi_field_idx").on(t.fieldId),
+  ],
+);
 
 
 /* ------------------------------------------------------------------ 数据治理 */

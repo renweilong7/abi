@@ -45,11 +45,11 @@ let skipped = 0;
 /** browse_catalog 的返回形状（只测用到的字段；避免脚本里维护第三份类型） */
 type BrowseOut = {
   hint: string;
-  assetType: "table" | "metric";
+  assetType: "table";
   items: { objectId: string; name: string; certified: boolean; columns?: unknown; defaultFilter?: unknown }[];
   page: { offset: number; limit: number; total: number; hasMore: boolean };
   domains?: { domain: string; count: number; certifiedCount: number }[];
-  totals: { tables: number; metrics: number };
+  totals: { tables: number };
   inaccessibleTableCount?: number;
   nextStep?: string;
 };
@@ -157,7 +157,7 @@ await test("browse_catalog 是「无关键词」的浏览入口：除 assetType 
   // 冷启动时 Agent 可能什么都不传：没有 required 才允许这样调
   assert.equal(s.required, undefined);
   const props = s.properties as Record<string, { description?: string; enum?: string[] }>;
-  assert.deepEqual(props.assetType.enum, ["table", "metric"]);
+  assert.deepEqual(props.assetType.enum, ["table"], "browse_catalog 只浏览表：业务口径没有归属表，不在这里浏览");
   for (const key of ["domain", "certifiedOnly", "offset", "limit", "datasourceId"]) {
     assert.ok(props[key], `缺少入参 ${key}`);
   }
@@ -224,6 +224,28 @@ await test("多余入参被 .strict() 拒绝（模型写错参数名要立刻报
   assert.equal(executeSqlInput.safeParse({ datasourceId: "d", sql: "SELECT 1", saveAs: "step1" }).success, false);
 });
 
+await test("业务口径不参与 SQL 改写：执行期没有任何名称替换路径（§2.3 / §7 场景 7）", async () => {
+  /**
+   * 钉的是「删掉」这件事本身，而不是某个函数的行为：只要 `execute_sql` 里重新出现
+   * 按名称展开 / 替换的调用，这条用例就失败。
+   *
+   * 为什么必须有人守：旧实现 `expandDerivedFields()` 会在闸门之前把 SQL 里的口径名
+   * 替换成编译后的表达式，于是模型永远看不到自己写的 SQL 实际变成了什么；
+   * 且列名与口径名相同时会被静默改写成完全不同含义的表达式。
+   */
+  const { readFile } = await import("node:fs/promises");
+  const src = await readFile(join(import.meta.dirname, "../src/server/tools/execute-sql.ts"), "utf8");
+  const code = src
+    .split("\n")
+    .filter((line) => !line.trim().startsWith("*") && !line.trim().startsWith("//") && !line.trim().startsWith("/*"))
+    .join("\n");
+  for (const banned of ["expandDerivedFields", "compileDerived", "isDerivedName", "derivedFields"]) {
+    assert.ok(!code.includes(banned), `execute_sql 里不应再出现 ${banned}：口径是语义依据，不是 SQL 语法`);
+  }
+  // 编译 / 展开模块本身也必须已经删除
+  await assert.rejects(readFile(join(import.meta.dirname, "../src/server/fields/expand.ts"), "utf8"), /ENOENT/);
+});
+
 await test("label 是纯展示字段，可传可不传", () => {
   assert.equal(executeSqlInput.safeParse({ datasourceId: "d", sql: "SELECT 1", label: "华东区VIP客户订单" }).success, true);
   assert.equal(executeSqlInput.safeParse({ datasourceId: "d", sql: "SELECT 1", label: "x".repeat(129) }).success, false);
@@ -278,9 +300,18 @@ const ds = (await db.select().from(datasources).limit(1))[0];
 const admin = (await db.select().from(users).where(eq(users.isAdmin, 1)).limit(1))[0];
 const objectCount = ds ? (await db.select({ id: objects.id }).from(objects).where(eq(objects.datasourceId, ds.id)).limit(1)).length : 0;
 
-if (!ds || !admin || objectCount === 0) {
+/**
+ * 空库（或只有结构没有数据的新库）下这两段必须整体跳过。
+ *
+ * 注意 `skip()` 只记账、**不中止当前作用域**，所以下面每个 `await test(...)` 里都还要自己判空；
+ * 这里先把判定算成一个常量，避免 `ds.id` 在空库上直接 TypeError（那会让整个评测进程崩掉，
+ * 后面的纯函数用例一条都跑不到）。
+ */
+const hasRealData = Boolean(ds && admin && objectCount > 0);
+if (!hasRealData) {
   skip("search_assets recall", "库里没有数据源 / 管理员 / 表");
   skip("get_table_detail 完整性", "库里没有数据源 / 管理员 / 表");
+  skip("browse_catalog 数据地图与分页", "库里没有数据源 / 管理员 / 表");
 } else {
   const user: SessionUser = { id: admin.id, email: admin.email, name: admin.name, isAdmin: true, roleIds: [], permissions: [] };
   const ctx = await buildToolContext(user, { origin: "eval", enableAudit: false });
@@ -406,8 +437,8 @@ if (!ds || !admin || objectCount === 0) {
 
 console.log("\n[browse_catalog：无关键词冷启动 / 全景浏览]");
 
-if (!ds || !admin || objectCount === 0) {
-  skip("browse_catalog 数据地图与分页", "库里没有数据源 / 管理员 / 表");
+if (!hasRealData) {
+  // 已在上面 skip 过：这里不能再记一次「跳过」，也不能让 ds.id 触发 TypeError
 } else {
   const user: SessionUser = { id: admin.id, email: admin.email, name: admin.name, isAdmin: true, roleIds: [], permissions: [] };
   const ctx = await buildToolContext(user, { origin: "eval", enableAudit: false });
@@ -422,7 +453,7 @@ if (!ds || !admin || objectCount === 0) {
   await test("不给任何条件也能拿到「这个库里有什么」（search_assets 做不到的冷启动）", () => {
     assert.ok(all.page.total > 0, "数据源里有表，但计数为 0");
     assert.ok(all.hint.length > 0, "缺少给 Agent 的一句话结论");
-    assert.deepEqual(Object.keys(all.totals).sort(), ["metrics", "tables"]);
+    assert.deepEqual(Object.keys(all.totals).sort(), ["tables"], "totals 里只剩表数（指标计数已随 metrics[] 下线）");
     // 每条只给轻量索引：有 objectId 可以接着调 get_table_detail，但不该夹带字段/默认筛选
     for (const it of all.items) {
       assert.ok(it.objectId && it.name, "缺少 objectId / name");
@@ -526,12 +557,12 @@ if (!ds || !admin || objectCount === 0) {
     }
   });
 
-  await test("certifiedOnly 与 assetType 可组合；术语 / 指标取不到时有明确 nextStep", async () => {
+  await test("certifiedOnly 生效；assetType=metric 被拒绝（口径已不再可浏览）", async () => {
     const cert = await call({ datasourceId: ds.id, certifiedOnly: true });
     assert.ok(cert.nextStep || cert.items.every((i) => i.certified), "certifiedOnly 返回了未认证资产");
-    const metrics = await call({ assetType: "metric", datasourceId: ds.id });
-    assert.equal(metrics.assetType, "metric");
-    if (metrics.page.total === 0) assert.ok(metrics.nextStep, "指标为空时应告诉 Agent 换什么方式");
+    const bad = await runTool(getToolDef("browse_catalog")!, { assetType: "metric", datasourceId: ds.id }, ctx);
+    assert.equal(bad.result.ok, false, "assetType=metric 已下线，必须是 invalid_input");
+    if (!bad.result.ok) assert.equal(bad.result.error.code, "invalid_input");
   });
 
   await test("授权收窄：非管理员不会看到未授权的表（本库非管理员通常无 grant，结果应为空集）", async () => {
@@ -555,16 +586,16 @@ if (!ds || !admin || objectCount === 0) {
 
 }
 
-/* ================================================================== browse_catalog · 临时库（标签 / 指标 / 部分授权） */
+/* ================================================================== browse_catalog · 临时库（业务域 / 部分授权） */
 
-console.log("\n[browse_catalog：临时库里的业务域、指标与部分授权]");
+console.log("\n[browse_catalog：临时库里的业务域与部分授权]");
 
 /**
  * 真实库里常常没有派生字段、也没有打过标签的列，这几条路径无法覆盖。
  * 这里在临时 SQLite 里造一份最小数据集，由**独立进程**消费
  * （`ABI_DB_FILE` 指向临时文件，结束后删除），不碰 data/abi.db：
  *   - 业务域由**列标签**推导（objects.domain 只作历史值，停用标签不产生域）
- *   - 指标（派生字段）按**它涉及的表**归属业务域，涉及的表不可见则指标不可见
+ *   - 业务口径不再是浏览对象（它没有归属表），assetType=metric 必须被拒绝
  *   - 部分授权时，不可见的表只给数量，不出现表名
  */
 const tempDir = mkdtempSync(join(tmpdir(), "abi-browse-"));
@@ -579,27 +610,27 @@ try {
     encoding: "utf8",
   });
   passed++;
-  console.log(`  ✓ 临时库：业务域由列标签推导 / 指标按涉及的表归属 / 部分授权只给数量`);
+  console.log(`  ✓ 临时库：业务域由列标签推导 / 口径不可浏览 / 部分授权只给数量`);
   if (out.trim()) console.log(out.trim());
 } catch (e) {
   failed++;
   const err = e as { stderr?: string | Buffer; message?: string };
   console.error(
-    `  ✗ 临时库：业务域由列标签推导 / 指标按涉及的表归属 / 部分授权只给数量\n    ${String(err.stderr ?? "").trim() || err.message || ""}`.slice(0, 2000),
+    `  ✗ 临时库：业务域由列标签推导 / 口径不可浏览 / 部分授权只给数量\n    ${String(err.stderr ?? "").trim() || err.message || ""}`.slice(0, 2000),
   );
 } finally {
   rmSync(tempDir, { recursive: true, force: true });
 }
 
 
-/* ================================================================== search_assets · 临时库（指标 / 域 / 数据源过滤） */
+/* ================================================================== search_assets · 临时库（业务口径 / 域 / 数据源过滤） */
 
-console.log("\n[search_assets：临时库里的指标、域与数据源范围]");
+console.log("\n[search_assets：临时库里的业务口径、域与数据源范围]");
 
 /**
- * 真实 data/abi.db 里**没有任何派生字段**，§6.3 的指标路径无从验证。
+ * 真实 data/abi.db 里**没有任何业务口径**，§3 的口径召回路径无从验证。
  * 这里用 `scripts/fixtures/search-assets-tempdb.ts` 在独立进程里造一个临时 SQLite：
- * 域（含继承域 / 停用域 / 未归类）、跨域指标、跨数据源指标、部分授权。
+ * 域（含继承域 / 停用域 / 未归类）、按输入表判域、跨数据源口径、失效绑定、部分授权。
  * 断言写在夹具脚本内部（它需要真实执行 search_assets 的完整链路）。
  */
 const fixtureDir = mkdtempSync(join(tmpdir(), "abi-search-"));
@@ -613,13 +644,13 @@ try {
     encoding: "utf8",
   });
   passed++;
-  console.log(`  ✓ 临时库：指标自有分数 / 依赖表 / 域外依赖 / datasourceIds 硬过滤 / 未归类与继承域`);
+  console.log(`  ✓ 临时库：口径自有分数 / 输入绑定 / 按输入表判域 / datasourceIds 硬过滤 / 失效绑定 / 越权不外泄`);
   if (out.trim()) console.log(out.trim());
 } catch (e) {
   failed++;
   const err = e as { stderr?: string | Buffer; message?: string };
   console.error(
-    `  ✗ 临时库：指标自有分数 / 依赖表 / 域外依赖 / datasourceIds 硬过滤 / 未归类与继承域\n    ${String(err.stderr ?? "").trim() || err.message || ""}`.slice(0, 3000),
+    `  ✗ 临时库：口径自有分数 / 输入绑定 / 按输入表判域 / datasourceIds 硬过滤 / 失效绑定 / 越权不外泄\n    ${String(err.stderr ?? "").trim() || err.message || ""}`.slice(0, 3000),
   );
 } finally {
   rmSync(fixtureDir, { recursive: true, force: true });
@@ -677,7 +708,11 @@ await test("IDF 落在 [1,2] 内且随 df 单调下降", () => {
 console.log("\n[search_assets：真实库上的匹配与范围]");
 
 const adminRow = (await db.select().from(users).where(eq(users.isAdmin, 1)).limit(1))[0];
-const saUser: SessionUser = { id: adminRow.id, email: adminRow.email, name: adminRow.name, isAdmin: true, roleIds: [], permissions: [] };
+/** 空库（只有结构没有账号 / 数据）时这组用例整体跳过，别让 adminRow 为 undefined 把进程打崩 */
+const hasRegressionData = Boolean(adminRow);
+const saUser: SessionUser = hasRegressionData
+  ? { id: adminRow.id, email: adminRow.email, name: adminRow.name, isAdmin: true, roleIds: [], permissions: [] }
+  : { id: "u_none", email: "n@x", name: "none", isAdmin: true, roleIds: [], permissions: [] };
 const saCtx = await buildToolContext(saUser, { origin: "eval", enableAudit: false });
 const sa = async (args: Record<string, any>) => {
   const { result } = await runTool(getToolDef("search_assets")!, args, saCtx);
@@ -740,6 +775,10 @@ await test("§9.8 keywordMatches 与 unmatchedTokens 严格一致", async () => 
 
 await test("§9.9 旧 query 按一个完整短语匹配；旧 datasourceId 映射为单元素范围", async () => {
   const dsRow = (await db.select().from(datasources).limit(1))[0];
+  if (!dsRow) {
+    skip("§9.9", "库里没有数据源");
+    return;
+  }
   const legacy = await sa({ query: "人工制造 两个词", datasourceId: dsRow.id, topK: 5 });
   assert.deepEqual(legacy.scope.datasourceIds, [dsRow.id], "旧 datasourceId 必须映射成单元素 datasourceIds");
   assert.deepEqual(legacy.tables, [], "旧 query 里的空格不能被拆成两个关键词");

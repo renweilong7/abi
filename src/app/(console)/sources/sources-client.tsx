@@ -174,7 +174,7 @@ export function SourcesPage({
           <EmptyState
             icon={<Database className="h-5 w-5" />}
             title="还没有接入任何数据源"
-            description="先登记一个业务库，扫描后即可在「数据目录」中维护业务术语、指标与权限。"
+            description="先登记一个业务库，扫描后即可在「数据目录」中维护业务术语、业务口径与权限。"
             action={
               canWrite && (
                 <button type="button" className="btn-primary" onClick={() => setCreating(true)}>

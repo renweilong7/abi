@@ -134,14 +134,23 @@ async function migrateSemanticTypes(): Promise<number> {
   return Number(r.rowsAffected ?? 0) + Number(r2.rowsAffected ?? 0) + Number(r3.rowsAffected ?? 0) + Number(r4.rowsAffected ?? 0);
 }
 
+/**
+ * 已下线的表：它们的 DDL 只为「老库升级」保留，但表一旦被 drop* 删掉，
+ * 再跑 ALTER / PRAGMA 校验就会报 `no such table`。
+ * `migrate()` 的补列循环与 `verifySchema()` 都跳过它们。
+ */
+const DROPPED_TABLES = new Set([
+  "columns",
+  "glossary",
+  "metrics",
+  "semantic_terms",
+  "quality_rules",
+  "quality_results",
+  "derived_fields",
+]);
+
 export async function migrate(): Promise<string[]> {
   const applied: string[] = [];
-  /**
-   * 已下线的表不在补列之列：它们的 DDL 只为「老库升级」保留，
-   * 但表一旦被 `dropColumnsTable()` / `dropGlossaryTable()` 删掉，再跑 ALTER 就会报
-   * `no such table`。用一个集合显式声明，避免每加一张删除表都要改这里。
-   */
-  const DROPPED_TABLES = new Set(["columns", "glossary", "metrics", "semantic_terms", "quality_rules", "quality_results"]);
 
   /**
    * 必须先做：把老的 `datasource_id` 改名为 `left_datasource_id` 并回填 right。
@@ -161,6 +170,20 @@ export async function migrate(): Promise<string[]> {
   }
   const normalized = await migrateSemanticTypes();
   if (normalized > 0) applied.push(`columns.semantic_type(${normalized} 行归一)`);
+
+  /**
+   * 旧派生指标 → 业务口径（docs/business-definitions-design.md §5）。
+   *
+   * 必须排在 `purgeOrphanObjects()` **之前**：那个函数会删除孤儿表的字段实体，
+   * 并被新口径的输入绑定引用着；搬完绑定之后它才知道哪些字段还得留着（停用即可）。
+   * 函数本身幂等（按 legacy_* key 判重），所以每次启动都可以安全重跑。
+   */
+  const migratedDefs = await migrateDerivedFieldsToBusinessDefinitions();
+  if (migratedDefs && migratedDefs.migrated > 0) {
+    applied.push(
+      `business_definitions(旧派生指标迁移 ${migratedDefs.migrated} 条，其中 ${migratedDefs.review} 条标记待复核)`,
+    );
+  }
 
   const colsWrapped = await migrateRelationColumnsToJson();
   if (colsWrapped > 0) applied.push(`semantic_relations.column(JSON 数组，${colsWrapped} 行)`);
@@ -200,7 +223,7 @@ export async function migrate(): Promise<string[]> {
   if (seededDomains > 0) applied.push(`domains(基线 ${seededDomains} 个业务域，说明待补全)`);
 
   const freed = await makeFieldsObjectIdNullable();
-  if (freed) applied.push("fields.object_id(改为可空：指标不再归属单张表)");
+  if (freed) applied.push("fields.object_id(改为可空：兼容历史派生行；指标已迁出为 business_definitions)");
 
   const droppedDomain = await dropObjectsDomain();
   if (droppedDomain) applied.push(`objects.domain(已删除：业务域改由列标签推导，丢弃 ${droppedDomain} 行历史值)`);
@@ -257,6 +280,15 @@ export async function migrate(): Promise<string[]> {
   const droppedMetrics = await dropMetricsTable();
   if (droppedMetrics.dropped) {
     applied.push(`metrics(表已删除：指标统一为派生字段，丢弃 ${droppedMetrics.rows} 条旧记录，需人工重建)`);
+  }
+
+  /**
+   * 删除旧派生指标的公式存储：它支撑的「执行期按名称展开 SQL」已整体下线，
+   * 业务语义改由 `business_definitions` 承载（迁移在上述「旧派生指标 → 业务口径」一步完成）。
+   */
+  const droppedDerived = await dropDerivedFieldsTable();
+  if (droppedDerived !== null) {
+    applied.push(`derived_fields(表已删除：指标不再编译成 SQL，定义与输入绑定见 business_definitions，丢弃 ${droppedDerived} 条公式记录)`);
   }
 
   // 角色权限对齐当前 PERMISSIONS：清掉已下线功能的废键，补给内置角色该有的新权限
@@ -399,6 +431,231 @@ async function dropMetricsTable(): Promise<{ dropped: boolean; rows: number }> {
   const rows = Number(counted.rows[0]?.n ?? 0);
   await client.execute("DROP TABLE metrics");
   return { dropped: true, rows };
+}
+
+/** 公式树（`derived_fields.formula` 的 JSON 形态），只取迁移需要的字段 */
+type LegacyFormula =
+  | { op: "num"; value: number }
+  | { op: "ref"; alias: string }
+  | { op: "agg"; fn: string; arg?: LegacyFormula }
+  | { op: "binary"; binop: "add" | "sub" | "mul" | "div"; left: LegacyFormula; right: LegacyFormula };
+
+const LEGACY_AGG: Record<string, string> = {
+  sum: "SUM",
+  count: "COUNT",
+  count_distinct: "COUNT(DISTINCT …)",
+  avg: "AVG",
+  min: "MIN",
+  max: "MAX",
+};
+
+/**
+ * 把旧的结构化公式渲染成**给人读的表达式文本**，作为业务口径的定义正文（§5.3）。
+ *
+ * 明确不做的事：
+ *   - 不尝试「公式 → 自然语言」的一对一翻译。公式只描述**怎么算数**，不描述
+ *     「哪些订单算数」「什么时间范围生效」「缺失值怎么办」——那些是业务语义，
+ *     只能在 `description` 里由人写。机械翻译出来的句子看起来完整、实际缺语义，
+ *     比留一段诚实的表达式文本更危险。
+ *   - 不认识的结构直接返回 null（调用方保留原 JSON 并标记待复核），不猜。
+ *
+ * 输入别名形如 `v`，渲染结果里保留别名，并在下方由输入绑定解释含义。
+ */
+function renderFormula(node: LegacyFormula): string | null {
+  const walk = (n: LegacyFormula): string | null => {
+    switch (n.op) {
+      case "num":
+        return String(n.value);
+      case "ref":
+        return n.alias;
+      case "agg": {
+        const name = LEGACY_AGG[n.fn];
+        if (!name || !n.arg) return null;
+        if (n.fn === "count_distinct") {
+          const inner = walk(n.arg);
+          return inner === null ? null : `COUNT(DISTINCT ${inner})`;
+        }
+        const inner = walk(n.arg);
+        return inner === null ? null : `${name}(${inner})`;
+      }
+      case "binary": {
+        const l = walk(n.left);
+        const r = walk(n.right);
+        if (l === null || r === null) return null;
+        const sym = { add: "+", sub: "-", mul: "*", div: "/" }[n.binop];
+        return `(${l} ${sym} ${r})`;
+      }
+      default:
+        return null;
+    }
+  };
+  return walk(node);
+}
+
+/**
+ * 把旧派生指标（`fields.kind = "derived"` + `derived_fields`）迁成业务口径（§5）。
+ *
+ * 迁移规则：
+ *   1. 名称 / 别名 / 关键词 / 标签 / 启用状态 / 状态 / 维护人 一并搬过来；
+ *   2. 输入绑定：旧 `inputs[]` 若**全部**指向原生字段，则原样迁成 `business_definition_inputs`；
+ *      只要有一个输入指向另一个派生字段（旧实现允许父子指标），这条口径就没有可执行的
+ *      原生字段绑定 —— 置空绑定并标记待复核，**不编造映射**（§5.4）；
+ *   3. 定义正文：优先用人工写的 `description`；没有时退化为渲染后的表达式文本；
+ *      两者都没有则写一句说明并标记待复核；
+ *   4. 原公式 JSON 一律**附在定义末尾**（代码块），无论是否渲染成功 ——
+ *      它是业务语义的唯一原始载体，丢掉就再也找不回来。
+ *
+ * 幂等：已迁移过的记录（`business_definitions.migrated_from` 命中）不重复插入。
+ * 旧表 `derived_fields` 本身由 `dropDerivedFieldsTable()` 在最后删除。
+ */
+async function migrateDerivedFieldsToBusinessDefinitions(): Promise<{ migrated: number; review: number } | null> {
+  const hasDerived = await client.execute(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'derived_fields'",
+  );
+  if (hasDerived.rows.length === 0) return null;
+
+  /**
+   * 幂等标记存在 `key` 上：迁移生成的口径 key 以 `legacy_` 开头且带旧字段 id，
+   * 不新增列（`business_definitions` 已经够大，迁移标记不值得占一列）。
+   */
+  const legacyKey = (fieldId: string) => `legacy_${fieldId.replace(/^fld_/, "")}`;
+
+  const rows = await client.execute(
+    `SELECT f.id AS id, f.key AS fkey, f.display_name AS display_name, f.enabled AS enabled,
+            f.aliases AS aliases, f.keywords AS keywords, f.tags AS tags,
+            d.description AS description, d.formula AS formula, d.inputs AS inputs,
+            d.code AS code, d.status AS status, d.owner AS owner
+       FROM fields f JOIN derived_fields d ON d.field_id = f.id
+      WHERE f.kind = 'derived'`,
+  );
+  if (rows.rows.length === 0) {
+    await client.execute("DROP TABLE derived_fields");
+    return { migrated: 0, review: 0 };
+  }
+
+  /** 原生字段集合：只有它们才能成为绑定，也是「这条口径能否执行」的判据 */
+  const nativeRows = await client.execute("SELECT field_id FROM native_fields");
+  const nativeIds = new Set(nativeRows.rows.map((r) => String(r.field_id)));
+
+  const exist = await client.execute("SELECT key FROM business_definitions");
+  const takenKeys = new Set(exist.rows.map((r) => String(r.key)));
+
+  let migrated = 0;
+  let review = 0;
+
+  for (const r of rows.rows) {
+    const fieldId = String(r.id);
+    if (takenKeys.has(legacyKey(fieldId))) continue; // 已迁移过
+
+    const parse = <T,>(raw: unknown, fallback: T): T => {
+      try {
+        const v = JSON.parse(String(raw ?? ""));
+        return (v ?? fallback) as T;
+      } catch {
+        return fallback;
+      }
+    };
+
+    const inputs = parse<{ alias: string; fieldId: string }[]>(r.inputs, []);
+    const formula = parse<LegacyFormula | null>(r.formula, null);
+    const description = String(r.description ?? "").trim();
+    const rendered = formula ? renderFormula(formula) : null;
+
+    /** 绑定只有当**每个**输入都能解析到原生字段时才完整（§2.3：口径不引用口径） */
+    const allNative = inputs.length > 0 && inputs.every((i) => nativeIds.has(String(i.fieldId)));
+    const brokenInputs = inputs.filter((i) => !nativeIds.has(String(i.fieldId))).map((i) => i.alias);
+
+    const parts: string[] = [];
+    if (description) parts.push(description);
+    else parts.push(`【迁移说明】原派生指标未填写业务说明，以下仅为公式的机械还原，业务语义需人工补全。`);
+    if (rendered) parts.push(`计算式：${rendered}`);
+    if (!allNative && inputs.length === 0 && !rendered) {
+      parts.push("（原记录既无说明也无可用公式）");
+    }
+    parts.push(
+      [
+        "原派生指标公式（JSON，迁移保留作原始依据）：",
+        "```json",
+        JSON.stringify(formula ?? {}, null, 2),
+        "```",
+      ].join("\n"),
+    );
+    if (brokenInputs.length > 0) {
+      parts.push(`【待复核】输入 ${brokenInputs.join("、")} 指向的不是原生字段（旧实现允许指标引用指标），未能自动建立绑定。`);
+    }
+
+    const needsReview = !allNative || (!description && !rendered) || Boolean(r.status === "draft");
+
+    const displayName = String(r.display_name || r.fkey || "").trim() || String(r.code || fieldId);
+    const parsedAliases = parse<unknown>(r.aliases, []);
+    const aliases = Array.isArray(parsedAliases) ? parsedAliases.filter((x): x is string => typeof x === "string") : [];
+    const parsedKeywords = parse<unknown>(r.keywords, []);
+    const keywords = Array.isArray(parsedKeywords) ? parsedKeywords.filter((x): x is string => typeof x === "string") : [];
+    const parsedTags = parse<unknown>(r.tags, []);
+    const tags = Array.isArray(parsedTags) ? parsedTags.filter((x): x is string => typeof x === "string") : [];
+
+    const id = `bd_${fieldId.replace(/^fld_/, "")}`;
+    await client.execute({
+      sql: `INSERT INTO business_definitions
+              (id, key, name, definition, aliases, keywords, tags, enabled, status, version, effective_from, owner, review_needed)
+            VALUES (?,?,?,?,?,?,?,?,?,'',0,?,?)`,
+      args: [
+        id,
+        legacyKey(fieldId),
+        displayName,
+        parts.join("\n\n"),
+        JSON.stringify(aliases),
+        JSON.stringify(keywords),
+        JSON.stringify(tags),
+        Number(r.enabled ?? 1),
+        String(r.status ?? "draft"),
+        String(r.owner ?? ""),
+        needsReview ? 1 : 0,
+      ],
+    });
+
+    // 只有完整的一组原生绑定才落库：残缺绑定会让口径「看起来能执行」而实际算错
+    if (allNative) {
+      for (let i = 0; i < inputs.length; i++) {
+        await client.execute({
+          sql: "INSERT INTO business_definition_inputs (id, definition_id, alias, field_id, position) VALUES (?,?,?,?,?)",
+          args: [`bdi_${fieldId.replace(/^fld_/, "")}_${i}`, id, String(inputs[i].alias), String(inputs[i].fieldId), i],
+        });
+      }
+    }
+
+    takenKeys.add(legacyKey(fieldId));
+    migrated++;
+    if (needsReview) review++;
+  }
+
+  await client.execute("DROP TABLE derived_fields");
+  return { migrated, review };
+}
+
+/**
+ * 删除 `derived_fields`（旧派生指标的公式存储）。
+ *
+ * 为什么删（§5.6）：它支撑的是「指标 = 可执行派生字段」这个已被取代的产品方向，
+ * 对应一整条执行期链路：`compileDerived()` 编译 → `expandDerivedFields()` 在 `execute_sql`
+ * 里按名称扫描并替换 SQL。那套机制分不清指标引用、物理列名与 SQL 别名，
+ * 也无法表达带条件的业务规则。现在业务语义归 `business_definitions`，
+ * **平台不再把任何名称展开成 SQL**。
+ *
+ * 前置条件：`migrateDerivedFieldsToBusinessDefinitions()` 已经搬走需要保留的内容
+ * （每一步都把原始公式 JSON 附在口径定义里）。这里只是把空壳表删掉。
+ *
+ * 幂等：表已不存在时返回 null。
+ */
+async function dropDerivedFieldsTable(): Promise<number | null> {
+  const exists = await client.execute(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'derived_fields'",
+  );
+  if (exists.rows.length === 0) return null;
+  const counted = await client.execute("SELECT count(*) AS n FROM derived_fields");
+  const rows = Number(counted.rows[0]?.n ?? 0);
+  await client.execute("DROP TABLE derived_fields");
+  return rows;
 }
 
 /**
@@ -629,23 +886,24 @@ async function purgeOrphanObjects(): Promise<{ tables: number; relations: number
     });
   }
 
-  // ③ 字段实体：被指标引用的保留并停用，其余删除
+  // ③ 字段实体：被业务口径引用的保留并停用，其余删除
   const fieldRows = await client.execute({
     sql: `SELECT id FROM fields WHERE object_id IN (${placeholders})`,
     args: tableIds,
   });
   const fieldIds = fieldRows.rows.map((r) => String(r.id));
   if (fieldIds.length > 0) {
-    const dRows = await client.execute("SELECT inputs FROM derived_fields");
+    /**
+     * 只认**业务口径**的输入绑定。`derived_fields` 已在下线之列，
+     * 它引用过谁的字段不再重要——引用方（派生指标）本身就要被迁移 / 删除。
+     */
+    const bdiExists = await client.execute(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'business_definition_inputs'",
+    );
     const referenced = new Set<string>();
-    for (const d of dRows.rows) {
-      try {
-        for (const inp of JSON.parse(String(d.inputs ?? "[]")) as { fieldId?: string }[]) {
-          if (inp.fieldId) referenced.add(inp.fieldId);
-        }
-      } catch {
-        // 坏数据忽略
-      }
+    if (bdiExists.rows.length > 0) {
+      const dRows = await client.execute("SELECT field_id FROM business_definition_inputs");
+      for (const d of dRows.rows) referenced.add(String(d.field_id));
     }
     const keep = fieldIds.filter((fid) => referenced.has(fid));
     const removable = fieldIds.filter((fid) => !referenced.has(fid));
@@ -836,6 +1094,8 @@ export async function verifySchema(): Promise<string[]> {
     byTable.set(c.table, [...(byTable.get(c.table) ?? []), c.column]);
   }
   for (const [table, wanted] of byTable) {
+    // 已下线的表不该再被校验：它们的 COLUMNS 条目只为「老库升级」保留
+    if (DROPPED_TABLES.has(table)) continue;
     const info = await client.execute(`PRAGMA table_info(${table})`);
     if (info.rows.length === 0) {
       missing.push(`${table}（整表缺失）`);
@@ -845,7 +1105,7 @@ export async function verifySchema(): Promise<string[]> {
     for (const col of wanted) if (!have.has(col)) missing.push(`${table}.${col}`);
   }
   // 独立建表（不通过 COLUMNS 补列）的关键表
-  for (const t of ["field_tags"]) {
+  for (const t of ["field_tags", "business_definitions", "business_definition_inputs"]) {
     const info = await client.execute(`PRAGMA table_info(${t})`);
     if (info.rows.length === 0) missing.push(`${t}（整表缺失）`);
   }
@@ -958,8 +1218,11 @@ export async function cleanMachineTranslatedNames(dryRun = false): Promise<{ id:
 /**
  * 把 `fields.object_id` 从 NOT NULL 改为可空。
  *
- * 指标是「派生字段」，由多个表的字段组合计算得出，**不归属任何单张表**，
- * 所以它的 object_id 为 null。SQLite 不支持直接改列约束，只能重建表。
+ * 历史原因：指标曾是「派生字段」，由多个表的字段组合计算得出、**不归属任何单张表**，
+ * 所以它的 object_id 为 null。指标现已迁出为独立的 `business_definitions`，
+ * 新数据里不会再有空 object_id；但**已存在的旧行**仍有 null，
+ * 而 NOT NULL 约束会让它们在下一次扫描 upsert 时炸掉。SQLite 不支持直接改列约束，
+ * 只能重建表。
  * 该迁移幂等：已是可空时直接返回 false。
  */
 async function makeFieldsObjectIdNullable(): Promise<boolean> {
@@ -988,7 +1251,7 @@ async function makeFieldsObjectIdNullable(): Promise<boolean> {
   )`);
   await client.execute("INSERT INTO fields SELECT * FROM fields_old");
   await client.execute("DROP TABLE fields_old");
-  // 原生字段在同表内 key 唯一；派生字段不归属表，不参与该约束
+  // 原生字段在同表内 key 唯一（部分索引：object_id 为空的历史派生行不参与）
   await client.execute("CREATE UNIQUE INDEX IF NOT EXISTS fields_uq ON fields(object_id, key) WHERE object_id IS NOT NULL");
   await client.execute("CREATE INDEX IF NOT EXISTS fields_kind_idx ON fields(kind)");
   return true;

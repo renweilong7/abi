@@ -79,13 +79,37 @@ export function Toaster() {
 }
 
 /** 统一的 fetch 封装：自动抛错并带出后端 message */
+/**
+ * API 错误：除了一句 `message`，还带上服务端给的**逐条**校验问题 `issues`。
+ *
+ * 为什么需要：业务口径之类的表单会一次报出多条问题（变量名重复 + 标签不在词表 + 同名口径…），
+ * 只显示第一条会让人改一个、提交一次、再看到下一条。`Error` 本身不携带结构化数据，
+ * 所以挂一个子类出来——调用方 `instanceof ApiError` 就能拿到全部 issues。
+ */
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    public readonly status: number,
+    public readonly issues: string[] = [],
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
 export async function api<T = unknown>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
     headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
   });
   const text = await res.text();
-  const data = text ? (JSON.parse(text) as T & { error?: string }) : ({} as T & { error?: string });
-  if (!res.ok) throw new Error((data as { error?: string }).error || `请求失败（${res.status}）`);
+  const data = text ? (JSON.parse(text) as T & { error?: string; issues?: string[] }) : ({} as T & { error?: string; issues?: string[] });
+  if (!res.ok) {
+    throw new ApiError(
+      (data as { error?: string }).error || `请求失败（${res.status}）`,
+      res.status,
+      Array.isArray((data as { issues?: string[] }).issues) ? (data as { issues: string[] }).issues : [],
+    );
+  }
   return data as T;
 }

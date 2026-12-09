@@ -1,7 +1,7 @@
 import { redirect } from "next/navigation";
 import { db } from "@/server/db";
 import { datasources, objects } from "@/server/db/schema";
-import { loadAllDerivedFields } from "@/server/fields/store";
+import { loadRecallableDefinitions } from "@/server/govern/business-definitions";
 import { loadDomains, domainByObject } from "@/server/govern/field-assets";
 import { eq } from "drizzle-orm";
 import { can, getSessionUser } from "@/server/auth";
@@ -96,15 +96,19 @@ export default async function ChatPage({
 /**
  * 示例问题：来自**真实存在的资产**。
  *
- * 拿不到指标就不硬编「订单量 / 销售额」——那个库里没有，点进去只会得到「找不到」。
+ * 拿不到可召回的业务口径就不硬编「订单量 / 销售额」——那个库里没有，点进去只会得到「找不到」。
  * 表级示例按范围挑：用户带了库就在那个库里挑，否则在全部可问表里挑——
  * 不设范围时给一个「只在某个库才有」的表反而会让 Agent 去猜别的库。
  */
 async function buildSamples(datasourceId: string, askableIds: string[]): Promise<{ q: string; tag: string }[]> {
   const out: { q: string; tag: string }[] = [];
-  const certifiedMetrics = (await loadAllDerivedFields()).filter((f) => f.derived?.status === "certified" && f.enabled).slice(0, 20);
-  for (const m of certifiedMetrics.slice(0, 2)) {
-    out.push({ q: `${m.displayName || m.key}按业务维度分组对比，标出排名前 10`, tag: "指标" });
+  /**
+   * 取**已认证**的业务口径做示例：认证过的口径是有人核对过含义的，
+   * 拿它出题不会像草稿那样把模型引到一个还没定下来的说法上。
+   */
+  const certifiedDefinitions = (await loadRecallableDefinitions()).filter((d) => d.status === "certified").slice(0, 20);
+  for (const d of certifiedDefinitions.slice(0, 2)) {
+    out.push({ q: `${d.name}按业务维度分组对比，标出排名前 10`, tag: "业务口径" });
   }
 
   const askable = new Set(askableIds);

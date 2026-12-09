@@ -270,6 +270,7 @@
         "table": "fact_orders",
         "column": "pay_amount",
         "aggregation": "sum",
+        "formula": "SUM(pay_amount)；按维度分组时写 GROUP BY 该维度",
         "format": "currency",
         "unit": "元",
         "status": "certified",
@@ -281,6 +282,7 @@
         "table": "fact_orders",
         "column": "order_id",
         "aggregation": "count_distinct",
+        "formula": "COUNT(DISTINCT order_id)",
         "format": "integer",
         "unit": "单",
         "status": "certified",
@@ -292,6 +294,7 @@
         "table": "fact_orders",
         "column": "pay_amount",
         "aggregation": "avg",
+        "formula": "SUM(pay_amount) / COUNT(DISTINCT order_id)。注意不是 AVG(pay_amount)：AVG 是逐单取平均后再取平均，与「总销售额 / 订单数」只在单笔金额分布均匀时才接近。",
         "format": "currency",
         "unit": "元",
         "status": "certified",
@@ -303,12 +306,14 @@
         "table": "fact_order_items",
         "column": "quantity",
         "aggregation": "sum",
+        "formula": "SUM(quantity)",
         "format": "integer",
         "unit": "件",
         "status": "draft",
         "description": "订单明细的销售件数合计（明细表不含订单状态，与「各渠道销售额」不是同一口径）。"
       }
-    ]
+    ],
+    "_comment": "业务口径（docs/business-definitions-design.md）：每条是 business_definitions 的一条定义 + 一个原生字段输入绑定。formula 是写进定义的「计算方式」文本，供模型自己写 SQL；平台不解析它。"
   },
   "glossary": [
     {
