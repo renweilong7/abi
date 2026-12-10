@@ -408,6 +408,7 @@ resolveRunAccess(runId: string, userId: string): Promise<
 ```
 - 查 `query_runs`：`user_id = ctx.user.id AND status='success'`，`(cache_active=1 AND expires_at > now)` → `resultCached`。
 - 返回 `{ runs: [{ runId, label, datasourceId, sourceRunIds, columns, maskedColumns, totalRows, isComplete, resultCached, inputSql, createdAt, expiresAt }] }`。
+  （血统 `sourceTables` 只落库给内部 JOIN 治理用，不回传给模型，见 `domain-and-crossdb-design.md` §3.1。）
 - `resultCached=false` 时照样返回 `inputSql` —— 隔天续聊时模型能直接改写重跑。
 - **这是「取消 saveAs」后的关键补偿**：模型没有可命名的中间结果，靠这个工具找「之前算过什么」。
 

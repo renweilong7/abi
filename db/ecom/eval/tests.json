@@ -456,13 +456,12 @@
     {
       "id": "T24b",
       "name": "execute_sql · 记录结果血统（sourceTables）",
-      "why": "工作区里的 JOIN 只能看到 run_cache.<runId>，而 JOIN 治理校验按物理表名查关联图。没有这层映射，工作区 JOIN 就是治理盲区——模型把 order_no 连到 order_id 既不会被发现、也不会报警，只会得到一份看起来合理的错误答案。",
+      "why": "工作区里的 JOIN 只能看到 run_cache.<runId>，而 JOIN 治理校验按物理表名查关联图。没有这层映射，工作区 JOIN 就是治理盲区——模型把 order_no 连到 order_id 既不会被发现、也不会报警，只会得到一份看起来合理的错误答案。血统属于后台内部实现，不回传给模型：用例只校验台账写入，不校验 list_query_runs 的返回。",
       "pre": { "tool": "execute_sql", "args": { "sql": "SELECT o.order_id, i.quantity FROM fact_orders o JOIN fact_order_items i ON o.order_id = i.order_id LIMIT 5" } },
       "call": { "tool": "list_query_runs", "args": { "limit": 5 } },
       "as": "admin",
       "expect": [
-        { "kind": "list_runs_contains", "runId": "$pre.runId" },
-        { "kind": "topk_contains", "field": "runs[].sourceTables[].name", "k": 5, "values": ["fact_orders", "fact_order_items"], "optional": true, "softNote": "两张表都应出现在血统里（顶层只看最近 5 条，按需调整）" }
+        { "kind": "list_runs_contains", "runId": "$pre.runId" }
       ]
     },
     {

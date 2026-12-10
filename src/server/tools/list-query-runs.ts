@@ -32,15 +32,17 @@ export type QueryRunSummary = {
   runId: string;
   label: string;
   datasourceId: string;
-  /** 该次计算引用的上游结果 */
+  /** 该次计算引用的上游结果（血统由后台沿这条链自动继承，不需要模型手动搬运） */
   sourceRunIds: string[];
   /**
-   * 这条结果最终读到的**物理源表**（血统）。
-   *
-   * 对 workspace 查询尤其有用：它的 SQL 里只有 `abi://run_xxx`，
-   * 光看 SQL 不知道数据到底来自哪几张表。
+   * 刻意**不下发** `sourceTables`（血统）：
+   *   - 它属于平台内部实现——workspace JOIN 治理校验在 `execute_sql` 里已按血统自动完成；
+   *   - 模型拿到它也做不了任何事，因为要让查询带上血统，唯一动作就是重新
+   *     `execute_sql` 并写 `abi://<runId>`，此时血统会被自动继承（见 `execute-sql.ts`
+   *     的 `resolveSourceTables`）；
+   *   - 默认 10 条 × 对象数组纯属 token 开销。
+   * 落库仍在 `query_runs.source_tables`，内部按需读取（`RunMeta.sourceTables`）。
    */
-  sourceTables: { datasourceId: string; schema: string; name: string }[];
   columns: { name: string; dataType: string; role?: string }[];
   maskedColumns: string[];
   totalRows: number;
@@ -97,7 +99,6 @@ export async function listQueryRuns(input: ListQueryRunsInput, ctx: ToolContext)
       label: r.label || "",
       datasourceId: r.datasourceId ?? "",
       sourceRunIds: safeJson<string[]>(r.sourceRunIds, []),
-      sourceTables: safeJson<QueryRunSummary["sourceTables"]>(r.sourceTables, []),
       columns: safeJson<QueryRunSummary["columns"]>(r.columnsJson, []),
       maskedColumns: safeJson<string[]>(r.maskedColumns, []),
       totalRows: r.rowCount,

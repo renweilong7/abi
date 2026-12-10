@@ -257,8 +257,11 @@ search_assets(domains=["aftersales"],  query="退货率")
 - 工作区：**继承上游 run 的 `sourceTables` 取并集（传递闭包）**，
   多层合并也不会丢最初的物理表
 
-`list_query_runs` 同时暴露该字段：工作区的 SQL 里只有 `abi://run_x`，
-光看 SQL 不知道数据来自哪几张表。
+`query_runs.source_tables` **只落库、不通过 `list_query_runs` 回传给模型**：
+它服务于平台内部（工作区 JOIN 治理校验把 `run_cache.<runId>` 翻译回物理表），
+而模型侧血统由后台自动继承——模型只要写 `abi://<run_x>`，不需要、也搬不动这层信息。
+工作区 SQL 里只有 `abi://run_x` 不影响模型：要重算就按 `inputSql` 重跑，
+要追数据来源就沿 `sourceRunIds` 往回看。
 
 ### 3.2 工作区 JOIN 也有治理校验
 

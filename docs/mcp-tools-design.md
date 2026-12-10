@@ -1502,6 +1502,10 @@ totalRows, isComplete, resultCached, inputSql, createdAt, expiresAt }], hasMore,
 
 关键：`resultCached=false` 时**照样返回 `inputSql`** —— 隔天续聊时照着它重跑即可恢复。
 
+**刻意不下发血统 `sourceTables`**：它落库在 `query_runs.source_tables`，只供平台内部
+（工作区 JOIN 治理校验）使用；模型侧血统由 `execute_sql` 沿 `abi://<runId>` 自动继承，
+下发一个模型无法搬运的对象数组只是 token 开销。
+
 ---
 
 
