@@ -232,8 +232,9 @@ export const DDL: string[] = [
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL,
     title TEXT NOT NULL DEFAULT '新的问数',
+    -- 会话模式：ask（智能问数）| govern（资产治理）。老库由 migrate.ts 补列
+    mode TEXT NOT NULL DEFAULT 'ask',
     scope TEXT NOT NULL DEFAULT '{}',
-    datasource_id TEXT,
     context TEXT NOT NULL DEFAULT '{}',
     clarify_checkpoint TEXT NOT NULL DEFAULT '',
     pinned INTEGER NOT NULL DEFAULT 0,
@@ -241,16 +242,6 @@ export const DDL: string[] = [
     updated_at INTEGER NOT NULL DEFAULT (unixepoch())
   )`,
   `CREATE INDEX IF NOT EXISTS conv_user_idx ON conversations(user_id, updated_at)`,
-  `CREATE TABLE IF NOT EXISTS messages (
-    id TEXT PRIMARY KEY,
-    conversation_id TEXT NOT NULL,
-    role TEXT NOT NULL,
-    content TEXT NOT NULL,
-    payload TEXT NOT NULL DEFAULT '{}',
-    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
-    seq INTEGER NOT NULL DEFAULT 0
-  )`,
-  `CREATE INDEX IF NOT EXISTS msg_conv_idx ON messages(conversation_id, seq, created_at)`,
   `CREATE TABLE IF NOT EXISTS query_runs (
     id TEXT PRIMARY KEY,
     conversation_id TEXT,
@@ -316,6 +307,28 @@ export const DDL: string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS turns_conv_idx ON turns(conversation_id, seq)`,
   `CREATE INDEX IF NOT EXISTS turns_user_idx ON turns(user_id, created_at)`,
+  /* AI 辅助治理：提案持久化（docs/ai-governance-design.md §5.2）。
+     `conversations.mode` 不走这里——它是老表补列，见 migrate.ts 的 COLUMNS。 */
+  `CREATE TABLE IF NOT EXISTS governance_proposals (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    operations_json TEXT NOT NULL,
+    preview_json TEXT NOT NULL,
+    before_snapshot_json TEXT NOT NULL DEFAULT '[]',
+    user_edits_json TEXT NOT NULL DEFAULT '{}',
+    error_message TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    resolved_at INTEGER,
+    reverted_at INTEGER
+  )`,
+  `CREATE INDEX IF NOT EXISTS gov_prop_conv_idx ON governance_proposals(conversation_id, created_at)`,
+  `CREATE INDEX IF NOT EXISTS gov_prop_turn_idx ON governance_proposals(turn_id)`,
+  `CREATE INDEX IF NOT EXISTS gov_prop_user_idx ON governance_proposals(user_id, status)`,
   `CREATE TABLE IF NOT EXISTS personal_tokens (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL,

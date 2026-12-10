@@ -36,6 +36,7 @@
 | [field-entity-design.md](field-entity-design.md) | **历史稿**：其「指标 = 可执行派生字段」方向已于 2026-12-09 被 `business-definitions-design.md` 取代，公式引擎与执行期展开均已删除 | 0 处 |
 | [semantic-assets-concept.md](semantic-assets-concept.md) | 概念定稿，部分落地 | 4 处 |
 | [search-assets-recall-implementation-plan.md](search-assets-recall-implementation-plan.md) | 已实施（2026-12-09）。⚠️ 其中 §6.3 的 `metrics[]` 指标召回已被 `business-definitions-design.md` 取代（现为 `businessDefinitions[]`）；表召回与打分部分仍然有效 | 0 处（`tools/search-assets.ts` 注释指向它） |
+| [agent-debug-breakpoints.md](agent-debug-breakpoints.md) | 现行：一次提问的全链路断点清单（提问入口 / 上下文装配 / 工具与 MCP / 核心 loop / 状态 / 持久化），行号已逐条核对 | 0 处（开发者工具文档） |
 | [business-definitions-design.md](business-definitions-design.md) | **已实施**（2026-12-09，阶段 A–D）：业务口径为独立语义资产（名称 / 定义文本 / 原生字段绑定），经 `search_assets` 的 `businessDefinitions[]` 下发；旧派生字段的公式存储与执行期展开已删除 | 多处（`govern/business-definitions.ts`、`tools/search-assets.ts`、`db/schema.ts`…） |
 
 ## 4. 历史稿（中间设计方案，保留备查）

@@ -9,10 +9,18 @@
  * 追问时无法接上下文、左侧列表也退化成流水账。现在最外层是会话，轮次天然有序。
  */
 import { db } from "@/server/db";
-import { conversations, messages, modelConfigs, turns } from "@/server/db/schema";
+import { conversations, governanceProposals, modelConfigs, turns } from "@/server/db/schema";
 import { and, desc, eq, sql } from "drizzle-orm";
 import { nowSeconds } from "@/lib/utils";
 import type { TaskEvidence, TaskInput, TaskOutcome, TaskPhase, TaskScope, TaskStep, TaskStatus, TraceItem } from "./run-stream";
+
+/** 会话模式：智能问数 / 资产治理（见 docs/ai-governance-design.md §2 决策 1） */
+export type ConversationMode = "ask" | "govern";
+
+/** 模式取值的唯一校验口：非法值一律回落 ask（老库 / 脏数据不会让页面白屏） */
+export function normalizeMode(raw: string | null | undefined): ConversationMode {
+  return raw === "govern" ? "govern" : "ask";
+}
 
 export type TurnRecord = {
   id: string;
@@ -42,6 +50,8 @@ export type TurnRecord = {
 export type ConversationRecord = {
   id: string;
   title: string;
+  /** ask | govern：左侧会话列表按模式分组，两种模式的历史不混在一起 */
+  mode: ConversationMode;
   /** 会话级可选范围（首次提问时确定，追问沿用） */
   scope: TaskScope;
   /** 最近一轮实际用到的数据源名（多个用「、」连接）；没有显示意义的旧字段名保留 */
@@ -61,14 +71,18 @@ export async function createConversation(params: {
   title: string;
   /** 可选的会话级范围；不给就是「全部可问范围」 */
   scope?: TaskScope;
+  /** 会话模式；不传 = ask（与存量会话的迁移默认值一致） */
+  mode?: ConversationMode;
 }): Promise<ConversationRecord> {
   const id = `conv_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
   const now = nowSeconds();
   const scope = normalizeScope(params.scope);
+  const mode = normalizeMode(params.mode);
   await db.insert(conversations).values({
     id,
     userId: params.userId,
     title: params.title.slice(0, 60) || "新的会话",
+    mode,
     scope: JSON.stringify(scope),
     createdAt: now,
     updatedAt: now,
@@ -76,6 +90,7 @@ export async function createConversation(params: {
   return {
     id,
     title: params.title.slice(0, 60),
+    mode,
     scope,
     datasourceName: null,
     turnCount: 0,
@@ -101,36 +116,25 @@ export async function getConversation(id: string, userId: string) {
  * 一次查询带出轮次数与最近摘要，避免前端 N+1：
  * 左栏要展示「3 轮 · 最后一条结论」，逐条再查会随会话数线性变慢。
  */
-export async function listConversations(userId: string): Promise<ConversationRecord[]> {
+export async function listConversations(userId: string, mode: ConversationMode = "ask"): Promise<ConversationRecord[]> {
   const rows = await db
     .select({
       id: conversations.id,
       title: conversations.title,
+      mode: conversations.mode,
       scope: conversations.scope,
       createdAt: conversations.createdAt,
       updatedAt: conversations.updatedAt,
       /**
-       * 轮次数与最近摘要：优先取 `turns`（新链路），
-       * 没有 turns 的旧会话回落到 `messages`（旧链路），否则历史会话在列表里会显示「0 轮」。
+       * 轮次数与最近摘要：全部来自 `turns`。
        *
-       * ⚠️ 子查询里不能用 `conversations.id`：drizzle 在外层 select 的别名作用域下
+       * ⚠️ 子查询里不能用裸 `id`：drizzle 在外层 select 的别名作用域下
        * 会把它渲染成**裸列名** `"id"`，子查询里就变成了 `t.id`（turns.id），条件恒假、计数恒 0（实测）。
        * 必须写全限定名 `conversations.id`。
        */
-      /**
-       * 新链路优先（turns），旧会话回落到 messages。
-       * 用 CASE WHEN 而不是 UNION ALL：后者在 drizzle 的类型映射下会被当成单值返回，
-       * 实测旧会话恒为 0。
-       */
-      turnCount: sql<number>`CASE
-        WHEN (SELECT COUNT(*) FROM turns t WHERE t.conversation_id = conversations.id) > 0
-          THEN (SELECT COUNT(*) FROM turns t WHERE t.conversation_id = conversations.id)
-        ELSE (SELECT COUNT(*) FROM messages m
-               WHERE m.conversation_id = conversations.id AND m.role = 'assistant')
-      END`,
+      turnCount: sql<number>`(SELECT COUNT(*) FROM turns t WHERE t.conversation_id = conversations.id)`,
       lastSummary: sql<string>`COALESCE(
         (SELECT t.summary FROM turns t WHERE t.conversation_id = conversations.id ORDER BY t.seq DESC LIMIT 1),
-        (SELECT m.content FROM messages m WHERE m.conversation_id = conversations.id AND m.role = 'assistant' ORDER BY m.seq DESC, m.created_at DESC LIMIT 1),
         ''
       )`,
       /**
@@ -141,18 +145,18 @@ export async function listConversations(userId: string): Promise<ConversationRec
        */
       datasourceName: sql<string>`COALESCE(
         (SELECT t.datasource_name FROM turns t WHERE t.conversation_id = conversations.id ORDER BY t.seq DESC LIMIT 1),
-        (SELECT d.name FROM datasources d WHERE d.id = ${conversations.datasourceId}),
         ''
       )`,
     })
     .from(conversations)
-    .where(eq(conversations.userId, userId))
+    .where(and(eq(conversations.userId, userId), eq(conversations.mode, mode)))
     .orderBy(desc(conversations.updatedAt))
     .limit(100);
 
   return rows.map((r) => ({
     id: r.id,
     title: r.title,
+    mode: normalizeMode(r.mode),
     scope: parseScope(r.scope),
     datasourceName: r.datasourceName || null,
     turnCount: Number(r.turnCount ?? 0),
@@ -173,6 +177,12 @@ export async function deleteConversation(id: string, userId: string): Promise<vo
   const conv = await getConversation(id, userId);
   if (!conv) return;
   await db.delete(turns).where(eq(turns.conversationId, id));
+  /**
+   * 提案随会话一起删：它没有独立的生命周期（审批入口就是历史对话里的那张卡）。
+   * 不删的话，`governance_proposals` 会留下指向不存在会话的孤儿行，
+   * 「按会话回放提案」与「本人待审批数」都会失真。
+   */
+  await db.delete(governanceProposals).where(eq(governanceProposals.conversationId, id));
   await db.delete(conversations).where(eq(conversations.id, id));
 }
 
@@ -277,15 +287,7 @@ export async function listTurns(conversationId: string, userId: string): Promise
   const conv = await getConversation(conversationId, userId);
   if (!conv) return [];
   const rows = await db.select().from(turns).where(eq(turns.conversationId, conversationId)).orderBy(turns.seq);
-  if (rows.length > 0) return rows.map(hydrate);
-  /**
-   * 兼容：这条会话下还没有 `turns` 记录，说明它是旧链路的产物（内容在 `messages` 里）。
-   *
-   * 旧会话不该在界面上凭空消失 —— 用户点进去看到的应该是它原本的对话。
-   * 这里把 messages 按「用户提问 + 紧随其后的助手回答」重建成轮次；
-   * 旧 payload 里若有 Agent 的结构化结果（summary/explanation/outcome）就一并还原。
-   */
-  return legacyTurnsFromMessages(conversationId);
+  return rows.map(hydrate);
 }
 
 export async function getTurn(id: string, userId: string): Promise<TurnRecord | null> {
@@ -402,102 +404,6 @@ function parseJson<T>(raw: string, fallback: T): T {
 }
 
 export type { TaskEvidence, TaskInput, TaskOutcome, TaskPhase, TaskScope, TaskStatus, TaskStep, TraceItem };
-
-/**
- * 从 `messages` 表重建旧会话的轮次（只读兼容，不写回 turns 表）。
- *
- * 形状尽量对齐 `TurnRecord`：旧记录没有步骤时间线，`steps` 为空数组，
- * 前端会渲染成「未调用工具」——这是如实反映，好过伪造一条看起来完整的轨迹。
- */
-async function legacyTurnsFromMessages(conversationId: string): Promise<TurnRecord[]> {
-  const rows = await db
-    .select()
-    .from(messages)
-    .where(eq(messages.conversationId, conversationId))
-    .orderBy(messages.seq, messages.createdAt);
-
-  const out: TurnRecord[] = [];
-  let pendingQuestion: string | null = null;
-  for (const m of rows) {
-    if (m.role === "user") {
-      pendingQuestion = m.content;
-      continue;
-    }
-    if (m.role !== "assistant") continue;
-    const payload = parseJson<Record<string, unknown>>(m.payload, {});
-    const summary =
-      (typeof payload.summary === "string" && payload.summary) ||
-      (typeof payload.title === "string" && payload.title) ||
-      (typeof payload.reply === "string" && payload.reply) ||
-      "";
-    const explanation =
-      (typeof payload.explanation === "string" && payload.explanation) ||
-      (typeof payload.reply === "string" && payload.reply) ||
-      m.content;
-    if (!summary && !explanation) {
-      pendingQuestion = null;
-      continue;
-    }
-    out.push({
-      id: m.id,
-      conversationId,
-      seq: out.length + 1,
-      question: pendingQuestion ?? "",
-      scope: {},
-      datasourceIds: typeof payload.datasourceId === "string" && payload.datasourceId ? [payload.datasourceId] : [],
-      datasourceId: typeof payload.datasourceId === "string" ? payload.datasourceId : "",
-      datasourceName: "",
-      status: typeof payload.error === "string" && payload.error ? "error" : "success",
-      summary: String(summary),
-      explanation: String(explanation),
-      steps: [],
-      phases: [],
-      outcome:
-        payload.outcome && typeof payload.outcome === "object"
-          ? (payload.outcome as TaskOutcome)
-          : buildLegacyOutcome(payload),
-      trace: [],
-      error: typeof payload.error === "string" ? payload.error : "",
-      durationMs: typeof payload.durationMs === "number" ? payload.durationMs : 0,
-      createdAt: m.createdAt,
-    });
-    pendingQuestion = null;
-  }
-  return out;
-}
-
-/** 旧 payload → 成果（尽量还原可展示的部分） */
-function buildLegacyOutcome(payload: Record<string, unknown>): TaskOutcome | null {
-  const rows = Array.isArray(payload.rows) ? (payload.rows as Record<string, unknown>[]) : [];
-  const columns = Array.isArray(payload.columns) ? (payload.columns as { name: string; type: string }[]) : [];
-  const sql = typeof payload.sql === "string" ? payload.sql : typeof payload.guardedSql === "string" ? payload.guardedSql : "";
-  if (rows.length === 0 && !sql) return null;
-  const chartType = typeof payload.chart === "string" ? payload.chart : "table";
-  return {
-    summary: typeof payload.summary === "string" ? payload.summary : "",
-    explanation: typeof payload.explanation === "string" ? payload.explanation : "",
-    chart: {
-      type: (["line", "bar", "pie", "table", "kpi"].includes(chartType) ? chartType : "table") as TaskOutcome["chart"]["type"],
-      xField: typeof payload.xField === "string" ? payload.xField : undefined,
-      yFields: Array.isArray(payload.yFields) ? (payload.yFields as string[]) : undefined,
-    },
-    dataset: rows.length
-      ? { columns, rows, totalRows: rows.length, hasMore: false }
-      : undefined,
-    query: sql
-      ? {
-          sql,
-          executedSql: sql,
-          rowFilters: [],
-          columnMasks: [],
-          defaultFilters: [],
-          limitAppended: false,
-          warnings: Array.isArray(payload.warnings) ? (payload.warnings as string[]) : [],
-        }
-      : undefined,
-    warnings: Array.isArray(payload.warnings) ? (payload.warnings as string[]) : [],
-  };
-}
 
 /**
  * 是否已配置可用模型（页面据此提示去「模型管理」）。

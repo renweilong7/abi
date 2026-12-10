@@ -38,7 +38,9 @@ const COLUMNS: { table: string; column: string; ddl: string }[] = [
   // 结果血统：这条 run 实际读过哪些物理表（JSON SourceTableRef[]）。
   // 工作区里的 JOIN 只能看到 run_cache.<runId>，靠它翻译回物理表名才能做治理校验。
   { table: "query_runs", column: "source_tables", ddl: "ALTER TABLE query_runs ADD COLUMN source_tables TEXT NOT NULL DEFAULT '[]'" },
-  { table: "messages", column: "seq", ddl: "ALTER TABLE messages ADD COLUMN seq INTEGER NOT NULL DEFAULT 0" },
+  // 会话模式：ask（智能问数）| govern（资产治理）。模式隔离提示词与工具集，见 docs/ai-governance-design.md §2
+  // 存量会话一律为 ask —— 治理模式是新增能力，不能让老会话突然多出治理工具。
+  { table: "conversations", column: "mode", ddl: "ALTER TABLE conversations ADD COLUMN mode TEXT NOT NULL DEFAULT 'ask'" },
   // 澄清 checkpoint：独立于 conversations.context，避免被成功轮的 bumpConversation 覆盖
   { table: "conversations", column: "clarify_checkpoint", ddl: "ALTER TABLE conversations ADD COLUMN clarify_checkpoint TEXT NOT NULL DEFAULT ''" },
   { table: "columns", column: "role", ddl: "ALTER TABLE columns ADD COLUMN role TEXT NOT NULL DEFAULT 'none'" },
@@ -200,6 +202,10 @@ export async function migrate(): Promise<string[]> {
     "CREATE INDEX IF NOT EXISTS run_gc_idx ON query_runs(expires_at) WHERE cache_active = 1",
     // 资产面板按轮次取「这一句提问跑过哪些查询」
     "CREATE INDEX IF NOT EXISTS run_turn_idx ON query_runs(turn_id) WHERE turn_id != ''",
+    // AI 辅助治理：提案卡的读取路径是按会话倒序（历史对话回放）、按状态审批
+    "CREATE INDEX IF NOT EXISTS gov_prop_conv_idx ON governance_proposals(conversation_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS gov_prop_turn_idx ON governance_proposals(turn_id)",
+    "CREATE INDEX IF NOT EXISTS gov_prop_user_idx ON governance_proposals(user_id, status)",
   ]) {
     try {
       await client.execute(stmt);
@@ -1105,7 +1111,7 @@ export async function verifySchema(): Promise<string[]> {
     for (const col of wanted) if (!have.has(col)) missing.push(`${table}.${col}`);
   }
   // 独立建表（不通过 COLUMNS 补列）的关键表
-  for (const t of ["field_tags", "business_definitions", "business_definition_inputs"]) {
+  for (const t of ["field_tags", "business_definitions", "business_definition_inputs", "governance_proposals"]) {
     const info = await client.execute(`PRAGMA table_info(${t})`);
     if (info.rows.length === 0) missing.push(`${t}（整表缺失）`);
   }

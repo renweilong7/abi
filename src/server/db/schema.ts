@@ -8,7 +8,7 @@
  *   数据目录    objects（扫描而来）；字段实体统一在 fields / native_fields
  *   数据治理    （指标已统一为 fields 的派生字段；质量规则已移除，见 db/migrate.ts）
  *   语义层      semantic_relations（同义词已并入表/字段的别名；semantic_tables 已并入 objects.enabled）
- *   智能问数    model_configs / conversations / messages / query_runs
+ *   智能问数    model_configs / conversations / turns / query_runs
  */
 import { sqliteTable, text, integer, real, index, uniqueIndex } from "drizzle-orm/sqlite-core";
 import { sql } from "drizzle-orm";
@@ -642,8 +642,6 @@ export const conversations = sqliteTable(
      * 它不是「这个库的会话」——实际用到哪些库见 `evidence.datasources`。
      */
     scope: text("scope").notNull().default("{}"),
-    /** 【遗留】旧链路强制单库时的字段，已不再写入；保留只为老数据可读 */
-    datasourceId: text("datasource_id"),
     /** 会话内已命中的上下文（表/指标），用于多轮追问 */
     context: text("context").notNull().default("{}"),
     /**
@@ -660,29 +658,6 @@ export const conversations = sqliteTable(
   (t) => [index("conv_user_idx").on(t.userId, t.updatedAt)],
 );
 
-export const messages = sqliteTable(
-  "messages",
-  {
-    id: id(),
-    conversationId: text("conversation_id").notNull(),
-    role: text("role").notNull(), // user | assistant
-    content: text("content").notNull(),
-    /** assistant 消息附带的问数结果（JSON AskResult） */
-    payload: text("payload").notNull().default("{}"),
-    /**
-     * 展示用的秒级时间戳。
-     * 注意：一次问数里 user / assistant 可能在同一秒写入，
-     * 所以**排序必须再带 seq**，不能只按 createdAt。
-     */
-    createdAt: integer("created_at").notNull().default(now),
-    /**
-     * 会话内的写入序号（单调递增）。
-     * 用于同一秒内多条消息的稳定排序 —— 老数据为 0，排序时回落 createdAt + 插入顺序。
-     */
-    seq: integer("seq").notNull().default(0),
-  },
-  (t) => [index("msg_conv_idx").on(t.conversationId, t.seq, t.createdAt)],
-);
 
 /** 每一次问数的运行记录，用于审计、回放和“热门问题” */
 export const queryRuns = sqliteTable(
@@ -837,10 +812,9 @@ export const personalTokens = sqliteTable(
  * 数据模型：**会话（conversations）是最外层**，一个会话里可以有任意多轮；
  * 每一轮记下问题、执行步骤快照、结构化成果与终态。
  *
- * 为什么不用 `messages`：
- *   - `messages` 是给「多轮上下文」用的纯文本记录，一次问数一行；
- *   - 这里要存**可回放的过程**（步骤、阶段、成果的结构化 JSON），
- *     塞进 message.payload 会让两种语义混在一张表里，查询与迁移都变复杂。
+ * 为什么是「一轮一行」的结构化记录、而不是纯文本消息流：
+ *   - 这里要存**可回放的过程**（步骤、阶段、成果的结构化 JSON）；
+ *   - 把过程塞进纯文本 payload 会让两种语义混在一张表里，查询与迁移都变复杂。
  *
  * 关系：`conversation_id` → conversations.id（同一用户的会话才能写入，由服务层校验）。
  */
