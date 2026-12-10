@@ -21,6 +21,8 @@ import { resolveLlm, type LlmConfig } from "@/server/llm/client";
 import { buildToolContext } from "@/server/tools/context-builder";
 import type { SessionUser } from "@/server/auth";
 import { abiToolsExtension, PI_EXCLUDED_TOOLS } from "./pi-tools";
+import { closeProposalSession, registerProposalSession, type ProposalSession } from "@/server/govern/proposal-broker";
+import type { ConversationMode } from "./turns";
 import { closeAskSession, getPendingQuestion, askUser, registerAskSession, type AskUserSession } from "./ask-user";
 import { buildAgentSystemPrompt } from "./system-prompt";
 import type { TaskScope } from "./run-stream";
@@ -90,6 +92,14 @@ export type AgentEvent =
       kind: "clarify" | "confirm";
       context?: string;
     }
+  /**
+   * 模型提交了一份治理提案（`propose_governance`）。前端据此立刻把卡片渲染在对话流里，
+   * 不必等整轮结束再刷新。
+   *
+   * 提案的完整内容（明细、冲突、当前状态）由 `GET /api/govern/proposals/[id]` 拉取，
+   * 这里只带 id —— 事件流应当轻，卡片状态则会随审批变化，不适合塞进事件。
+   */
+  | { type: "proposal"; proposalId: string; turnId: string | null }
   /** 用户已回答 / 问题已失效（超时、停止、本轮结束） */
   | {
       type: "question_closed";
@@ -132,14 +142,21 @@ export type RunAgentParams = {
    */
   turnId?: string | null;
   /**
-   * 历史轮次（由调用方从 `messages` 表读出）。
+   * 历史轮次（由调用方从 `turns` 表读出，见 `loadConversationHistory`）。
    *
    * Pi 侧每次运行都是新会话，多轮能力靠把历史重新喂回来实现；
    * 只喂「问题 + 结论 + 执行过的 SQL + 用到的表」，不喂完整工具输出。
    */
   history?: { question: string; answer: string; sql?: string; tables?: string[] }[];
-  /** 是否要求最终回答输出结构化 JSON（ABI 内置 UI 为 true） */
+  /** 是否要求最终回答输出结构化 JSON（ABI 内置 UI 为 true；治理模式恒为 false） */
   structuredOutput?: boolean;
+  /**
+   * 会话模式：ask（智能问数）| govern（资产治理）。
+   *
+   * 决定**注册哪些工具**与**用哪套提示词**：治理模式拿不到 execute_sql 等问数工具，
+   * 问数模式拿不到 govern_inspect / propose_governance。见 `pi-tools.ts` 与 `system-prompt.ts`。
+   */
+  mode?: ConversationMode;
   /** 是否记录工具完整输出（评测/轨迹面板需要）。默认只留预览，避免把大结果集留在内存里 */
   captureFullTrace?: boolean;
   /** 事件回调：做流式展示 */
@@ -231,8 +248,8 @@ function normalizeBaseUrl(baseUrl: string): string {
 /**
  * 跑一轮 Agent。
  *
- * 每次调用创建独立的 in-memory 会话：ABI 的多轮上下文由 `conversations` / `messages` 表承载
- * （前端把历史拼成一条当前消息，或后续接入 Pi 的持久化 session），这里不把会话挂在进程内存里，
+ * 每次调用创建独立的 in-memory 会话：ABI 的多轮上下文由 `conversations` / `turns` 表承载
+ * （历史由调用方读好、拼进本次消息），这里不把会话挂在进程内存里，
  * 以免长驻进程积累无人回收的 Session 对象。
  */
 export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> {
@@ -255,6 +272,20 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
     onClose: (id, reason) => emit({ type: "question_closed", id, turnId: params.turnId ?? null, reason }),
   });
   askSession.runId = `run_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+
+  /**
+   * 治理提案的等待通道（仅 govern 模式用得上）。
+   *
+   * 与 ask-user 一样按 conversationId 登记在进程内，但**状态真相在数据库**：
+   * 这里只负责「用户点确认时把正在等待的工具调用叫醒」。所以进程重启不影响提案卡能否被审批，
+   * 只影响「提交提案的那一轮还在不在等结果」。
+   */
+  const mode: ConversationMode = params.mode ?? "ask";
+  const proposalSession: ProposalSession =
+    mode === "govern" ? registerProposalSession(params.conversationId ?? null) : { closed: false, proposalCount: 0 };
+  if (mode === "govern") {
+    proposalSession.runId = askSession.runId;
+  }
 
   /**
    * 本轮执行过的 `execute_sql` 各自落在哪个库：只在观测回调里收集，
@@ -295,6 +326,7 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
 
   const systemPrompt = buildAgentSystemPrompt({
     user: params.user,
+    mode,
     scope: params.scope ?? null,
     today: todayString(),
     structuredOutput: params.structuredOutput,
@@ -327,7 +359,19 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
     agentDir: getAgentDir(),
     systemPromptOverride: () => systemPrompt,
     appendSystemPromptOverride: () => [],
-    extensionFactories: [abiToolsExtension(toolCtx)],
+    extensionFactories: [
+      abiToolsExtension(toolCtx, {
+        mode,
+        ...(mode === "govern"
+          ? {
+              proposals: {
+                session: proposalSession,
+                emitProposal: (proposalId: string) => emit({ type: "proposal", proposalId, turnId: params.turnId ?? null }),
+              },
+            }
+          : {}),
+      }),
+    ],
   });
   await resourceLoader.reload();
 
@@ -510,6 +554,8 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
      */
     const leftover = getPendingQuestion(params.conversationId ?? "");
     if (leftover) closeAskSession(askSession);
+    // 提案等待同理：没被审批的提案保持 pending（卡片仍可点），只是没人再等它了
+    if (mode === "govern") closeProposalSession(proposalSession);
     session?.dispose();
   }
 }

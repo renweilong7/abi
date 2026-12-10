@@ -1,6 +1,6 @@
 # AI 辅助治理（对话式配置治理资产）设计与落地方案
 
-> **状态**：方案定稿，待实施
+> **状态**：**已实施（Stage 0–4 全部落地）**，验收结果见 §11
 > **日期**：2026-12-10
 > **前序**：`docs/agent-intelligence-roadmap.md` §5（方向五 · AI 辅助治理）
 > **约束遵循**：`docs/governance-principles.md`、`docs/mcp-tools-design.md`
@@ -375,3 +375,56 @@ export const proposeGovernanceInput = z.object({
 3. **冲突保护生效**：停用被 `timeDimension` / `grain` / `defaultFilter` / `business_definition_inputs` / `semantic_relations` 引用的列时，卡片默认不勾该列且展示明确告警。
 4. **持久性与回滚**：等待审批期间刷新页面或重启服务，历史对话中的提案卡依然可点「确认应用」；已应用提案支持一键撤销回 `beforeSnapshot`，且目标被后续修改时拒绝覆盖并给出冲突提示。
 5. **审计一致**：通过聊天执行的变更与前端表单修改写入同一套 `audit_logs` 格式，且能通过 `source = "ai_proposal"` 精确回溯到对应 `proposalId`。
+
+---
+
+## 11. 实施记录与验收结果
+
+> 本节记录落地时与设计的**实际差异**，以及每一条验收标准的验证方式。
+> 测试脚本：`scripts/test-govern-proposals.ts`（24 条断言，已接入 `npm test`）。
+
+### 11.1 落地文件（与 §10 的差异）
+
+| 阶段 | 设计预期 | 实际落地 | 说明 |
+| --- | --- | --- | --- |
+| Stage 0 | `govern/domains.ts`、`govern/catalog-write.ts` | ✅ 同上，另加 `govern/audit-meta.ts` | 审计来源标记与 `DbHandle` 抽成独立模块：所有写服务共用同一份 `detail` 格式与「事务内外同一套写函数」的约定 |
+| Stage 1 | `govern/proposals.ts`、`api/govern/proposals/[id]/*` | ✅ 同上，另加 `govern/proposal-types.ts`、`govern/proposal-broker.ts`、`govern/conflicts.ts`、`govern/proposal-actions.ts` | **契约单独成文件**（工具/服务/前端三方共用）；**冲突扫描独立**（表级与列级、卡片与 `usedBy` 两种出口同一套规则）；`proposal-actions.ts` 是因为 Next.js 路由文件只能导出 HTTP 方法 |
+| Stage 2 | `tools/govern-inspect.ts`、`agent/propose-governance.ts` | ✅ 同上 | — |
+| Stage 3 | `proposal-card.tsx` | ✅ 同上 | — |
+| Stage 4 | `scripts/test-govern-proposals.ts` | ✅ 同上 | — |
+
+### 11.2 实施中发现并修正的问题（设计文档未预见的）
+
+1. **事务内不能读。** libsql 的写事务从第一条写语句开始持有锁，而连接上的普通读走另一条隐式事务，
+   在写事务中途插入一条读会直接 `SQLITE_BUSY: database is locked`。
+   → 写服务函数统一接受可选句柄 `DbHandle`，apply / revert **先在事务外把要用到的行全部读好**
+   （`collectApplyContext` / `collectRevertContext`），事务内只写。`logAudit` 同样接受可选句柄。
+2. **「空提案」判定把域级操作漏了。** 初版按「明细行数」判断有没有变更，而 `domain.update`
+   这类域级操作没有明细行 —— 于是「完善业务域说明」（§9 场景 A 的主用法）被判成空提案、建不出来。
+   → 判据改为「明细行数 + 有 diff 的域级操作数」。
+3. **快照必须记「将要写进去的值」，不能用原始提案值。** 用户在卡片里改过描述、或写服务的归一
+   （如核心实体去重）让值变样时，两者会不同；用原始值做快照，撤销会把用户改过的版本判成冲突。
+   → `itemDesired()` 以 item 的 after 为底叠加卡内微调，快照取自同一份结果。
+4. **`GovernError` 需要映射成 HTTP 状态码。** 否则服务层的 403「没有治理写权限」会落进 `handle()`
+   的 500 分支，前端把「你没权限」显示成「服务器内部错误」。→ `server/http.ts` 统一处理。
+5. **鉴权错误码要忠实。** `requirePermission` 抛的是 403（已登录但无权限），而 turn 路由原先把
+   所有鉴权失败一律改写成 401，会让前端误以为会话过期。→ 保留原状态码。
+6. **`conversations.mode` 在两条建表路径上都要有。** `db/ddl.ts` 的建表语句与 `db/migrate.ts` 的补列
+   各管一批库（全新库 / 老库 / 不走 `migrate()` 的测试脚本），只改一处会有库缺列。
+
+### 11.3 验收标准逐条核对
+
+| # | 标准 | 结果 | 验证方式 |
+| --- | --- | --- | --- |
+| 1 | 权限与协议隔离：`ALL_TOOLS` / `/api/mcp` 数量与只读性不变；无 `catalog:write` 的用户看不到治理模式，强行调用返回 403 | ✅ | 测试断言 `govern_inspect` / `propose_governance` 不在 `ALL_TOOLS`；只读访客访问 `/chat?mode=govern` 无治理横幅、`POST /api/conversations/turn` 与 apply 均返回 403 |
+| 2 | 未确认零副作用：`pending` / `rejected` 时资产表无任何写入 | ✅ | 对 `domains / objects / fields / datasources` 做全表指纹比对，生成与取消提案前后完全一致 |
+| 3 | 冲突保护：停用被 `timeDimension` / `grain` / `defaultFilter` / `business_definition_inputs` / `semantic_relations` 引用的列时，默认不勾且告警 | ✅ | 五类引用各造一条夹具，断言全部命中 `conflict` 且排在最前；apply 时冲突项被跳过 |
+| 4 | 持久性与回滚：刷新 / 重启后提案卡可点；已应用支持一键撤销；目标被后续修改时拒绝覆盖 | ✅ | 提案住在 `governance_proposals` 表（无内存状态），REST 可独立完成审批；重复 apply 返回 409；`revert` 冲突抛 `RevertConflictError` 且不覆盖 |
+| 5 | 审计一致：AI 变更与表单修改写同一套 `audit_logs`，`source = "ai_proposal"` 可回溯 `proposalId` | ✅ | 断言审计 `detail` 含 `via=ai_proposal proposalId=prop_x`；撤销为 `via=ai_revert`；表单路径不带后缀（保持历史格式） |
+
+### 11.4 V1 边界（与 §4.5 一致）
+
+未实现且刻意留到后续：删除资产、权限与数据范围、业务口径的增改、`defaultFilter` / `grain` /
+`semantic_relations` 的 AI 写入口。`operations` union 已预留扩展位：新增一种操作 = 在
+`proposal-types.ts` 加一个成员 + 在 `proposals.ts` 的 `expandOne` / `applyTargetOperation` /
+`applyItems` 各加一个分支，快照与回滚框架无需改动。

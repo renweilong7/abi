@@ -20,7 +20,7 @@ import { fail } from "@/server/http";
 import { z } from "zod";
 import { submitAnswer } from "@/server/agent/ask-user";
 import { getRunningTurn } from "@/server/agent/turn-registry";
-import { getConversation, getTurn } from "@/server/agent/turns";
+import { getConversation, getTurn, normalizeMode } from "@/server/agent/turns";
 import { resumeTurnStream } from "@/server/agent/turn-runner";
 
 export const maxDuration = 300;
@@ -34,8 +34,11 @@ const input = z.object({
 });
 
 export async function POST(req: NextRequest) {
+  // 与 turn 路由同一口径：保留 HttpError 自己的状态码（403 ≠ 401）
   const user = await requirePermission("ask:use").catch((e) => e as Error);
-  if (user instanceof Error) return Response.json({ error: user.message }, { status: 401 });
+  if (user instanceof Error) {
+    return Response.json({ error: user.message }, { status: (user as { status?: number }).status ?? 401 });
+  }
 
   const parsed = input.safeParse(await req.json().catch(() => ({})));
   if (!parsed.success) return fail(400, parsed.error.issues[0]?.message ?? "参数不合法");
@@ -75,6 +78,8 @@ export async function POST(req: NextRequest) {
     conversationId,
     user,
     signal: req.signal,
+    // 续跑沿用会话的模式：治理轮次不能因为「续跑」突然拿到问数工具
+    mode: normalizeMode(conv.mode),
   });
   if (!stream) return fail(404, "轮次不存在");
   return stream;

@@ -22,7 +22,7 @@
 | 文档 | 状态 | 被代码引用 |
 | --- | --- | --- |
 | [agent-intelligence-roadmap.md](agent-intelligence-roadmap.md) | 规划中，未实施（工具 / 语义检索 / 上下文 / 记忆 / AI 治理） | 0 处 |
-| [ai-governance-design.md](ai-governance-design.md) | 方案定稿，待实施（对话式 AI 辅助治理详设，承接 roadmap §5） | 0 处 |
+| [ai-governance-design.md](ai-governance-design.md) | **已实施**（2026-12-10，Stage 0–4）：对话式 AI 辅助治理（承接 roadmap §5）；治理模式工具集 `govern_inspect` / `propose_governance`、提案落库 + 人工审批 + 整单回滚，验收结果见其 §11 | 多处（`govern/{domains,catalog-write,proposals,conflicts}.ts`、`agent/{propose-governance,pi-tools}.ts`…） |
 | [metric-roadmap.md](metric-roadmap.md) | **已作废**：描述的是「指标 = 派生字段」方向，已被 `business-definitions-design.md` 取代（§5：旧指标整体迁移并删除） | 0 处 |
 | [mcp-branch-roadmap.md](mcp-branch-roadmap.md) | 方案稿，待确认后实施 | 1 处（评测集 `tests.json` 的说明） |
 

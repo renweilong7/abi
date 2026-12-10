@@ -5,8 +5,7 @@ import { loadRecallableDefinitions } from "@/server/govern/business-definitions"
 import { eq } from "drizzle-orm";
 import { requireUser, requirePermission, can } from "@/server/auth";
 import { handle, json, fail } from "@/server/http";
-
-import { logAudit } from "@/server/audit";
+import { setTableRecallEnabled } from "@/server/govern/catalog-write";
 
 /**
  * 语义模型接口（已收敛到表详情）
@@ -58,28 +57,8 @@ export async function POST(req: NextRequest) {
     if (body.action === "toggle") {
       const user = await requirePermission("catalog:write");
       if (!body.objectId) return fail(400, "缺少 objectId");
-      const [obj] = await db.select().from(objects).where(eq(objects.id, body.objectId)).limit(1);
-      if (!obj) return fail(404, "表不存在");
-
-      /**
-       * 直接写 `objects.enabled`：**移出 = 置 0，纳入 = 置 1**，两边都是幂等的 update。
-       *
-       * 表本身、字段、业务口径绑定、关联关系一律保留——召回只是「参不参与问数」，
-       * 与「表还在不在」无关。
-       */
-      const next = body.enabled === false ? 0 : 1;
-      if (obj.enabled !== next) {
-        await db.update(objects).set({ enabled: next }).where(eq(objects.id, obj.id));
-        await logAudit({
-          userId: user.id,
-          actorName: user.name,
-          action: next === 1 ? "semantic.add" : "semantic.remove",
-          targetType: "table",
-          targetId: obj.id,
-          detail: obj.name,
-        });
-      }
-      return Response.json({ ok: true, enabled: next === 1 });
+      const r = await setTableRecallEnabled(body.objectId, body.enabled !== false, user);
+      return Response.json({ ok: true, enabled: r.after });
     }
 
     return fail(400, "未知操作");

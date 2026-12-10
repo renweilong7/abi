@@ -2,7 +2,8 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
-import { Plus, Pencil, Trash2, Loader2, Network, Info, AlertTriangle } from "lucide-react";
+import Link from "next/link";
+import { Plus, Pencil, Trash2, Loader2, Network, Info, AlertTriangle, Sparkles } from "lucide-react";
 import { PageHeader, EmptyState, Field } from "@/components/ui/primitives";
 import { Modal } from "@/components/ui/modal";
 import { Select, Switch } from "@/components/ui/select";
@@ -150,10 +151,21 @@ export function DomainManager({
         description="业务域是问数的检索导航单元：Agent 先看「有哪些域」，再按域去找表。域说明里请写清边界（做什么 / 【不含】什么），那是模型判断问题是否落在本域的主要依据。"
         actions={
           canWrite ? (
-            <button type="button" className="btn-primary btn-sm" onClick={openCreate}>
-              <Plus className="h-3.5 w-3.5" />
-              新建业务域
-            </button>
+            <>
+              {/*
+                AI 完善业务域（docs/ai-governance-design.md §8.2 快捷入口）。
+                跳进治理对话而不是就地弹窗：写边界说明要读一些表、还可能顺手纠正归类，
+                那是一个会话级的任务，不是一次表单提交。
+              */}
+              <Link href="/chat?mode=govern&q=帮我检查并完善当前业务域的描述和核心实体" className="btn-secondary btn-sm">
+                <Sparkles className="h-3.5 w-3.5" />
+                AI 完善业务域
+              </Link>
+              <button type="button" className="btn-primary btn-sm" onClick={openCreate}>
+                <Plus className="h-3.5 w-3.5" />
+                新建业务域
+              </button>
+            </>
           ) : undefined
         }
       />

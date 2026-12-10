@@ -24,17 +24,28 @@ export const dynamic = "force-dynamic";
  *   3. 示例问题（来自真实存在的资产）
  *
  * 服务端准备数据，执行由 `/api/conversations/turn` 的 SSE 完成，页面本身不跑 Agent。
+ *
+ * **两种模式**（docs/ai-governance-design.md §2）：`?mode=govern` 进入资产治理。
+ * 服务端只决定「治理模式是否可见 / 初始是什么模式」，模式切换本身在前端工作区里做
+ * （切换要清空会话、换会话列表，属于交互状态，不必让整页重载）。
  */
 export default async function ChatPage({
   searchParams,
 }: {
-  searchParams: Promise<{ q?: string; ds?: string; domain?: string; c?: string }>;
+  searchParams: Promise<{ q?: string; ds?: string; domain?: string; c?: string; mode?: string; domainName?: string }>;
 }) {
   const user = await getSessionUser();
   if (!user) redirect("/login");
   if (!can(user, "ask:use")) redirect("/");
 
-  const { q, ds, domain, c } = await searchParams;
+  const { q, ds, domain, c, mode, domainName } = await searchParams;
+  /**
+   * 治理模式只对 `catalog:write` 可见（验收标准 1）。
+   *
+   * 注意这里**不 redirect**：一个没有写权限的用户拿着别人分享的 `?mode=govern` 链接进来，
+   * 看到的应当是一个正常的问数页，而不是 403 或空白页 —— 治理模式对他来说根本不存在。
+   */
+  const canGovern = can(user, "catalog:write");
   const dsRows = await db.select().from(datasources);
   const allObjects = await db.select({ id: objects.id, datasourceId: objects.datasourceId, schemaName: objects.schemaName, name: objects.name }).from(objects).where(eq(objects.missing, 0));
 
@@ -86,9 +97,12 @@ export default async function ChatPage({
       hasModel={await hasUsableModel()}
       canManageModel={can(user, "model:write")}
       samples={await buildSamples(initialScope.datasourceId ?? scopeSources[0]?.id ?? "", askableIds)}
+      governSamples={buildGovernSamples(domainName ?? "")}
       initialQuestion={q ?? ""}
       initialScope={initialScope}
       initialConversationId={c}
+      canGovern={canGovern}
+      initialMode={canGovern && mode === "govern" ? "govern" : "ask"}
     />
   );
 }
@@ -129,4 +143,30 @@ async function buildSamples(datasourceId: string, askableIds: string[]): Promise
     });
   }
   return out.slice(0, 5);
+}
+
+/**
+ * 治理模式的示例问题。
+ *
+ * 与问数示例的取向不同：这里示范的是**治理任务的写法**（说要达到什么状态），
+ * 而不是覆盖所有能力。四个方向对应设计文档里的两类高频场景：
+ * 语义归纳（补域说明 / 补表描述）与跨表批量配置（按库停用技术列、整理未归类表）。
+ *
+ * 从 `/domains` 跳进来时带上域名（`?domainName=`），把示例换成「这次点进来的那个域」，
+ * 用户不必再手打一遍域名 —— 快捷入口的价值就在于省掉这一步。
+ */
+function buildGovernSamples(domainName: string): { q: string; tag: string }[] {
+  if (domainName) {
+    return [
+      { q: `帮我完善「${domainName}」业务域的描述和核心实体`, tag: "语义归纳" },
+      { q: `检查「${domainName}」域下的表是否都归类正确，把明显不属于它的表列出来`, tag: "归类核对" },
+      { q: `看看「${domainName}」域里哪些表还没写业务说明`, tag: "补全描述" },
+    ];
+  }
+  return [
+    { q: "帮我完善「公有数据」业务域的描述和核心实体", tag: "语义归纳" },
+    { q: "把某个库下所有表的 create_user 和 create_time 字段取消问数召回", tag: "批量配置" },
+    { q: "看看还有哪些表没有归属业务域", tag: "归类核对" },
+    { q: "检查哪些业务域还没有写说明", tag: "补全描述" },
+  ];
 }

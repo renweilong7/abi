@@ -6,8 +6,7 @@
  *   2. 把细粒度事件喂给 `TaskFolder` 折叠成步骤 / 阶段
  *   3. 结束时把 Agent 的结构化答案与工具产物合成为 `TaskOutcome`
  *
- * 产物直接落 `tasks` 表（`agent/tasks.ts`），供任务队列与回放使用；
- * 不涉及旧的 `messages` / `AskResult` 契约（那套随旧 UI 一起下线）。
+ * 产物直接落 `turns` 表（见 `agent/turns.ts` 的 `finishTurn`），供会话回放使用。
  */
 import { runAgent } from "./sdk";
 import {
@@ -105,8 +104,10 @@ export async function runTask(params: RunTaskParams): Promise<RunTaskResult> {
       turnId: params.taskId,
       message: params.input.question,
       scope: params.input.scope ?? null,
+      mode: params.input.mode ?? "ask",
       history: params.history,
-      structuredOutput: true,
+      // 治理模式不产出 SQL / 图表结果卡片：它的成果是提案，不是结构化数据
+      structuredOutput: params.input.mode !== "govern",
       captureFullTrace: true,
       signal: params.signal,
       onEvent: (e) => void folder.push(e),

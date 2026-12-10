@@ -12,8 +12,11 @@ import { Type, type TSchema } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { z } from "zod";
 import { ALL_TOOLS, runTool, type ToolDef } from "@/server/tools/registry";
-import type { ToolContext } from "@/server/tools/context";
+import { ToolError, type ToolContext } from "@/server/tools/context";
 import { askUserTool } from "./ask-user";
+import { governInspectTool } from "@/server/tools/govern-inspect";
+import { proposeGovernanceTool, type ProposalToolApi } from "./propose-governance";
+import type { ConversationMode } from "./turns";
 
 /**
  * Zod → TypeBox（JSON Schema）转换。
@@ -117,10 +120,11 @@ function toPiResult(data: unknown) {
  */
 export const PI_EXCLUDED_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "ls", "powershell"];
 
-function toPiError(message: string, code?: string) {
+function toPiError(message: string, code?: string, suggestions?: string[]) {
+  const text = suggestions?.length ? `${message}\n建议：${suggestions.join("；")}` : message;
   return {
-    content: [{ type: "text" as const, text: toolResultText({ error: { code: code ?? "internal", message } }) }],
-    details: { error: message, code },
+    content: [{ type: "text" as const, text: toolResultText({ error: { code: code ?? "internal", message: text } }) }],
+    details: { error: text, code },
     isError: true,
   };
 }
@@ -188,13 +192,76 @@ export function adaptAskUserTool(ctx: ToolContext) {
 }
 
 /**
- * 生成一个 Pi 扩展工厂：把全部 ABI 工具注册进去。
+ * 治理模式的工具集。
  *
- * 用法：
- *   extensionFactories: [abiToolsExtension(toolCtx)]
+ * 刻意**不含** `execute_sql` / `export_data` / 问数检索工具（设计文档 §6）：
+ *   - 治理只看平台元数据，不需要连业务库执行 SQL；
+ *   - 让模型在治理会话里跑业务查数是纯风险（耗时、越权、把治理上下文搅乱）。
+ *
+ * 这两个工具**不在 `ALL_TOOLS` 里**，所以 MCP 的 `tools/list` 永远看不到它们，
+ * `/api/mcp` 保持全只读。
  */
-export function abiToolsExtension(ctx: ToolContext) {
+export function adaptGovernInspectTool(ctx: ToolContext) {
+  const def: ToolDef<unknown, unknown> = {
+    name: governInspectTool.name,
+    description: governInspectTool.description,
+    input: governInspectTool.input,
+    handler: (input) => governInspectTool.handler(input as never, ctx),
+  };
+  return adaptTool(def, ctx);
+}
+
+/**
+ * `propose_governance` 的 Pi 工具描述。
+ *
+ * 与普通工具不同，它的 handler 要拿到「本轮 run 的提案会话」与「向前端推事件」两个能力，
+ * 所以不走 `adaptTool`（那套只认 ctx）。
+ */
+export function adaptProposeGovernanceTool(ctx: ToolContext, api: ProposalToolApi) {
+  return {
+    name: proposeGovernanceTool.name,
+    label: "生成治理提案",
+    description: proposeGovernanceTool.description,
+    parameters: zodToTypeBox(proposeGovernanceTool.input),
+    execute: async (_toolCallId: string, params: unknown) => {
+      try {
+        const data = await proposeGovernanceTool.handler(params, ctx, api);
+        return toPiResult(data);
+      } catch (e) {
+        if (e instanceof ToolError) {
+          return toPiError(e.message, e.code, e.suggestions);
+        }
+        return toPiError((e as Error).message ?? "提案生成失败", "internal");
+      }
+    },
+  };
+}
+
+/**
+ * 生成一个 Pi 扩展工厂：按**会话模式**注册工具。
+ *
+ *   ask（默认）：ALL_TOOLS + ask_user（与现状完全一致）
+ *   govern      ：govern_inspect + propose_governance + ask_user（不含任何问数 / 执行工具）
+ *
+ * 门控放在注册这一层而不是工具内部：模型看不到的工具它就不会去调，
+ * 比「工具存在但一调就报错」少一轮无效往返，也更难被提示词绕过。
+ */
+export function abiToolsExtension(
+  ctx: ToolContext,
+  opts: { mode?: ConversationMode; proposals?: ProposalToolApi } = {},
+) {
+  const mode: ConversationMode = opts.mode ?? "ask";
   return (pi: ExtensionAPI) => {
+    if (mode === "govern") {
+      // 治理工具只给内置 Agent 且有提案通道的上下文（MCP 链路根本不会走到这里）
+      if (opts.proposals) {
+        pi.registerTool(adaptGovernInspectTool(ctx) as never);
+        pi.registerTool(adaptProposeGovernanceTool(ctx, opts.proposals) as never);
+      }
+      // 澄清范围歧义：与问数复用同一个 broker（设计文档 §6）
+      if (ctx.ask) pi.registerTool(adaptAskUserTool(ctx) as never);
+      return;
+    }
     for (const def of ALL_TOOLS) {
       // Pi 的 ToolDefinition 类型比我们构造的对象宽（含渲染器等可选字段），这里断言成它接受的形状
       pi.registerTool(adaptTool(def, ctx) as never);

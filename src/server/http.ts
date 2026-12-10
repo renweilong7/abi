@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { ZodError } from "zod";
 import { HttpError } from "@/server/auth";
+import { GovernError } from "@/server/govern/audit-meta";
 
 export class ApiError extends Error {
   constructor(
@@ -19,7 +20,7 @@ export function fail(status: number, message: string) {
   return NextResponse.json({ error: message }, { status });
 }
 
-/** 统一错误处理：Zod → 400 / HttpError → 原状态码 / 其余 500 */
+/** 统一错误处理：Zod → 400 / HttpError 与 GovernError → 原状态码 / 其余 500 */
 export async function handle(fn: () => Promise<Response>): Promise<Response> {
   try {
     return await fn();
@@ -30,6 +31,12 @@ export async function handle(fn: () => Promise<Response>): Promise<Response> {
     }
     if (e instanceof ApiError) return fail(e.status, e.message);
     if (e instanceof HttpError) return fail(e.status, e.message);
+    /**
+     * 治理写服务的业务错误自带 HTTP 语义（404 域不存在 / 403 无权限 / 409 状态冲突）。
+     * 不在这里转成对应状态码的话，它们会落进最后的 500 分支 ——
+     * 前端把「你没有权限」显示成「服务器内部错误」，用户完全不知道该怎么办。
+     */
+    if (e instanceof GovernError) return fail(e.status, e.message);
     const msg = (e as Error).message ?? "服务器内部错误";
     console.error("[api]", e);
     // 常见数据源报错翻译

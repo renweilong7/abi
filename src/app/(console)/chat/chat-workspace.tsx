@@ -35,6 +35,8 @@ import {
   X,
   ListTree,
   Filter,
+  ShieldCheck,
+  BarChart3,
 } from "lucide-react";
 import Link from "next/link";
 import { cn } from "@/components/ui/cn";
@@ -45,7 +47,7 @@ import { ConversationAssets } from "./conversation-assets";
 import { TracePanel } from "./trace-panel";
 import { ConversationStream, EmptyState } from "./conversation-stream";
 import { useConversationStream } from "./use-conversation-stream";
-import type { Conversation, TaskScope, TurnQuestion, TurnRecord } from "./chat-types";
+import type { Conversation, ConversationMode, ProposalView, TaskScope, TurnQuestion, TurnRecord } from "./chat-types";
 
 /** 可选的范围来源：能问的表数量已经按授权算好（没有可问表的库不出现在筛选里） */
 type ScopeSource = { id: string; name: string; type: string; tables: number };
@@ -61,6 +63,12 @@ export function ChatWorkspace({
   initialQuestion,
   initialScope,
   initialConversationId,
+  /** 用户是否具备 `catalog:write`：决定「资产治理」模式是否可见（验收标准 1） */
+  canGovern,
+  /** URL 带入的初始模式（`?mode=govern`，从 /domains、/metadata 跳进来时用） */
+  initialMode,
+  /** 治理模式的示例问题（与问数的示例不同：它示范的是治理任务的写法） */
+  governSamples,
 }: {
   /** 范围筛选里可选的库（只含有可问表的库） */
   scopeSources: ScopeSource[];
@@ -75,9 +83,12 @@ export function ChatWorkspace({
   /** URL 带入的初始范围（`?ds=` / `?domain=`，从数据源页「就这个库提问」进来时用） */
   initialScope: TaskScope;
   initialConversationId?: string;
+  canGovern: boolean;
+  initialMode?: ConversationMode;
+  governSamples: { q: string; tag: string }[];
 }) {
   const toast = useToast();
-  const { turns, conversationId, running, pendingQuestion, ask, answer, attach, loadConversation, reset, stop } =
+  const { turns, conversationId, running, pendingQuestion, ask, answer, attach, loadConversation, reset, stop, replaceProposal } =
     useConversationStream();
 
   /**
@@ -87,6 +98,14 @@ export function ChatWorkspace({
    * `execute_sql` 时自己指定，用户不需要在提问前先想清楚「查哪个库」。
    */
   const [scope, setScope] = useState<TaskScope>(initialScope);
+  /**
+   * 会话模式（决策 1「显式模式隔离」）。
+   *
+   * 切到治理模式时**清空当前会话**（`newConversation`）：模式决定工具集与提示词，
+   * 也决定历史里是什么内容 —— 把问数的历史喂给治理模型，它会把「查出来的数字」
+   * 当成「配置事实」。服务端同样拒绝在同一会话里混跑两种模式（409）。
+   */
+  const [mode, setMode] = useState<ConversationMode>(canGovern && initialMode === "govern" ? "govern" : "ask");
   const [scopeOpen, setScopeOpen] = useState(false);
   /**
    * 本会话创建时用的范围。
@@ -145,11 +164,12 @@ export function ChatWorkspace({
 
   /* ---------------------------------------------------------------- 数据 */
 
+  /** 会话列表**按模式取**：两种模式的历史互不混在一起（决策 1） */
   const refreshList = useCallback(() => {
-    api<Conversation[]>("/api/conversations")
+    api<Conversation[]>(`/api/conversations?mode=${mode}`)
       .then(setList)
       .catch(() => {});
-  }, []);
+  }, [mode]);
 
   useEffect(() => {
     void refreshList();
@@ -167,10 +187,17 @@ export function ChatWorkspace({
     async (id: string) => {
       if (running) return;
       try {
-        const detail = await api<{ id: string; title: string; scope: TaskScope; turns: TurnRecord[] }>(
-          `/api/conversations?id=${id}`,
-        );
+        const detail = await api<{
+          id: string;
+          title: string;
+          mode?: ConversationMode;
+          scope: TaskScope;
+          turns: TurnRecord[];
+          proposals?: ProposalView[];
+        }>(`/api/conversations?id=${id}`);
         loadConversation(detail);
+        // 模式以服务端为准：打开一个历史治理会话时，界面要跟着切到治理模式
+        if (detail.mode && detail.mode !== mode) setMode(detail.mode);
         // 回放时顶栏显示这个会话当时的范围（不是「用过哪个库」）
         setScope(detail.scope ?? {});
         setConvScope(detail.scope ?? {});
@@ -187,7 +214,7 @@ export function ChatWorkspace({
         toast.push({ kind: "error", title: "加载会话失败", description: (e as Error).message });
       }
     },
-    [attach, loadConversation, running, toast],
+    [attach, loadConversation, mode, running, toast],
   );
 
   // URL 里带会话 id 时直接打开
@@ -207,7 +234,7 @@ export function ChatWorkspace({
         toast.push({ kind: "info", title: "请先回答上面的问题", description: "模型正在等你的回答，答完会自动继续" });
         return;
       }
-      if (askableTables === 0) {
+      if (mode === "ask" && askableTables === 0) {
         toast.push({
           kind: "warning",
           title: "当前账号没有任何可问的表",
@@ -219,6 +246,7 @@ export function ChatWorkspace({
       const res = await ask({
         question: text,
         ...(hasScope ? { scope } : {}),
+        mode,
         // 范围变了就不续用旧会话：历史里的表可能已经不在新范围里（见范围筛选里的提示）
         conversationId: scopeChanged ? null : conversationId,
       });
@@ -236,7 +264,7 @@ export function ChatWorkspace({
         toast.push({ kind: "error", title: "本轮失败", description: "可在对话流里查看原因" });
       }
     },
-    [ask, askableTables, conversationId, hasScope, pendingQuestion, refreshList, running, scope, toast],
+    [ask, askableTables, conversationId, hasScope, mode, pendingQuestion, refreshList, running, scope, toast],
   );
 
   /**
@@ -280,10 +308,16 @@ export function ChatWorkspace({
   }, [activeTurnId, turns.length]);
 
   useEffect(() => {
-    if (initialQuestion && !autoRan.current) {
-      autoRan.current = true;
-      void submit(initialQuestion);
-    }
+    if (!initialQuestion || autoRan.current) return;
+    autoRan.current = true;
+    /**
+     * URL 带入的问题**自动发送一次**（示例题 / 快捷入口），但有三种情况不跑：
+     *   - 治理模式开了、可问表为 0：那多半是走 `/domains` 的入口，问题里没有库名，
+     *     模型无从下手；让用户看到示例后自己改一句，比让 Agent 空转更有用。
+     *   - 没有模型 / 执行中：发了也是失败。
+     */
+    if (mode === "govern" && askableTables === 0) return;
+    void submit(initialQuestion);
     // 只在首次挂载时自动执行 URL 带入的问题
   }, []);
 
@@ -293,6 +327,23 @@ export function ChatWorkspace({
     setConvScope(scope);
     setInput("");
     inputRef.current?.focus();
+  };
+
+  /**
+   * 切换模式。
+   *
+   * 有内容时**开新会话**而不是就地切换：服务端不允许同一会话混跑两种模式，
+   * 就地切换要么被 409 打回，要么（更糟）把问数历史当成治理依据喂给模型。
+   */
+  const switchMode = (next: ConversationMode) => {
+    if (next === mode || running) return;
+    setMode(next);
+    reset();
+    setActiveTurnId(null);
+    setInput("");
+    setTraceTurnId(null);
+    setMainView("chat");
+    // 列表由 refreshList 的 mode 依赖自动重取
   };
 
   const removeConversation = async (id: string, e: React.MouseEvent) => {
@@ -308,8 +359,22 @@ export function ChatWorkspace({
 
   /* ---------------------------------------------------------------- 派生 */
 
-  const askDisabled = running || !hasModel || askableTables === 0;
+  /**
+   * 能不能发。
+   *
+   * 治理模式**不要求可问表**：治理看的是平台元数据，一个表都没授权的库照样可以
+   * 「为这个域写边界说明」。所以 `askableTables === 0` 只挡问数模式。
+   */
+  const askDisabled = running || !hasModel || (mode === "ask" && askableTables === 0);
+  const activeSamples = mode === "govern" ? governSamples : samples;
   const activeTurn = turns.find((t) => t.turnId === activeTurnId) ?? turns[turns.length - 1] ?? null;
+  /**
+   * 是否有待审批的提案（本轮正等用户点确认）。
+   *
+   * 与 `pendingQuestion` 并列：都是「这一轮停下来等人」，但用户要做的动作不同 ——
+   * 输入框的提示文案要跟着换，否则会催用户去回答一个并不存在的问题。
+   */
+  const pendingProposal = turns.some((t) => t.status === "waiting" && t.proposals?.some((p) => p.status === "pending"));
   /** 轨迹视图看的那一轮：显式选过就用它，否则跟随当前选中的轮次 */
   const traceTurn = turns.find((t) => t.turnId === traceTurnId) ?? activeTurn;
   const groups = useMemo(() => groupByDay(list), [list]);
@@ -335,10 +400,49 @@ export function ChatWorkspace({
         </div>
         <div className="flex items-center gap-2">
           {/*
-            范围筛选是**可选**的：不展开时只有一个小按钮，不占据「必须先做一次选择」的位置。
-            展开后是多选（库 + 域），空选择 = 全部可问范围。
+            **模式切换器**（决策 1「显式模式隔离」）。
+
+            只对有 catalog:write 的用户可见（验收标准 1：无权限用户看不到治理模式）。
+            两种模式的服务端隔离是硬的（工具集、提示词、会话列表、提案权限），
+            这里的切换器只是它的入口，不是唯一的防线。
           */}
-          <div className="relative">
+          {canGovern && (
+            <div
+              role="tablist"
+              aria-label="会话模式"
+              className="flex items-center rounded-lg border border-slate-300 bg-slate-50 p-0.5"
+            >
+              {(
+                [
+                  { key: "ask", label: "智能问数", icon: BarChart3, title: "用自然语言查数据" },
+                  { key: "govern", label: "资产治理", icon: ShieldCheck, title: "对话式配置治理资产：改动以提案形式交你确认" },
+                ] as const
+              ).map((m) => {
+                const Icon = m.icon;
+                const active = mode === m.key;
+                return (
+                  <button
+                    key={m.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    disabled={running}
+                    title={running ? "执行中不能切换模式" : m.title}
+                    onClick={() => switchMode(m.key)}
+                    className={cn(
+                      "flex items-center gap-1 rounded-md px-2 py-1 text-[12px] font-medium transition-colors disabled:opacity-50",
+                      active ? "bg-white text-brand-900 shadow-sm ring-1 ring-slate-200" : "text-slate-500 hover:text-slate-800",
+                    )}
+                  >
+                    <Icon className="h-3.5 w-3.5" />
+                    {m.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          {/* 范围筛选是问数概念：治理模式看的是平台元数据，不按「可问表」收窄 */}
+          <div className={cn("relative", mode === "govern" && "hidden")}>
             <button
               type="button"
               onClick={() => setScopeOpen((v) => !v)}
@@ -424,6 +528,18 @@ export function ChatWorkspace({
           </button>
         </div>
       </div>
+
+      {/* 治理模式说明条：用户必须清楚「这个模式的产出是提案，不是直接改」 */}
+      {mode === "govern" && (
+        <div className="flex items-start gap-2 border-b border-brand-200 bg-brand-50/60 px-4 py-2 text-[12.5px] leading-relaxed text-brand-900 sm:px-6 lg:px-7">
+          <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <span>
+            <strong className="font-semibold">资产治理模式</strong>：Agent 只读平台元数据，
+            <strong className="font-semibold">任何改动都会先以提案卡形式给你确认</strong>，确认前不会触碰任何配置。
+            提案确认后可在卡片上「撤销此次变更」。
+          </span>
+        </div>
+      )}
 
       {!hasModel && (
         <div className="flex items-start gap-2 border-b border-amber-200 bg-amber-50 px-4 py-2 text-[12.5px] text-amber-900 sm:px-6 lg:px-7">
@@ -553,7 +669,7 @@ export function ChatWorkspace({
           <div ref={scrollRef} className="flex-1 overflow-y-auto">
             {turns.length === 0 ? (
               <EmptyState
-                samples={samples}
+                samples={activeSamples}
                 onPick={(q) => {
                   if (askDisabled) return;
                   void submit(q);
@@ -565,6 +681,7 @@ export function ChatWorkspace({
                 running={running}
                 pendingQuestion={pendingQuestion}
                 onAnswer={(q, text) => void reply(q, text)}
+                onProposalChange={replaceProposal}
                 onOpenTrace={(id) => {
                   setTraceTurnId(id);
                   setMainView("trace");
@@ -613,11 +730,17 @@ export function ChatWorkspace({
                   placeholder={
                     pendingQuestion
                       ? "回答上面的问题后按 Enter 发送"
-                      : askableTables === 0
-                        ? "当前账号没有可问的表，需要先由管理员接入数据源并授权"
-                        : turns.length > 0
-                          ? "接着追问，例如：那上个月呢"
-                          : "描述想查什么，例如：上月各品类退货率是多少"
+                      : pendingProposal
+                        ? "请先在上方的提案卡上确认或取消（也可以在这里补充要求）"
+                        : mode === "govern"
+                        ? turns.length > 0
+                          ? "接着说治理需求，例如：把这个业务域的说明补上边界"
+                          : "描述要治理什么，例如：帮我完善「公有数据」业务域的描述和核心实体"
+                        : askableTables === 0
+                          ? "当前账号没有可问的表，需要先由管理员接入数据源并授权"
+                          : turns.length > 0
+                            ? "接着追问，例如：那上个月呢"
+                            : "描述想查什么，例如：上月各品类退货率是多少"
                   }
                   className="max-h-40 min-h-[36px] flex-1 resize-none bg-transparent px-2 py-1.5 text-[13.5px] leading-relaxed outline-none placeholder:text-slate-400"
                   aria-label="输入问题"
@@ -642,7 +765,9 @@ export function ChatWorkspace({
                 <span>
                   <span className="kbd">Enter</span> 发送 · <span className="kbd">Shift</span>+<span className="kbd">Enter</span> 换行
                 </span>
-                <span className="hidden sm:inline">同一会话内自动带上历史，追问不必重复描述</span>
+                <span className="hidden sm:inline">
+                  {mode === "govern" ? "治理模式下 Agent 只读平台元数据，改动一律以提案形式让你确认" : "同一会话内自动带上历史，追问不必重复描述"}
+                </span>
               </div>
             </form>
           </div>

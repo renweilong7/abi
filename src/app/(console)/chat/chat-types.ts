@@ -158,6 +158,64 @@ export type TurnStreamInfo = {
   input: TaskInput | null;
   awaitingAnswer: boolean;
   question: Omit<TurnQuestion, "answer" | "closedReason"> | null;
+  /** 本会话的治理提案（重连 / 回放时据此把卡片挂回对应轮次） */
+  proposals?: ProposalView[];
+};
+
+/* ------------------------------------------------------------------ 治理提案 */
+
+/** 会话模式：智能问数 / 资产治理 */
+export type ConversationMode = "ask" | "govern";
+
+/** 与 `server/govern/proposal-types.ts` 的 ProposalPatch 对齐（值是标量或字符串数组） */
+export type ProposalValue = string | number | boolean | string[] | null;
+
+export type ProposalDiff = { field: string; before: ProposalValue; after: ProposalValue };
+
+export type ProposalItem = {
+  itemId: string;
+  tableName: string;
+  schemaName?: string;
+  datasourceName?: string;
+  columnName?: string;
+  diffs: ProposalDiff[];
+  conflict?: { level: "warn"; reasons: string[] };
+};
+
+export type ProposalOp = {
+  opIndex: number;
+  op: string;
+  label: string;
+  target?: { targetId: string; before: Record<string, ProposalValue>; after: Record<string, ProposalValue>; diffs: ProposalDiff[] };
+  items: ProposalItem[];
+  skippedAlreadyMatched: number;
+};
+
+export type ProposalPreview = {
+  headline: string;
+  counts: { tables: number; columns: number; domains: number; datasources: number };
+  conflictCount: number;
+  skippedAlreadyMatchedCount: number;
+  warnings: string[];
+};
+
+export type ProposalStatus = "pending" | "applying" | "applied" | "rejected" | "reverted";
+
+export type ProposalView = {
+  id: string;
+  conversationId: string;
+  turnId: string;
+  title: string;
+  summary: string;
+  status: ProposalStatus;
+  operations: ProposalOp[];
+  preview: ProposalPreview;
+  userEdits: { excludedItemIds?: string[]; overrides?: Record<string, Record<string, ProposalValue>> };
+  errorMessage: string;
+  createdAt: number;
+  resolvedAt: number | null;
+  revertedAt: number | null;
+  canApprove: boolean;
 };
 
 /** Agent 通过 ask_user 提出的问题（本轮暂停等用户） */
@@ -189,6 +247,8 @@ export type TaskScope = {
 export type TaskInput = {
   question: string;
   scope?: TaskScope;
+  /** 会话模式（续跑时沿用）；不落库，权威是 conversations.mode */
+  mode?: ConversationMode;
 };
 
 /* ------------------------------------------------------------------ 会话 / 轮次 */
@@ -196,6 +256,8 @@ export type TaskInput = {
 export type Conversation = {
   id: string;
   title: string;
+  /** 会话模式：左侧列表按它分组，两种模式的历史互不混在一起 */
+  mode: ConversationMode;
   /** 会话级可选范围（首次提问时确定） */
   scope: TaskScope;
   /** 最近一轮用到的数据源名 */
@@ -261,6 +323,8 @@ export type TurnItem = {
   startedAt: number;
   /** 模型提出的问题（可能多次，按提出顺序） */
   questions?: TurnQuestion[];
+  /** 本轮提交的治理提案（治理模式） */
+  proposals?: ProposalView[];
 };
 
 /* ------------------------------------------------------------------ 事件 */
@@ -303,6 +367,8 @@ export type TurnStreamEvent =
       reason?: "timeout" | "aborted" | "run_ended" | "unavailable";
       elapsedMs: number;
     }
+  /** 模型提交了一份治理提案：前端立刻拉取并渲染卡片 */
+  | { type: "proposal"; proposalId: string; turnId: string | null }
   | { type: "done"; status: TaskStatus; taskId: string; durationMs: number; error?: string }
   | { type: "failed"; taskId: string; message: string; durationMs: number };
 
@@ -322,6 +388,8 @@ export const TOOL_LABEL: Record<string, string> = {
   list_query_runs: "查看历史结果",
   export_data: "导出文件",
   ask_user: "向用户提问",
+  govern_inspect: "探查治理资产",
+  propose_governance: "生成治理提案",
 };
 
 export function stepLabel(step: TaskStep): string {

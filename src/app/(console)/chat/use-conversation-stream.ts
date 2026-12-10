@@ -21,6 +21,8 @@ import type {
   TurnStreamEvent,
   TurnStreamInfo,
   TaskScope,
+  ProposalView,
+  ConversationMode,
 } from "./chat-types";
 import { createTurnCursor, drainFrames, patchTurn } from "./turn-stream-frames";
 
@@ -47,6 +49,33 @@ export function useConversationStream() {
   const abortRef = useRef<AbortController | null>(null);
   const conversationIdRef = useRef<string | null>(null);
   conversationIdRef.current = conversationId;
+
+  /**
+   * 拉取一份提案并挂到对应轮次上（已存在则原地替换：审批之后的卡片状态要跟着变）。
+   *
+   * **同时驱动轮次状态**：提案落成 pending 就意味着这一轮停在了「等用户审批」，
+   * 与 `ask_user` 的 `question` 事件一样要让轮次进入 `waiting`。
+   * 如果不切，摘要行会一直显示「执行中」并转圈 —— 而它其实在等人，没有在跑任何东西。
+   */
+  const loadProposal = useCallback(async (proposalId: string, turnId: string) => {
+    try {
+      const view = await apiGet<ProposalView>(`/api/govern/proposals/${proposalId}`);
+      setTurns((prev) => patchTurn(prev, [turnId], (t) => upsertProposal(t, view)));
+    } catch {
+      /* 提案被删 / 无权限：静默，不打断对话流 */
+    }
+  }, []);
+
+  /**
+   * 审批完成后用最新视图替换卡片（局部更新，不整轮重刷）。
+   *
+   * 这里承担 `question_closed` 的等价职责：提案处理掉之后，如果这一轮还在等它，
+   * 状态要从 `waiting` 退回 `running` —— 因为模型拿到结果后会接着写总结。
+   * 不回退的话，取消提案后界面会永远卡在「等你确认」。
+   */
+  const replaceProposal = useCallback((view: ProposalView) => {
+    setTurns((prev) => prev.map((t) => (t.turnId === view.turnId ? upsertProposal(t, view) : t)));
+  }, []);
 
   /**
    * 把服务端的一轮事件接到本地状态上（新提问 / 继续执行两条流共用）。
@@ -108,14 +137,29 @@ export function useConversationStream() {
         break;
       }
       case "question_closed": {
-        patch((t) => ({
-          ...t,
-          status: t.status === "waiting" ? "running" : t.status,
-          questions: (t.questions ?? []).map((x) =>
+        patch((t) => {
+          const questions = (t.questions ?? []).map((x) =>
             x.id === event.id ? { ...x, answer: event.answer ?? x.answer, closedReason: event.reason } : x,
-          ),
-        }));
+          );
+          // 问题关掉了，但同一轮可能还有一个 pending 提案在等 —— 状态统一从事实重新推导
+          const next = { ...t, questions };
+          return { ...next, status: deriveWaitingStatus(next) };
+        });
         setPendingQuestion((cur) => (cur?.id === event.id ? null : cur));
+        break;
+      }
+      case "proposal": {
+        /**
+         * 提案事件只带 id：完整内容（明细、冲突、状态）单独拉取。
+         *
+         * 为什么不把内容放进事件：卡片状态会随审批变化，事件里的快照一刷就过期；
+         * 拉接口拿到的永远是当前真相。
+         *
+         * 与 `ask_user` 的 `question` 完全对称：**本轮没有结束，只是停下来等人**。
+         */
+        patch((t) => ({ ...t, status: "waiting" }));
+        const turnId = event.turnId ?? id;
+        void loadProposal(event.proposalId, turnId);
         break;
       }
       case "done":
@@ -129,7 +173,7 @@ export function useConversationStream() {
       default:
         break;
     }
-  }, []);
+  }, [loadProposal]);
 
   /**
    * 消费一轮 SSE 流（直到结束或被 abort），**只负责解析**。
@@ -186,12 +230,21 @@ export function useConversationStream() {
 
   /** 打开一个既有会话（回放） */
   const loadConversation = useCallback(
-    (conv: { id: string; turns: TurnLike[] }) => {
+    (conv: { id: string; turns: TurnLike[]; proposals?: ProposalView[] }) => {
       stop();
       setConversationId(conv.id);
       setRunning(false);
+      /**
+       * 提案按 `turnId` 挂回对应轮次：它是那一轮的产物，不该出现在别的轮次下面。
+       * 同一轮有多份时按创建时间升序（先提交的先显示）。
+       */
+      const byTurn = new Map<string, ProposalView[]>();
+      for (const p of conv.proposals ?? []) {
+        byTurn.set(p.turnId, [...(byTurn.get(p.turnId) ?? []), p].sort((a, b) => a.createdAt - b.createdAt));
+      }
       setTurns(
         conv.turns.map((t) => ({
+          proposals: byTurn.get(t.id) ?? [],
           turnId: t.id,
           seq: t.seq,
           question: t.question,
@@ -216,7 +269,7 @@ export function useConversationStream() {
    * @returns 结束时的状态与所属会话（新建会话时调用方据此刷新左侧列表）
    */
   const ask = useCallback(
-    async (params: { question: string; scope?: TaskScope; conversationId?: string | null }) => {
+    async (params: { question: string; scope?: TaskScope; conversationId?: string | null; mode?: ConversationMode }) => {
       stop();
       const controller = new AbortController();
       abortRef.current = controller;
@@ -382,6 +435,10 @@ export function useConversationStream() {
         const res = await fetch(`/api/conversations/turn?conversationId=${encodeURIComponent(convId)}`);
         if (!res.ok) return null;
         const info = (await res.json()) as TurnStreamInfo;
+        // 会话里已有的提案：即使这一轮已经结束，也要挂回轮次（刷新后卡片不能消失）
+        for (const p of info.proposals ?? []) {
+          setTurns((prev) => prev.map((t) => (t.turnId === p.turnId ? upsertProposal(t, p) : t)));
+        }
         if (!info.running || !info.turnId) return info;
         const turnId = info.turnId;
 
@@ -393,7 +450,12 @@ export function useConversationStream() {
                 ...prev,
                 {
                   ...emptyTurn(turnId, Number.MAX_SAFE_INTEGER, info.input?.question ?? ""),
-                  status: info.awaitingAnswer ? "waiting" : "running",
+                  // 挂回已有轮次时同样从事实推导：可能在等答案、也可能在等审批（或都不等）
+                  status: deriveWaitingStatus({
+                    ...emptyTurn(turnId, 0, ""),
+                    questions: info.question ? [{ ...info.question } as TurnQuestion] : [],
+                    proposals: (info.proposals ?? []).filter((p) => p.turnId === turnId),
+                  }),
                 },
               ],
         );
@@ -439,7 +501,19 @@ export function useConversationStream() {
     [pipeStream],
   );
 
-  return { turns, conversationId, running, pendingQuestion, ask, answer, attach, loadConversation, reset, stop };
+  return {
+    turns,
+    conversationId,
+    running,
+    pendingQuestion,
+    ask,
+    answer,
+    attach,
+    loadConversation,
+    reset,
+    stop,
+    replaceProposal,
+  };
 }
 
 /** loadConversation 接受的轮次形状（服务端 TurnRecord 的字段子集） */
@@ -456,6 +530,40 @@ type TurnLike = {
   durationMs: number;
   createdAt: number;
 };
+
+/**
+ * 把一份提案同步进某一轮的 proposals（按 id 覆盖，没有就追加），
+ * 并据此**重算轮次状态**：提案的 pend 与否决定这一轮是不是在等人。
+ *
+ * 状态是「提案 + 提问」的函数，所以每次提案变化都从事实重新推导，
+ * 而不是在各个事件分支里各自 patch —— 多处写状态必然漂移（取消后忘了回退之类）。
+ */
+export function upsertProposal(t: TurnItem, view: ProposalView): TurnItem {
+  const list = t.proposals ?? [];
+  const i = list.findIndex((p) => p.id === view.id);
+  const proposals = i >= 0 ? list.map((p, j) => (j === i ? view : p)) : [...list, view];
+  return { ...t, proposals, status: deriveWaitingStatus({ ...t, proposals }) };
+}
+
+/**
+ * 轮次该不该处于 `waiting`。
+ *
+ * 两类「等用户」：待答的问题、待审批的提案。**已结束的轮次一律不覆盖**——
+ * 终态（success / error / aborted）是服务端下的结论，不能因为某个提案还挂着 pending 就被改回 waiting。
+ */
+export function deriveWaitingStatus(t: TurnItem): TurnItem["status"] {
+  if (t.status === "success" || t.status === "error" || t.status === "aborted") return t.status;
+  const awaitingQuestion = Boolean(t.questions?.some((q) => !q.answer && !q.closedReason));
+  const awaitingProposal = Boolean(t.proposals?.some((p) => p.status === "pending" || p.status === "applying"));
+  return awaitingQuestion || awaitingProposal ? "waiting" : "running";
+}
+
+/** 轻量 GET（提案拉取用；失败抛出，由调用方决定吞掉还是提示） */
+async function apiGet<T>(url: string): Promise<T> {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(await readError(res));
+  return (await res.json()) as T;
+}
 
 /** 从失败响应里取可读的错误文案（后端的错误体统一是 `{ error }`） */
 async function readError(res: Response): Promise<string> {

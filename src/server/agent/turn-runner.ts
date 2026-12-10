@@ -139,6 +139,8 @@ export async function resumeTurnStream(params: {
   conversationId: string;
   user: SessionUser;
   signal: AbortSignal;
+  /** 会话模式（来自 `conversations.mode`）：续跑必须沿用同一套工具集 */
+  mode?: "ask" | "govern";
 }): Promise<Response | null> {
   const turn = await getTurn(params.turnId, params.userId);
   if (!turn || turn.conversationId !== params.conversationId) return null;
@@ -146,10 +148,14 @@ export async function resumeTurnStream(params: {
   /**
    * 复原这一轮最初的范围（而不是「它当时查了哪个库」）：
    * 用户回答完追问后，模型仍应在同一个范围内继续挑表，不该因为上一段刚好查过 A 库就锁死在 A 库。
+   *
+   * **模式也要复原**：治理轮次在续跑时必须继续用治理工具集。`mode` 不在 turns 表上
+   * （它属于会话），由调用方从 `conversations.mode` 读到后传进来。
    */
   const input: TaskInput = {
     question: turn.question,
     ...(Object.keys(turn.scope).length > 0 ? { scope: turn.scope } : {}),
+    ...(params.mode ? { mode: params.mode } : {}),
   };
 
   /**
