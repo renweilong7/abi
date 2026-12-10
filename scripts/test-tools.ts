@@ -138,18 +138,22 @@ await test("每个工具的入参都能转成 JSON Schema 对象", () => {
 await test("JSON Schema 带上字段说明与必填约束", () => {
   const s = zodToJsonSchema(searchAssetsInput) as Record<string, unknown>;
   /**
-   * search_assets 的「keywords / query 至少给一个」是**运行时 refine**，不是 JSON Schema 的 required：
-   * 兼容期必须同时接受两种形状，写死 required 会让旧调用在 schema 层就被拒。
+   * search_assets 的「至少一个关键词」是**运行时 refine**，刻意不写进 JSON Schema 的 required：
+   * required 会改变模型行为（它会把 keywords 当必填并开始硬拆词）。
    */
-  assert.equal(s.required, undefined, "search_assets 不应有静态 required（keywords 与 query 二选一）");
+  assert.equal(s.required, undefined, "search_assets 不应有静态 required（至少一个词条由 refine 保证）");
   const props = s.properties as Record<string, { description?: string }>;
-  for (const key of ["keywords", "query", "domains", "datasourceIds", "topK"]) {
+  for (const key of ["keywords", "domains", "datasourceIds", "topK"]) {
     assert.ok(props[key], `缺少入参 ${key}`);
   }
+  // 旧参数已移除：不应再出现在对外 schema 里
+  for (const legacy of ["query", "datasourceId"]) {
+    assert.equal(props[legacy], undefined, `旧参数 ${legacy} 不应出现在 schema 中`);
+  }
   assert.ok(props.keywords.description && props.keywords.description.length > 3, "keywords 必须有说明（模型靠它决定怎么传）");
-  // 两者都缺时才报错
+  // 不给关键词时报错
   const bad = searchAssetsInput.safeParse({});
-  assert.equal(bad.success, false, "keywords 与 query 都不给必须被拒");
+  assert.equal(bad.success, false, "不给 keywords 必须被拒");
 });
 
 await test("browse_catalog 是「无关键词」的浏览入口：除 assetType 外全部可选", () => {
@@ -773,16 +777,23 @@ await test("§9.8 keywordMatches 与 unmatchedTokens 严格一致", async () => 
   assert.ok(d.keywordMatches.every((k: any) => ["matched", "weak_match", "unmatched"].includes(k.status)));
 });
 
-await test("§9.9 旧 query 按一个完整短语匹配；旧 datasourceId 映射为单元素范围", async () => {
+await test("§9.9 旧参数 query / datasourceId 已移除，传了必须被拒绝", async () => {
   const dsRow = (await db.select().from(datasources).limit(1))[0];
   if (!dsRow) {
     skip("§9.9", "库里没有数据源");
     return;
   }
-  const legacy = await sa({ query: "人工制造 两个词", datasourceId: dsRow.id, topK: 5 });
-  assert.deepEqual(legacy.scope.datasourceIds, [dsRow.id], "旧 datasourceId 必须映射成单元素 datasourceIds");
-  assert.deepEqual(legacy.tables, [], "旧 query 里的空格不能被拆成两个关键词");
-  assert.deepEqual(legacy.keywordMatches.map((k: any) => k.keyword), ["人工制造 两个词"], "旧 query 整个作为一个关键词");
+  // .strict() 会拒绝未声明的键：旧调用不能静默降级成「全局搜索」
+  assert.equal((await saErr({ query: "人工制造 两个词" })).code, "invalid_input", "旧 query 应被拒绝");
+  assert.equal(
+    (await saErr({ keywords: ["退货"], datasourceId: dsRow.id })).code,
+    "invalid_input",
+    "旧 datasourceId 应被拒绝，改用 datasourceIds",
+  );
+  // 新参数正常工作
+  const ok = await sa({ keywords: ["人工制造 两个词"], datasourceIds: [dsRow.id], topK: 5 });
+  assert.deepEqual(ok.scope.datasourceIds, [dsRow.id], "datasourceIds 应原样回带范围");
+  assert.deepEqual(ok.keywordMatches.map((k: any) => k.keyword), ["人工制造 两个词"], "每个 keywords 元素是一个完整词条");
 });
 
 await test("§9.4/§9.6 不传 domains：包含未归类表；scope 如实回带范围", async () => {
@@ -793,7 +804,8 @@ await test("§9.4/§9.6 不传 domains：包含未归类表；scope 如实回带
   assert.ok(d.scope.datasourceIds.length > 0);
 });
 
-await test("入参冲突与空数组一律报 invalid_input（不静默改成全局搜索）", async () => {
+await test("入参冲突、空数组、未知字段一律报 invalid_input（不静默改成全局搜索）", async () => {
+  // query / datasourceId 已不是合法字段，被 .strict() 拒绝
   assert.equal((await saErr({ keywords: ["a"], query: "b" })).code, "invalid_input");
   assert.equal((await saErr({ keywords: [] })).code, "invalid_input");
   assert.equal((await saErr({})).code, "invalid_input");

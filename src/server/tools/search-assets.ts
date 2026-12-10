@@ -38,13 +38,6 @@ export const searchAssetsInput = z
         "推荐参数：模型从问题里提取的关键词 / 关键词短语数组，每项是一个完整词条（如 [\"退货率\",\"品类\"]）。" +
           "不做分词，数组元素不会被再做拆分。",
       ),
-    query: z
-      .string()
-      .optional()
-      .describe(
-        "【兼容期】旧参数：当作**一个完整关键词**参与匹配，不按空格或字符拆词。" +
-          "与 keywords 互斥；新调用请改用 keywords。",
-      ),
     domains: z
       .array(z.string())
       .min(1)
@@ -58,20 +51,16 @@ export const searchAssetsInput = z
       .min(1)
       .optional()
       .describe("按数据源过滤（多个取并集）。与 domains 同时传入时取交集。"),
-    datasourceId: z
-      .string()
-      .optional()
-      .describe("【兼容期】旧参数：等同 datasourceIds: [值]；与 datasourceIds 互斥。"),
     topK: z.number().int().min(1).max(50).optional().describe("候选表总量上限，默认 10"),
   })
   .strict()
   /**
-   * 「keywords 与 query 至少给一个」只能靠 refine 表达，**不能**用 `.min(1)` 把 keywords 改成必填：
-   * JSON Schema 里 required 字段的数量会改变模型的行为（它会把 keywords 当成必填并开始硬拆），
-   * 而兼容期还必须接受只有 query 的旧调用。具体冲突判定在 `normalizeSearchInput` 里。
+   * `keywords` 保持 optional、用 refine 表达「至少要有一个词条」，**不能**改成 `.min(1)` 必填：
+   * JSON Schema 里 required 字段会改变模型行为（它会开始硬拆词以凑满必填）。
+   * 真正的空值判定在 `normalizeSearchInput` 里。
    */
-  .refine((v) => (v.keywords?.length ?? 0) > 0 || (v.query ?? "").trim().length > 0, {
-    message: "必须提供 keywords（推荐）或旧参数 query，二者至少一个",
+  .refine((v) => (v.keywords?.length ?? 0) > 0, {
+    message: "必须提供 keywords（至少一个关键词）",
     path: ["keywords"],
   });
 
@@ -340,30 +329,18 @@ export function matchKeywordToTerm(keyword: string, term: string): { mode: Match
 }
 
 /**
- * 入参归一化：把旧参数折叠成新参数，并在冲突 / 空值时抛 `invalid_input`（§3.1）。
+ * 入参归一化：校验并整理成检索条件，空值时抛 `invalid_input`（§3.1）。
  *
- * 注意：这只做**字段形状兼容**。旧 `query` 里用空格拼的多个词不会被拆开，
- * 因为新语义下「一个 keywords 元素 = 一个完整词条」。
+ * 只做纯规范化（trim / 去重），不再接受任何旧字段：`query`、`datasourceId` 已随
+ * 旧参数兼容期结束而移除，传进来会被 `.strict()` 直接拒绝。
  */
 export function normalizeSearchInput(input: SearchAssetsInput): NormalizedSearchInput {
   const rawKeywords = input.keywords;
-  const hasKeywords = Array.isArray(rawKeywords) && rawKeywords.length > 0;
-  const hasQuery = typeof input.query === "string" && input.query.trim().length > 0;
-
-  if (hasKeywords && hasQuery) {
-    throw new ToolError("keywords 与 query 不能同时提供：query 是兼容期旧参数", "invalid_input", [
-      "改用 keywords: [...]（每个元素是一个完整关键词）",
-    ]);
-  }
-  if (!hasKeywords && !hasQuery) {
-    throw new ToolError("必须提供 keywords（旧调用可继续用 query，但只按一个完整短语匹配）", "invalid_input", [
-      "例：keywords: [\"退货率\", \"品类\"]",
-    ]);
+  if (!Array.isArray(rawKeywords) || rawKeywords.length === 0) {
+    throw new ToolError("必须提供 keywords", "invalid_input", ['例：keywords: ["退货率", "品类"]']);
   }
 
-  const keywords = hasKeywords
-    ? rawKeywords!.map((k) => k.trim()).filter((k) => k.length > 0)
-    : [input.query!.trim()];
+  const keywords = rawKeywords.map((k) => k.trim()).filter((k) => k.length > 0);
   if (keywords.length === 0) {
     throw new ToolError("keywords 里没有任何有效词条（每个元素 trim 后不能为空）", "invalid_input");
   }
@@ -382,13 +359,8 @@ export function normalizeSearchInput(input: SearchAssetsInput): NormalizedSearch
   if (input.datasourceIds && input.datasourceIds.length === 0) {
     throw new ToolError("datasourceIds 传了空数组：全局搜索请**省略**该参数，而不是传空数组", "invalid_input");
   }
-  if (input.datasourceIds && input.datasourceId) {
-    throw new ToolError("datasourceIds 与 datasourceId 不能同时提供：datasourceId 是兼容期旧参数", "invalid_input", [
-      "改用 datasourceIds: [\"...\"]",
-    ]);
-  }
-  const datasourceSpecified = Boolean(input.datasourceIds?.length || input.datasourceId);
-  const datasourceIds = input.datasourceIds?.map((d) => d.trim()).filter(Boolean) ?? (input.datasourceId ? [input.datasourceId] : []);
+  const datasourceSpecified = Boolean(input.datasourceIds?.length);
+  const datasourceIds = input.datasourceIds?.map((d) => d.trim()).filter(Boolean) ?? [];
 
   return {
     keywords: unique,

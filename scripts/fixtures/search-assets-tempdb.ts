@@ -298,20 +298,18 @@ async function main() {
   eq(badDomain.code, "invalid_input", "未知域应报 invalid_input");
   if (badDomain.message.includes("fact_")) fail("错误信息泄露了表名");
 
-  /* ---- §9.14 旧参数兼容：query 是完整短语，datasourceId 映射为单元素范围 ---- */
-  const legacy = await search(adminCtx, { query: "fact_orders" });
-  eq(legacy.scope.datasourceIds.sort(), ["ds_trade", "ds_vpp"], "旧调用不传数据源时范围应是全部可访问数据源");
-  const legacyOne = await search(adminCtx, { query: "fact_orders", datasourceId: "ds_vpp" });
-  eq(legacyOne.scope.datasourceIds, ["ds_vpp"], "旧 datasourceId 应映射为单元素 datasourceIds");
-  // 旧 query 不拆词：空格拼的两个词应被当成**一个**短语（匹配不到任何资产）
-  const legacyPhrase = await search(adminCtx, { query: "退货金额 地区", datasourceId: "ds_trade" });
-  eq(legacyPhrase.tables.map((t) => t.name), [], "旧 query 里的空格不得被拆成多个关键词");
+  /* ---- §9.14 旧参数已移除：query / datasourceId 一律被拒绝 ---- */
+  const legacyQuery = await searchErr(adminCtx, { query: "fact_orders" });
+  eq(legacyQuery.code, "invalid_input", "旧 query 应被拒绝");
+  const legacyDs = await searchErr(adminCtx, { keywords: ["fact_orders"], datasourceId: "ds_vpp" });
+  eq(legacyDs.code, "invalid_input", "旧 datasourceId 应被拒绝，改用 datasourceIds");
+  // 等价的新写法正常工作：不传 datasourceIds 时范围是全部可访问数据源
+  const modern = await search(adminCtx, { keywords: ["fact_orders"] });
+  eq(modern.scope.datasourceIds.sort(), ["ds_trade", "ds_vpp"], "不传数据源时范围应是全部可访问数据源");
+  const modernScoped = await search(adminCtx, { keywords: ["fact_orders"], datasourceIds: ["ds_vpp"] });
+  eq(modernScoped.scope.datasourceIds, ["ds_vpp"], "datasourceIds 应原样生效");
 
   /* ---- 入参冲突 ---- */
-  const both = await searchErr(adminCtx, { keywords: ["a"], query: "b" });
-  eq(both.code, "invalid_input", "keywords 与 query 同时给应报 invalid_input");
-  const bothDs = await searchErr(adminCtx, { keywords: ["a"], datasourceId: "ds_trade", datasourceIds: ["ds_trade"] });
-  eq(bothDs.code, "invalid_input", "datasourceId 与 datasourceIds 同时给应报 invalid_input");
   const empty = await searchErr(adminCtx, { keywords: ["a"], domains: [] });
   eq(empty.code, "invalid_input", "空 domains 数组应报 invalid_input（全局搜索要省略参数）");
 

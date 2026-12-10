@@ -34,19 +34,15 @@
   domains?: string[];        // 可传 domainId 或稳定 key；多个域取并集
   datasourceIds?: string[];  // 多数据源取并集
   topK?: number;             // 候选表总量上限，默认 10，范围 1..50
-  query?: string;            // 旧参数兼容期使用，作为一个完整关键词，不拆词
-  datasourceId?: string;     // 旧参数兼容期使用
 }
 ```
 
 规则：
 
-- `keywords` 与旧 `query` 至少提供一个。两者同时提供时报 `invalid_input`，避免含义不清。
-- 提供 `keywords` 时数组不能为空，且每个元素 trim 后不能为空；不在工具里 split 字符串。
-- 只提供旧 `query` 时转换为 `[query.trim()]`。这是**字段形状兼容**，不是旧检索语义兼容：旧调用里用空格拼接的多个关键词不会被拆开，因此必须先迁移 ABI 内部 Agent、调试页和评测调用方到 `keywords` 数组，再启用新匹配器。
-- `datasourceId` 与 `datasourceIds` 同时提供时报 `invalid_input`；仅提供旧单值时转换为单元素数组。
+- `keywords` 必须提供。数组不能为空，且每个元素 trim 后不能为空；不在工具里 split 字符串。
+- 旧的 `query` / `datasourceId` 参数**已移除**（兼容期结束）。输入 schema 是 `.strict()`，再传旧字段会被直接拒绝为 `invalid_input`，不会静默降级成全局搜索。
 - 空的 `domains` / `datasourceIds` 数组视为无效输入，不解释成全局搜索。全局搜索必须省略该参数。
-- 工具描述将 `keywords` 标为唯一推荐参数。旧 `query` 只作为单个短语兼容入口；外部 MCP 调用方若过去用空格拼多个词，必须迁移为数组后才能获得等价召回。确认调用方迁移后，再单独移除旧参数。
+- 工具描述只推荐 `keywords` / `datasourceIds`；`/api/recall` 调试接口的 `q` 参数同步移除，只接受可重复的 `kw`。
 
 ## 4. 范围解析
 
@@ -276,10 +272,11 @@ tableScore = Σ keywordScore(table, each distinct input keyword)
    由于第 1 条，这类表**不会**出现在 `tables[]` 里，所以该状态只表达「词有了但没有可信资产」。
 5. **`topK` 同时限制 `tables[]` 与 `metrics[]`**（指标上限默认同 `topK`），
    任一被截断就置 `truncated: true`。
-6. **旧 `query` 与 `keywords` 互斥、`datasourceId` 与 `datasourceIds` 互斥**，
-   同时给出时报 `invalid_input`，不做「优先用新的」这种静默取舍。
-7. JSON Schema 里**没有** `required` 字段：兼容期必须同时接受 `keywords` 与 `query`，
-   「至少给一个」由运行时 `refine` + `normalizeSearchInput` 保证。
+6. **旧 `query` / `datasourceId` 参数已移除**（兼容期结束）：输入 schema 为 `.strict()`，
+   再传旧字段直接报 `invalid_input`，不做「优先用新的」这种静默取舍。
+7. JSON Schema 里**没有** `required` 字段：`keywords` 声明为 optional，
+   「至少给一个非空词条」由运行时 `refine` + `normalizeSearchInput` 保证。
+   刻意不用 `.min(1)` 必填 —— required 会改变模型行为（它会把 keywords 当必填并开始硬拆词）。
 
 ## 13. 仍未校准的项（下一轮）
 

@@ -13,8 +13,7 @@ import { getToolDef, runTool } from "@/server/tools/registry";
  *   指标自有分数（不与表分混排）—— 任何一项自己重写，排序就会和真实问数不一致，调试结论也就不可信。
  *
  * 参数：`kw`（可重复，每个是一个完整关键词，对应工具的 `keywords[]`）、
- * `domains`（可重复，域 id 或 key）、`datasourceId`（单个数据源）。
- * 兼容期仍接受旧的 `q`：它会作为**一个**关键词传下去（不切词），与工具本体的旧参数语义一致。
+ * `domains`（可重复，域 id 或 key）、`datasourceId`（单个数据源，转发时折叠成 `datasourceIds: [值]`）。
  */
 export async function GET(req: NextRequest) {
   return handle(async () => {
@@ -23,9 +22,8 @@ export async function GET(req: NextRequest) {
 
     const sp = new URL(req.url).searchParams;
     const kws = sp.getAll("kw").map((k) => k.trim()).filter(Boolean);
-    const legacyQ = (sp.get("q") ?? "").trim();
-    const keywords = kws.length ? kws : legacyQ ? [legacyQ] : [];
-    if (keywords.length === 0) return fail(400, "缺少关键词：用 kw=... 传，可重复多次");
+    if (kws.length === 0) return fail(400, "缺少关键词：用 kw=... 传，可重复多次");
+    const keywords = kws;
 
     const datasourceId = sp.get("datasourceId") ?? undefined;
     const domains = sp.getAll("domains").map((d) => d.trim()).filter(Boolean);

@@ -62,7 +62,7 @@ test("辅助工具折进阶段，只累加 sideCalls", async () => {
 
 test("主工具独立成行（检索 / 验证路径 / 执行）", async () => {
   const { folder, events } = makeFolder();
-  folder.push({ type: "tool_start", tool: "search_assets", args: { query: "退货" } });
+  folder.push({ type: "tool_start", tool: "search_assets", args: { keywords: ["退货"] } });
   await folder.onToolDone("search_assets", true, 30, tool("search_assets", { tables: [] }));
   const steps = events.filter((e) => e.type === "step").map((e) => (e as Extract<TaskStreamEvent, { type: "step" }>).step);
   assert.ok(steps.some((s) => s.tool === "search_assets"), "检索应独立成行");
@@ -80,7 +80,7 @@ test("并行调用同一工具：两次开始与两次结束一一配对", async
 
 test("重复的结束事件不会重复派发步骤", async () => {
   const { folder, events } = makeFolder();
-  folder.push({ type: "tool_start", tool: "search_assets", args: { query: "x" } });
+  folder.push({ type: "tool_start", tool: "search_assets", args: { keywords: ["x"] } });
   await folder.onToolDone("search_assets", true, 10, tool("search_assets", { tables: [] }));
   const before = events.filter((e) => e.type === "step").length;
   await folder.onToolDone("search_assets", true, 10, tool("search_assets", { tables: [] }));
@@ -124,7 +124,7 @@ test("失败的工具调用把步骤标成 error", async () => {
 
 test("步骤摘要说清楚「Agent 拿到了什么」，不是「已完成」", async () => {
   const { folder, events } = makeFolder();
-  folder.push({ type: "tool_start", tool: "search_assets", args: { query: "退货率" } });
+  folder.push({ type: "tool_start", tool: "search_assets", args: { keywords: ["退货率"] } });
   await folder.onToolDone("search_assets", true, 10, tool("search_assets", { tables: [{ name: "fact_returns" }, { name: "dim_product" }] }));
   const steps = events.filter((e) => e.type === "step").map((e) => (e as Extract<TaskStreamEvent, { type: "step" }>).step);
   assert.match(steps[steps.length - 1].summary, /2 张候选表/);
@@ -578,7 +578,7 @@ test("并行调用同一工具：轨迹项一一配对（不串位）", async ()
 test("中断时把未闭合的轨迹项收尾为 error", async () => {
   const { folder, events } = makeFolder();
   folder.push({ type: "llm_start", index: 1 });
-  folder.push({ type: "tool_start", tool: "search_assets", args: { query: "x" } });
+  folder.push({ type: "tool_start", tool: "search_assets", args: { keywords: ["x"] } });
   folder.settleTrace();
   const items = lastTrace(events);
   assert.ok(items.every((i) => i.status !== "running"), "不应残留 running");
