@@ -18,7 +18,7 @@ import { NextRequest } from "next/server";
 import { requirePermission } from "@/server/auth";
 import { fail } from "@/server/http";
 import { z } from "zod";
-import { submitAnswer } from "@/server/agent/ask-user";
+import { getPendingQuestion, submitAnswer } from "@/server/agent/ask-user";
 import { getRunningTurn } from "@/server/agent/turn-registry";
 import { getLiveSession } from "@/server/agent/turn-session";
 import { getConversation, getTurn, normalizeMode } from "@/server/agent/turns";
@@ -57,6 +57,15 @@ export async function POST(req: NextRequest) {
      * 用户看到的问题卡片是旧页面留下的。**先判断再交答复**：
      * 交出去若没人接，这次答复就白答了，调用方还会以为成功。
      */
+    /**
+     * 打一条诊断日志：这里失败时用户只看到一句「已中断」，而真正的原因可能是
+     * 「进程里没有这一轮」「turnId 不匹配」或「模块状态被热更新重置」，不复盘很难分辨。
+     */
+    console.warn(
+      `[turn/answer] 410 无进行中的轮次 conversation=${conversationId} turn=${turnId} ` +
+        `running=${running ? running.turnId : "none"} live=${Boolean(getLiveSession(turnId))} ` +
+        `pending=${getPendingQuestion(conversationId)?.id ?? "none"}`,
+    );
     return fail(410, "这一轮的执行已经中断（服务可能重启过），请重新提问");
   }
 
@@ -70,6 +79,10 @@ export async function POST(req: NextRequest) {
   const accepted = submitAnswer(conversationId, questionId, answer, turnId);
   if (!accepted) {
     // 已经不在等这个答案：可能超时了、被另一个标签页答掉了，或者这一轮已经结束
+    console.warn(
+      `[turn/answer] 409 答复未被接受 conversation=${conversationId} turn=${turnId} question=${questionId} ` +
+        `running=${running.turnId} pending=${getPendingQuestion(conversationId)?.id ?? "none"}`,
+    );
     return fail(409, "这个问题已经失效（可能已超时、已回答，或本轮已结束）");
   }
 
