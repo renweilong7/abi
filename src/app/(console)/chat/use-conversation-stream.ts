@@ -48,6 +48,8 @@ export function useConversationStream() {
   const [pendingQuestion, setPendingQuestion] = useState<TurnQuestion | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const conversationIdRef = useRef<string | null>(null);
+  /** 当前正在执行的那一轮（用户点「停止」时要明确告诉服务端中止哪一轮） */
+  const activeTurnIdRef = useRef<string | null>(null);
   conversationIdRef.current = conversationId;
 
   /**
@@ -98,6 +100,8 @@ export function useConversationStream() {
           startedAt: event.startedAt,
         }));
         setConversationId(event.conversationId);
+        // 记住这一轮：「停止」按钮据此告诉服务端中止哪一轮
+        activeTurnIdRef.current = event.turnId;
         break;
       case "phase":
         patch((t) => (t.phases.some((p) => p.phase === event.phase.phase) ? t : { ...t, phases: [...t.phases, event.phase] }));
@@ -165,10 +169,12 @@ export function useConversationStream() {
       case "done":
         patch((t) => ({ ...t, status: event.status, durationMs: event.durationMs, error: event.error }));
         setPendingQuestion(null);
+        activeTurnIdRef.current = null;
         break;
       case "failed":
         patch((t) => ({ ...t, status: "error", error: event.message, durationMs: event.durationMs }));
         setPendingQuestion(null);
+        activeTurnIdRef.current = null;
         break;
       default:
         break;
@@ -215,23 +221,52 @@ export function useConversationStream() {
     [applyEvent],
   );
 
-  const stop = useCallback(() => {
+  /**
+   * 只断开当前 SSE 读取（不通知服务端）。
+   *
+   * 用于「打开别的会话 / 重置界面」这类本地动作：这些场景不该顺带取消服务端
+   * 正在跑的那一轮 —— 用户可能只是想看看另一条会话。
+   */
+  const detachStream = useCallback(() => {
     abortRef.current?.abort();
     abortRef.current = null;
   }, []);
 
+  /**
+   * 用户点了「停止」：**显式通知服务端中止这一轮**，再断开本地读取。
+   *
+   * 为什么不能只 abort 本地 fetch：连接断开 ≠ 用户取消。刷新页面 / 切标签页
+   * 同样会断开连接，但那时这一轮应该继续跑（否则「刷新后接上」无从谈起）。
+   * 所以「停止」必须是一个显式的接口调用。
+   */
+  const stop = useCallback(() => {
+    const convId = conversationIdRef.current;
+    const turnId = activeTurnIdRef.current;
+    detachStream();
+    if (convId && turnId) {
+      void fetch("/api/conversations/turn/abort", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ conversationId: convId, turnId }),
+        // 中止是「尽力而为」：页面正在卸载时也不能因为请求失败而报错
+        keepalive: true,
+      }).catch(() => undefined);
+    }
+  }, [detachStream]);
+
   const reset = useCallback(() => {
-    stop();
+    detachStream();
     setTurns([]);
     setConversationId(null);
     setRunning(false);
     setPendingQuestion(null);
-  }, [stop]);
+  }, [detachStream]);
 
   /** 打开一个既有会话（回放） */
   const loadConversation = useCallback(
     (conv: { id: string; turns: TurnLike[]; proposals?: ProposalView[] }) => {
-      stop();
+      // 只是打开另一条会话看看：不取消服务端正在跑的那一轮
+      detachStream();
       setConversationId(conv.id);
       setRunning(false);
       /**
@@ -260,7 +295,7 @@ export function useConversationStream() {
         })),
       );
     },
-    [stop],
+    [detachStream],
   );
 
   /**
@@ -336,23 +371,27 @@ export function useConversationStream() {
   );
 
   /**
-   * 回答模型的提问，并接着把这一轮跑完。
+   * 回答模型的提问（`ask_user`）。
    *
-   * 服务端的回答接口返回的是「继续执行同一轮」的 SSE 流：这里只需把后续事件
-   * 按**这一轮的 turnId** 继续 apply，不需要新建卡片、也不改 turns 数组长度。
+   * **只提交答案，不接管执行。**
+   *
+   * 这一轮仍在原来的 session 里跑（`ask_user` 挂着时 `prompt()` 并未返回），
+   * 作答只是让那个工具调用返回。后续事件由 `turn-bus` 广播给**当前挂着的那条流**：
+   *   - 正常作答：`ask()` 打开的那条流一直在读，事件会继续到达
+   *   - 刷新后作答：`attach()` 用 `?stream=1` 重新挂上，同样能收到
+   *
+   * 所以这里既不能断开已有流，也不能再开一条执行流 —— 早期版本那样做会重建
+   * session，把用户的回答丢掉（模型于是重复提问）。
    */
   const answer = useCallback(
     async (question: TurnQuestion, text: string): Promise<TaskStatus> => {
       const convId = conversationIdRef.current;
-      const turnId = question.turnId;
       const value = text.trim();
+      // 用问题自带的 turnId：它恒等于这一轮的 id（不依赖本地是否已收到 turn_start）
+      const turnId = question.turnId;
       if (!convId || !turnId || !value) return "error";
 
-      stop();
-      const controller = new AbortController();
-      abortRef.current = controller;
-      setRunning(true);
-      // 立刻收起作答态：用户点了「发送」，等模型真正接着干时界面不该还在等
+      // 乐观更新：先收起作答态，卡片上立刻显示用户的回答
       setPendingQuestion(null);
       setTurns((prev) =>
         prev.map((t) =>
@@ -366,7 +405,7 @@ export function useConversationStream() {
         ),
       );
 
-      const failTurn = async (message: string, status: TaskStatus = "error") => {
+      const failTurn = async (message: string, status: TaskStatus = "error"): Promise<TaskStatus> => {
         setTurns((prev) =>
           prev.map((t) =>
             t.turnId === turnId
@@ -374,8 +413,9 @@ export function useConversationStream() {
                   ...t,
                   status,
                   error: message,
+                  // 没被接受：把卡片退回「待回答」，用户还能再答一次
                   questions: (t.questions ?? []).map((q) =>
-                    q.id === question.id ? { ...q, answer: undefined, closedReason: "run_ended" as const } : q,
+                    q.id === question.id ? { ...q, answer: undefined } : q,
                   ),
                 }
               : t,
@@ -389,39 +429,19 @@ export function useConversationStream() {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ conversationId: convId, turnId, questionId: question.id, answer: value }),
-          signal: controller.signal,
         });
-        if (!res.ok || !res.body) return await failTurn(await readError(res));
+        if (!res.ok) return await failTurn(await readError(res));
 
-        // 继续执行同一轮：id 一开始就是真的，流里不会有 turn_start
-        await pipeStream(res, turnId);
-        // 流断了但仍没终态：标中断，别让卡片永远转圈
-        setTurns((prev) =>
-          prev.map((t) =>
-            t.turnId === turnId && (t.status === "running" || t.status === "waiting")
-              ? { ...t, status: "aborted", error: t.error ?? "连接中断，本轮可能未完成" }
-              : t,
-          ),
-        );
-        setPendingQuestion(null);
+        /**
+         * 服务端已接受：这一轮继续跑，事件会从当前挂着的流继续到来。
+         * 这里不 `setRunning(false)` —— 本轮还在跑，界面应保持运行态。
+         */
         return "success";
       } catch (e) {
-        const aborted = (e as Error)?.name === "AbortError";
-        if (aborted) {
-          // 用户点了停止：这一轮在服务端也被中止了，别再假装还在等答案
-          setTurns((prev) =>
-            prev.map((t) => (t.turnId === turnId ? { ...t, status: "aborted", error: "已停止" } : t)),
-          );
-          return "aborted";
-        }
-        return await failTurn((e as Error).message ?? "执行失败");
-      } finally {
-        abortRef.current = null;
-        setRunning(false);
-        setPendingQuestion(null);
+        return await failTurn((e as Error).message ?? "回答提交失败");
       }
     },
-    [pipeStream, stop],
+    [],
   );
 
   /**

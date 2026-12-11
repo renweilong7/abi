@@ -47,6 +47,8 @@ export type RunTaskParams = {
    * 直接接着推后续步骤与最终 done。
    */
   resuming?: boolean;
+  /** 跨进程恢复续跑时用来重建 session 的对话原文 */
+  resumeMessages?: unknown[];
 };
 
 export type RunTaskResult = {
@@ -87,6 +89,15 @@ export async function runTask(params: RunTaskParams): Promise<RunTaskResult> {
   });
   let finished = false;
 
+  /**
+   * 中止信号：**用登记表里的控制器，而不是 HTTP 请求的 `signal`**。
+   *
+   * 请求的 `signal` 在客户端断开时就会触发（刷新页面 / 切标签页 / 网络抖动），
+   * 而那时这一轮应该继续跑 —— `turn-registry` 承诺「刷新回来能接上」。
+   * 用户真正的「停止」通过 POST /api/conversations/turn/abort 触发同一个控制器。
+   */
+  const abortSignal = turnState.abort?.signal ?? params.signal;
+
   if (!params.resuming) {
     params.emit({
       type: "task_start",
@@ -109,7 +120,8 @@ export async function runTask(params: RunTaskParams): Promise<RunTaskResult> {
       // 治理模式不产出 SQL / 图表结果卡片：它的成果是提案，不是结构化数据
       structuredOutput: params.input.mode !== "govern",
       captureFullTrace: true,
-      signal: params.signal,
+      ...(params.resumeMessages ? { resumeMessages: params.resumeMessages } : {}),
+      signal: abortSignal,
       onEvent: (e) => void folder.push(e),
     });
 

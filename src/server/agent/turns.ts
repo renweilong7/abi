@@ -413,6 +413,34 @@ export type { TaskEvidence, TaskInput, TaskOutcome, TaskPhase, TaskScope, TaskSt
  * 早已全部改走本文件，只留下这一个被页面使用的函数。两份实现并存会让
  * 约束改动只生效一半，因此合并到唯一的会话层。
  */
+/**
+ * 收敛「孤儿轮次」：进程启动时把所有 `running` 的轮次标成中断。
+ *
+ * ## 为什么只能在启动时做
+ *
+ * 一轮的执行状态活在**进程内存**里（`turn-registry` / `turn-session` / `turn-bus`）。
+ * 进程一旦退出，正在跑的那一轮不可能再有人推进它，但数据库里那条记录仍是
+ * `running` —— 前端读到的就是「永远正在规划」，刷新也不好使。
+ *
+ * 启动这一刻是唯一安全的判断点：此时**不可能**有正在执行的轮次。
+ * 之后任何时候都不该批量改 running（那可能误伤真的在跑的轮次）。
+ *
+ * 标成 `aborted` 而不是 `error`：它不是失败，是「服务重启把它打断」了，
+ * 语义上更接近用户点「停止」。
+ */
+export async function recoverOrphanTurns(): Promise<number> {
+  const rows = await db.select({ id: turns.id }).from(turns).where(eq(turns.status, "running"));
+  if (rows.length === 0) return 0;
+  await db
+    .update(turns)
+    .set({
+      status: "aborted",
+      error: "服务重启，这一轮被中断（可重新提问）",
+    })
+    .where(eq(turns.status, "running"));
+  return rows.length;
+}
+
 export async function hasUsableModel(): Promise<boolean> {
   try {
     const rows = await db.select().from(modelConfigs);

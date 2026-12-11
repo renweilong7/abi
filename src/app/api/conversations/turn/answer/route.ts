@@ -20,6 +20,7 @@ import { fail } from "@/server/http";
 import { z } from "zod";
 import { submitAnswer } from "@/server/agent/ask-user";
 import { getRunningTurn } from "@/server/agent/turn-registry";
+import { getLiveSession } from "@/server/agent/turn-session";
 import { getConversation, getTurn, normalizeMode } from "@/server/agent/turns";
 import { resumeTurnStream } from "@/server/agent/turn-runner";
 
@@ -60,11 +61,11 @@ export async function POST(req: NextRequest) {
   }
 
   /**
-   * 顺序要紧：**先交答复、再接管流**。
+   * 顺序要紧：**先交答复，再决定要不要接管执行**。
    *
-   * `submitAnswer` 让等待中的 `ask_user` 立刻返回，模型随即继续往下跑；
-   * 这里拿到的 SSE 只是「继续把后面的进度推给界面」。反过来先建流，
-   * 就等于在一个必然 404/409 的请求上开了一条长连接。
+   * `submitAnswer` 让等待中的 `ask_user` 立刻返回，模型随即在**同一个 session** 里
+   * 继续往下跑。这一轮的事件由 `turn-bus` 广播：谁在跟流谁就能收到，
+   * 所以本接口**不需要**、也**不应该**再执行一遍这一轮。
    */
   const accepted = submitAnswer(conversationId, questionId, answer, turnId);
   if (!accepted) {
@@ -72,6 +73,23 @@ export async function POST(req: NextRequest) {
     return fail(409, "这个问题已经失效（可能已超时、已回答，或本轮已结束）");
   }
 
+  /**
+   * 进程内还有活的 session ⇒ 答复已被吸收，原 `prompt()` 继续跑。
+   *
+   * 这里**绝对不能**再跑 `runTask`：那会建出第二个 session 与本轮抢上下文，
+   * 正是修复前「模型重复提问 + 成果互相覆盖 + 轮次卡在 running」的根因。
+   * 前端继续读它已经挂着的流即可（`GET /turn?stream=1` 或最初提问那条流）。
+   */
+  if (getLiveSession(turnId)) {
+    return Response.json({ accepted: true, resuming: true });
+  }
+
+  /**
+   * 进程重启过：内存里的 session 与等待都已消失，这一轮无法从当前上下文继续。
+   *
+   * 用落库的消息重建 session 续跑（慢路径）。注意**不再返回执行流**：
+   * 执行由这个请求内部驱动，事件进总线，前端通过 `?stream=1` 跟。
+   */
   const stream = await resumeTurnStream({
     userId: user.id,
     turnId,
@@ -80,7 +98,9 @@ export async function POST(req: NextRequest) {
     signal: req.signal,
     // 续跑沿用会话的模式：治理轮次不能因为「续跑」突然拿到问数工具
     mode: normalizeMode(conv.mode),
+    hasLiveSession: false,
   });
-  if (!stream) return fail(404, "轮次不存在");
+
+  if (!stream) return fail(410, "这一轮的执行已经中断（服务可能重启过），请重新提问");
   return stream;
 }

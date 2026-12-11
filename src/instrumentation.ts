@@ -17,12 +17,22 @@ export async function register() {
     const { client } = await import("./server/db");
     const { ensureSchema } = await import("./server/db/ddl");
     const { migrate, cleanMachineTranslatedNames, verifySchema } = await import("./server/db/migrate");
+    const { recoverOrphanTurns } = await import("./server/agent/turns");
 
     // 首次启动库文件可能还不存在：先把表建出来，否则 migrate 的补列无从下手
     await ensureSchema((sql) => client.execute(sql));
     const applied = await migrate();
     const missing = await verifySchema();
     const cleaned = await cleanMachineTranslatedNames(false);
+    /**
+     * 上一进程留下的「正在跑」轮次一律收敛掉。
+     *
+     * 执行状态只在进程内存里；重启后没人能推进它们，不处理的话前端会一直
+     * 显示「正在规划」，刷新也没用。放在启动期是安全的唯一时机 —— 此刻不可能
+     * 有真正在跑的轮次。
+     */
+    const orphaned = await recoverOrphanTurns();
+    if (orphaned > 0) console.log(`[abi] 已中断 ${orphaned} 个服务重启时遗留的轮次`);
 
     if (applied.length > 0 || cleaned.length > 0) {
       console.log(`[abi] 已升级数据库结构: ${applied.join(", ") || "无"}；清理自动生成名称 ${cleaned.length} 条`);

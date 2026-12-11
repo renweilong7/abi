@@ -65,6 +65,8 @@ const COLUMNS: { table: string; column: string; ddl: string }[] = [
   { table: "semantic_relations", column: "updated_at", ddl: "ALTER TABLE semantic_relations ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0" },
   // 轨迹：模型与工具调用的完整记录（DSH 风格轨迹面板的数据源）
   { table: "turns", column: "trace", ddl: "ALTER TABLE turns ADD COLUMN trace TEXT NOT NULL DEFAULT '[]'" },
+  // 本轮模型对话原文（含 ask_user 问答）：进程重启后据它重建 session
+  { table: "turns", column: "agent_messages", ddl: "ALTER TABLE turns ADD COLUMN agent_messages TEXT NOT NULL DEFAULT '[]'" },
 
   /* ---- 多步分析：结果表台账（docs/multi-step-analysis-landing.md §2.1） ----
    * 每次 execute_sql 成功都会把结果物化成 mcp_workspace.run_cache.<runId>，

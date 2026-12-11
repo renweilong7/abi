@@ -28,10 +28,11 @@ import { db } from "@/server/db";
 import { datasources } from "@/server/db/schema";
 import { eq } from "drizzle-orm";
 import { z } from "zod";
-import { streamTurn } from "@/server/agent/turn-runner";
+import { streamTurn, SSE_HEADERS } from "@/server/agent/turn-runner";
 import { listProposalsOfConversation } from "@/server/govern/proposals";
 import { getPendingQuestion } from "@/server/agent/ask-user";
 import { getRunningTurn, type TurnStreamInfo } from "@/server/agent/turn-registry";
+import { hasTurnBus, subscribeTurn } from "@/server/agent/turn-bus";
 import type { TaskInput, TaskScope } from "@/server/agent/run-stream";
 import {
   createConversation,
@@ -205,6 +206,22 @@ export async function GET(req: NextRequest) {
       : null,
     ...(proposals.length > 0 ? { proposals } : {}),
   };
+
+  /**
+   * `stream=1`：挂到这一轮的**实时事件流**上（不是再执行一遍）。
+   *
+   * 三个场景都靠它，语义完全一致：
+   *   1. 等答案时刷新了页面 → 重挂回还在跑的那一轮
+   *   2. 用户作答后 → 前端不需要另开执行，只是继续读
+   *   3. 长任务中途切回来 → 先补历史再跟实时
+   *
+   * 没有活着的轮次时，返回一条立即结束的空流（前端 pipeStream 会马上返回），
+   * 而不是 404 —— 「正常，只是没人跑」不该是错误。
+   */
+  if (req.nextUrl.searchParams.get("stream") === "1") {
+    return streamTurnEvents(info.turnId);
+  }
+
   return Response.json(info);
 }
 
@@ -225,4 +242,58 @@ async function resolveScope(raw: z.infer<typeof scopeInput>): Promise<TaskScope>
   }
   if (raw?.domain?.trim()) scope.domain = raw.domain.trim();
   return scope;
+}
+
+/**
+ * 把一轮的事件包成 SSE 响应（补历史 + 跟实时）。
+ *
+ * 与 `POST /turn` 的响应不是同一回事：那个流是**执行者**，这个只是订阅者。
+ * 多个订阅者可以同时挂；谁断开都不影响这一轮继续跑。
+ */
+function streamTurnEvents(turnId: string | null): Response {
+  const encoder = new TextEncoder();
+
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      let closed = false;
+      /** 退订函数：流被取消时调用，避免订阅者集合泄漏 */
+      let unsubscribe: () => void = () => undefined;
+
+      const heartbeat = setInterval(() => write(": ping\n\n"), 15_000);
+
+      function write(chunk: string): void {
+        if (closed) return;
+        try {
+          controller.enqueue(encoder.encode(chunk));
+        } catch {
+          closed = true;
+        }
+      }
+
+      function finish(): void {
+        if (closed) return;
+        closed = true;
+        clearInterval(heartbeat);
+        unsubscribe();
+        try {
+          controller.close();
+        } catch {
+          /* 已经关了 */
+        }
+      }
+
+      if (!turnId || !hasTurnBus(turnId)) {
+        // 没有可跟的轮次：立刻收流（「正常，只是没人跑」不该是错误）
+        finish();
+        return;
+      }
+
+      unsubscribe = subscribeTurn(turnId, (event) => write(`data: ${JSON.stringify(event)}\n\n`), finish);
+    },
+    cancel() {
+      // 消费者取消（页面关了 / 切走了）：由上面的 finish 负责退订
+    },
+  });
+
+  return new Response(stream, { headers: SSE_HEADERS });
 }

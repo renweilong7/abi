@@ -11,8 +11,10 @@
 import { runTask } from "./task-runner";
 import { finishRunningTurn } from "./turn-registry";
 import { finishTurn, getTurn, loadConversationHistory, touchConversation } from "./turns";
+import { loadTurnMessages } from "./turn-session-store";
+import { openTurnBus, endTurnBus, publishTurnEvent } from "./turn-bus";
 import type { SessionUser } from "@/server/auth";
-import type { TaskInput, TaskPhase, TaskStep } from "./run-stream";
+import type { TaskInput, TaskPhase, TaskStep, TaskStreamEvent } from "./run-stream";
 
 /** 所有轮次流共用的响应头：SSE 不能被缓冲 */
 export const SSE_HEADERS = {
@@ -32,6 +34,8 @@ export type TurnStreamParams = {
   signal: AbortSignal;
   /** 继续上一次被打断的轮次：不重发 task_start（避免前端多出一张「新一轮」卡片） */
   resuming?: boolean;
+  /** 跨进程恢复续跑时，用本轮的对话原文重建 session（见 turn-session-store.ts） */
+  resumeMessages?: unknown[];
   /** 流开始前先发出的帧（如 turn_start） */
   before?: unknown;
 };
@@ -53,7 +57,15 @@ export function streamTurn(params: TurnStreamParams): Response {
     async start(controller) {
       let closed = false;
 
+      /**
+       * 事件先**发布到这一轮的总线**，再写给发起它的连接。
+       *
+       * 顺序与「连接是否活着」无关：连接断了（刷新）这一轮照样跑，
+       * 之后接上来的连接（作答 / 刷新后重挂）从总线补历史、跟实时。
+       * 只写 `controller` 的话，第二个连接就永远看不到中间发生的事。
+       */
       const send = (event: unknown) => {
+        publishTurnEvent(params.turnId, event as TaskStreamEvent);
         if (closed) return;
         try {
           controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
@@ -70,6 +82,24 @@ export function streamTurn(params: TurnStreamParams): Response {
         }
       }, 15_000);
 
+      /**
+       * 连接断开（刷新 / 切页 / 断网）只停止**往这条连接写帧**，不中止本轮。
+       *
+       * 两件事分开：
+       *   - `params.signal`（= 请求的 signal）：客户端走了 → 收紧 `closed`，后面不再 enqueue
+       *   - 中止本轮：只有用户点「停止」显式调用 abort 才发生（见 turn-registry 的 abort）
+       * 若把前者当后者，刷新一次就等于取消了这一轮，`turn-registry` 承诺的
+       * 「刷新回来能接上还在等答案的那一轮」就无法成立。
+       */
+      const onClientGone = () => {
+        closed = true;
+      };
+      if (params.signal.aborted) closed = true;
+      else params.signal.addEventListener("abort", onClientGone, { once: true });
+
+      // 一轮开始时建总线：即使没有任何订阅者，也要能补历史
+      openTurnBus(params.turnId);
+
       if (params.before) send(params.before);
 
       try {
@@ -79,8 +109,12 @@ export function streamTurn(params: TurnStreamParams): Response {
           user: params.user,
           input: params.input,
           history: params.history,
-          signal: params.signal,
+          /**
+           * 这里**不传** `params.signal`：runTask 会用登记表里的中止控制器
+           * （用户点停止才触发）。传过来会让「连接断开＝中止本轮」的死循环复现。
+           */
           resuming: params.resuming,
+          resumeMessages: params.resumeMessages,
           emit: (event) => {
             if (event.type === "step") {
               const i = steps.findIndex((s) => s.id === event.step.id);
@@ -114,6 +148,9 @@ export function streamTurn(params: TurnStreamParams): Response {
         }).catch(() => undefined);
       } finally {
         clearInterval(heartbeat);
+        params.signal.removeEventListener("abort", onClientGone);
+        // 通知所有订阅者（含作答后/刷新后挂上来的连接）收流
+        endTurnBus(params.turnId);
         closed = true;
         try {
           controller.close();
@@ -130,8 +167,20 @@ export function streamTurn(params: TurnStreamParams): Response {
 /**
  * 用户回答完 `ask_user` 之后，**接上同一轮**继续跑。
  *
- * 输入与历史都从库里复原（这一轮最初是怎么发起的，就按同样的条件继续），
- * 只是多带一个 `resuming`：不重发 `task_start`，前端不会多出一张「新一轮」卡片。
+ * ## 为什么需要这个函数，以及它不再做什么
+ *
+ * `ask_user` 的工具 Promise 挂着时，**第一个请求的 `session.prompt()` 并没有返回**
+ * （实测：`isIdle === false`）。所以「继续执行」在进程内根本不需要重新发起：
+ * 用户作答把那个 Promise resolve 掉，同一个 `prompt()` 就接着往下跑，
+ * 第一个请求的 SSE 流会继续推送后续事件。这条路径由 `streamTurn` 内部的
+ * `runTask → runAgent` 天然完成。
+ *
+ * 早期实现是在这里**再跑一次 `runTask`**（重建 session、重发原始问题），
+ * 导致：①用户的回答根本没进上下文（模型于是重复提问）；②两次执行争抢同一个
+ * 进程内登记槽位，成果互相覆盖、轮次卡在 running。
+ *
+ * 现在本函数只在**重连**场景返回一个有意义的响应（把这一轮已有的输出接给新连接）；
+ * 进程内正常作答时调用方应当直接用原流，见 `/api/conversations/turn/answer`。
  */
 export async function resumeTurnStream(params: {
   userId: string;
@@ -141,16 +190,33 @@ export async function resumeTurnStream(params: {
   signal: AbortSignal;
   /** 会话模式（来自 `conversations.mode`）：续跑必须沿用同一套工具集 */
   mode?: "ask" | "govern";
+  /**
+   * 这一轮在进程里是否还有活的 session。
+   *
+   * - `true`：作答已唤醒原 `prompt()`，**不要再跑一遍**。返回一个「已在执行」的响应，
+   *   调用方（前端）应当继续读原来那条 SSE。
+   * - `false`：进程重启过，内存里的等待已消失。此时才需要用落库的消息重建 session 续跑。
+   */
+  hasLiveSession: boolean;
 }): Promise<Response | null> {
   const turn = await getTurn(params.turnId, params.userId);
   if (!turn || turn.conversationId !== params.conversationId) return null;
 
   /**
-   * 复原这一轮最初的范围（而不是「它当时查了哪个库」）：
-   * 用户回答完追问后，模型仍应在同一个范围内继续挑表，不该因为上一段刚好查过 A 库就锁死在 A 库。
+   * 进程内还活着：什么都不做。
    *
-   * **模式也要复原**：治理轮次在续跑时必须继续用治理工具集。`mode` 不在 turns 表上
-   * （它属于会话），由调用方从 `conversations.mode` 读到后传进来。
+   * 绝不能在这里再 `runTask` —— 那会建出第二个 session，和正在跑的那个抢上下文，
+   * 正是修复前「问两遍 + 成果互相覆盖」的根因。
+   * 返回 `null` 让调用方知道「不需要新的流」。
+   */
+  if (params.hasLiveSession) return null;
+
+  /**
+   * 跨进程恢复：进程重启后，用本轮的对话原文重建 session 再继续。
+   *
+   * 恢复出来的消息里有 `ask_user` 的 toolResult（用户已答的内容），
+   * 所以模型不会重复提问。输入仍用原始问题，历史仍只取本轮之前的轮次 ——
+   * 本轮自己的过程已经在 `resumeMessages` 里了，不能再被当历史复述一遍。
    */
   const input: TaskInput = {
     question: turn.question,
@@ -158,11 +224,8 @@ export async function resumeTurnStream(params: {
     ...(params.mode ? { mode: params.mode } : {}),
   };
 
-  /**
-   * 历史只取**本轮之前**的轮次：本轮自己的提问不能出现在自己的上下文里
-   * （否则模型会把「这一轮还没答出来的问题」当成已经发生过的事实）。
-   */
   const history = await loadConversationHistory(params.conversationId, params.userId);
+  const resumeMessages = await loadTurnMessages(params.turnId);
 
   return streamTurn({
     turnId: turn.id,
@@ -172,5 +235,6 @@ export async function resumeTurnStream(params: {
     history,
     signal: params.signal,
     resuming: true,
+    resumeMessages,
   });
 }

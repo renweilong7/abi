@@ -853,6 +853,16 @@ export const turns = sqliteTable(
     outcome: text("outcome").notNull().default(""),
     /** JSON TraceItem[]：模型与工具调用的完整记录（轨迹面板回放用） */
     trace: text("trace").notNull().default("[]"),
+    /**
+     * JSON AgentMessage[]：本轮到目前为止的**模型对话原文**（含 ask_user 的问答）。
+     *
+     * 为什么单独存一份而不复用 trace/outcome：
+     *   - trace 是给人看的轨迹（截断过的预览），恢复模型上下文要的是原始消息
+     *   - `ask_user` 的答案是 toolResult 消息，只有它才能让模型知道「用户已经答过什么」
+     * 用途：进程重启后这一轮还在等答案时，用这些消息重建 session（见 turn-session-store.ts）。
+     * 每完成一次工具往返就刷新，所以最多丢掉最后一个未完成的工具调用。
+     */
+    agentMessages: text("agent_messages").notNull().default("[]"),
     error: text("error").notNull().default(""),
     durationMs: integer("duration_ms").notNull().default(0),
     createdAt: integer("created_at").notNull().default(now),

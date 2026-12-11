@@ -301,6 +301,7 @@ export const DDL: string[] = [
     phases TEXT NOT NULL DEFAULT '[]',
     outcome TEXT NOT NULL DEFAULT '',
     trace TEXT NOT NULL DEFAULT '[]',
+    agent_messages TEXT NOT NULL DEFAULT '[]',
     error TEXT NOT NULL DEFAULT '',
     duration_ms INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL DEFAULT (unixepoch())

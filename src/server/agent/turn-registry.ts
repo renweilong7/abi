@@ -32,10 +32,28 @@ export type RunningTurn = {
   finish?: TurnFinishSnapshot;
   /** 是否已经写过库（避免 HTTP 层与 finally 各写一次） */
   persisted?: boolean;
+  /**
+   * 中止这一轮用的控制器。
+   *
+   * 由 `runTask` 登记、绑定到 Agent 的 abort 信号上；`/api/conversations/turn/abort`
+   * 通过它实现「用户点停止」。与 HTTP 请求的 `req.signal` **分开**：
+   * 让请求连接断开（刷新页面）不等于让这一轮结束。
+   */
+  abort?: AbortController;
 };
 
 /** 会话 → 正在跑的轮次（一个会话同一时刻只有一轮在跑） */
 const running = new Map<string, RunningTurn>();
+
+/**
+ * 按 turnId 索引的同一批轮次。
+ *
+ * 为什么需要两份：会话维度的那份用来说明「这个会话现在有没有在跑」；
+ * 但**一轮的结束与中止必须按 turnId 定位** —— 同一会话里新一轮开始时，
+ * 会话槽位会被覆盖，若还从会话槽位去结束旧的那一轮，就会认错对象
+ * （实测后果：前一轮的成果被丢弃、轮次卡在 running）。
+ */
+const byTurn = new Map<string, RunningTurn>();
 
 /** 本轮输入快照（`resuming` 时用来重建 `TaskInput`） */
 export type TurnInputSnapshot = TaskInput;
@@ -63,8 +81,10 @@ export function registerRunningTurn(
   conversationId: string | null,
   state: Omit<RunningTurn, "startedAt">,
 ): RunningTurn {
-  const full: RunningTurn = { startedAt: Date.now(), ...state };
+  const full: RunningTurn = { startedAt: Date.now(), abort: new AbortController(), ...state };
   if (conversationId) running.set(conversationId, full);
+  // 按 turnId 单独记一份：会话槽位会被同一会话的下一轮覆盖，但这一份不会
+  byTurn.set(full.turnId, full);
   return full;
 }
 
@@ -72,10 +92,29 @@ export function getRunningTurn(conversationId: string): RunningTurn | undefined 
   return running.get(conversationId);
 }
 
+/** 按 turnId 取（结束 / 中止时定位到**这一轮**，而不是「会话当前的那一轮」） */
+export function getRunningTurnById(turnId: string): RunningTurn | undefined {
+  return byTurn.get(turnId);
+}
+
 export function unregisterRunningTurn(conversationId: string | null, turnId: string): void {
-  if (!conversationId) return;
   // 只删自己：同名会话里可能已经有更新的一轮登记上来了
-  if (running.get(conversationId)?.turnId === turnId) running.delete(conversationId);
+  if (conversationId && running.get(conversationId)?.turnId === turnId) running.delete(conversationId);
+  byTurn.delete(turnId);
+}
+
+/**
+ * 用户点了「停止」：中止这一轮。
+ *
+ * 只处理**确实登记过**的那一轮；找不到（已经跑完 / 进程重启过）返回 false，
+ * 由调用方按幂等成功处理 —— 连点两次停止不该报错。
+ */
+export function abortRunningTurn(conversationId: string, turnId: string): boolean {
+  void conversationId; // 归属校验在路由层已用 getConversation/getTurn 做过
+  const state = byTurn.get(turnId);
+  if (!state) return false;
+  state.abort?.abort();
+  return true;
 }
 
 /**
@@ -85,7 +124,12 @@ export function unregisterRunningTurn(conversationId: string | null, turnId: str
  * （连接早已断开的场景）。两边都可能写，所以用 `persisted` 标记去重。
  */
 export async function finishRunningTurn(conversationId: string | null, turnId: string): Promise<void> {
-  const state = conversationId ? running.get(conversationId) : undefined;
+  /**
+   * 按 turnId 取状态，而不是从会话槽位里拿：
+   * 同一会话的下一轮会覆盖会话槽位，此时若还按会话去取，拿到的是**别人**的 finish，
+   * 会让这一轮的成果被静默丢弃（实测：两次续跑互相覆盖、轮次卡在 running）。
+   */
+  const state = byTurn.get(turnId) ?? (conversationId ? running.get(conversationId) : undefined);
   const finish = state?.turnId === turnId ? state.finish : undefined;
   if (!state || !finish || state.persisted) {
     unregisterRunningTurn(conversationId, turnId);
@@ -102,4 +146,5 @@ export async function finishRunningTurn(conversationId: string | null, turnId: s
 /** 测试用：清空登记 */
 export function resetRunningTurns(): void {
   running.clear();
+  byTurn.clear();
 }

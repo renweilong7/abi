@@ -26,6 +26,8 @@ import type { ConversationMode } from "./turns";
 import { closeAskSession, getPendingQuestion, askUser, registerAskSession, type AskUserSession } from "./ask-user";
 import { buildAgentSystemPrompt } from "./system-prompt";
 import type { TaskScope } from "./run-stream";
+import { registerLiveSession, releaseLiveSession, touchLiveSession } from "./turn-session";
+import { buildSessionManagerFromMessages, saveTurnMessages, type PersistedMessage } from "./turn-session-store";
 
 /**
  * 一次 Agent 运行的事件。
@@ -159,6 +161,14 @@ export type RunAgentParams = {
   mode?: ConversationMode;
   /** 是否记录工具完整输出（评测/轨迹面板需要）。默认只留预览，避免把大结果集留在内存里 */
   captureFullTrace?: boolean;
+  /**
+   * 续跑时用来**恢复上下文**的历史消息（`turns.agent_messages` 读回）。
+   *
+   * 只在该轮次需要跨进程恢复时传（进程内正常等待的场景会话还活着，不需要它）。
+   * 用 `SessionManager.inMemory(cwd, opts, entries)` 构造，这是 Pi 文档指定的恢复方式：
+   * `SessionManager` 是模型上下文的权威来源，事后改 `agent.state.messages` 不算数。
+   */
+  resumeMessages?: unknown[];
   /** 事件回调：做流式展示 */
   onEvent?: (event: AgentEvent) => void;
   /** 取消信号（用户点「停止」） */
@@ -399,10 +409,21 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
 
   let session: AgentSession | undefined;
   try {
+    /**
+     * 会话历史从哪里来：
+     *   - 正常新开一轮：从零开始（`inMemory()` 无 entries）
+     *   - 跨进程恢复续跑：用上一段落库的 `agentMessages` 构造 entries
+     *
+     * `SessionManager.inMemory(cwd, options, entries)` 是 Pi 文档指定的恢复方式；
+     * 事后给 `session.agent.state.messages` 赋值不会替换已有上下文。
+     */
     const created = await createAgentSession({
       resourceLoader,
       settingsManager,
-      sessionManager: SessionManager.inMemory(),
+      sessionManager:
+        params.resumeMessages && params.resumeMessages.length > 0
+          ? buildSessionManagerFromMessages(process.cwd(), params.resumeMessages as PersistedMessage[])
+          : SessionManager.inMemory(),
       modelRuntime,
       // 模型必须显式给：否则 Pi 会去挑「本机已登录的默认模型」
       model: abiModel,
@@ -419,6 +440,14 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
     });
     session = created.session;
 
+    /**
+     * 登记到进程内缓存：`ask_user` 等待期间用户作答时，靠它找到**还活着**的 session。
+     *
+     * 这一行是整个「不停重开会话」机制的前提：`ask_user` 的工具 Promise 挂着时
+     * `session.prompt()` 不返回（已实测），所以这里登记的 session 在等答案期间一直有效。
+     */
+    if (params.turnId) registerLiveSession(params.turnId, session);
+
     const disposable = new AbortController();
     const onAbort = () => disposable.abort();
     params.signal?.addEventListener("abort", onAbort);
@@ -433,6 +462,15 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
     let llmStartedAt = 0;
     /** 当前这次回复期间发起的工具调用名（给 llm_end 用） */
     let llmToolCalls: string[] = [];
+    /**
+     * 最近一次**模型调用自身失败**的原因（HTTP 错、鉴权失败、连接断开…）。
+     *
+     * Pi 把这类失败编码成一条 `stopReason: "error"` 的助手消息而不是抛异常，
+     * 于是 `session.prompt()` 正常返回、文本为空 —— 上层会把它当成「任务成功但没结论」，
+     * 用户只看到一个空回答，排查时毫无线索（实测：凭据目录不可读时就是这样）。
+     * 这里把它记下来，在整轮拿不到任何可用输出时改成显式失败。
+     */
+    let llmError: string | undefined;
 
     const unsubscribe = session.subscribe((event) => {
       const e = event as { type: string; [k: string]: unknown };
@@ -450,6 +488,14 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
         if (msg?.role !== "assistant") return;
         const text = extractText(msg.content);
         const toolCalls = extractToolCalls(msg.content);
+        const stopReason = (msg as { stopReason?: string }).stopReason;
+        const errorMessage = (msg as { errorMessage?: string }).errorMessage;
+        if (stopReason === "error") {
+          llmError = errorMessage ?? "模型调用失败（未返回原因）";
+        } else if (text || toolCalls.length > 0) {
+          // 后续有正常产出：之前的失败已被自动重试解决，不再当成整轮失败
+          llmError = undefined;
+        }
         emit({
           type: "llm_end",
           index: llmIndex,
@@ -511,6 +557,20 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
           toolDetail = detail;
         }
         emit({ type: "tool_end", tool, ok: !isError, durationMs, preview, resultText, args: entry?.args, toolCallId: (e as { toolCallId?: string }).toolCallId });
+
+        /**
+         * 把这一轮的对话原文落库（慢路径）。
+         *
+         * 时机选在**每次工具往返结束**：此刻 `ask_user` 的作答（toolResult）与模型的
+         * 后续回复都已进入 `session.messages`。进程若在这之后崩溃，重启时能恢复出
+         * 「用户已经答过什么」——这正是过去丢失、导致模型重复提问的那部分上下文。
+         *
+         * 不 await：落库不该拖慢工具节奏，慢一步丢的也只是最后一次未完成的调用。
+         */
+        if (params.turnId) {
+          touchLiveSession(params.turnId);
+          void saveTurnMessages(params.turnId, session?.messages ?? []).catch(() => undefined);
+        }
         return;
       }
     });
@@ -518,6 +578,15 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
     try {
       if (params.signal?.aborted) disposable.abort();
       await session.prompt(promptText);
+
+      /**
+       * 整轮结束但模型一次都没有成功产出（也没有工具调用）：这不是「任务完成」。
+       *
+       * 抛出去让 `runTask` 收敛成 `failed`，轮次落库为 error 并在界面上给出原因，
+       * 而不是存一条状态 success、结论为空的记录。
+       */
+      const produced = Boolean(session.getLastAssistantText()) || toolTrace.length > 0;
+      if (llmError && !produced) throw new Error(`模型调用失败：${llmError}`);
     } finally {
       unsubscribe();
       params.signal?.removeEventListener("abort", onAbort);
@@ -556,7 +625,18 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
     if (leftover) closeAskSession(askSession);
     // 提案等待同理：没被审批的提案保持 pending（卡片仍可点），只是没人再等它了
     if (mode === "govern") closeProposalSession(proposalSession);
-    session?.dispose();
+    /**
+     * 释放这一轮的 session。
+     *
+     * 走到 finally 说明 `session.prompt()` 已经返回 —— 也就是这一轮**真的结束了**
+     * （`ask_user` 挂着时 prompt 不会返回，所以「等答案」期间不会走到这里）。
+     * 因此这里 dispose 是安全的：不会再有人来唤醒等待中的工具调用。
+     *
+     * 传 `session` 是为了让缓存只关**自己这一份**：同一轮若已被更新的 session 顶替，
+     * 不能把别人的关掉。
+     */
+    if (params.turnId) releaseLiveSession(params.turnId, session);
+    else session?.dispose();
   }
 }
 

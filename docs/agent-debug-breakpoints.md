@@ -30,21 +30,21 @@ ABI 通过 `session.subscribe()` 旁观 loop 的每一步事件。所以聪明�
 
 | 位置 | 看什么 |
 | --- | --- |
-| [route.ts:79](src/app/api/conversations/turn/route.ts#L79) `input.safeParse(...)` | 进来的原始体：`question` / `scope` / `mode` / `conversationId` |
-| [route.ts:145](src/app/api/conversations/turn/route.ts#L145) `loadConversationHistory(...)` | 本轮的 `history`：多轮上下文就是在这里从 `turns` 表重建的 |
-| [turns.ts:219](src/server/agent/turns.ts#L219) `createTurn(params)` | 轮次落库为 `status="running"`，`seq` 自增 |
+| [route.ts:80](src/app/api/conversations/turn/route.ts#L80) `input.safeParse(...)` | 进来的原始体：`question` / `scope` / `mode` / `conversationId` |
+| [route.ts:146](src/app/api/conversations/turn/route.ts#L146) `loadConversationHistory(...)` | 本轮的 `history`：多轮上下文就是在这里从 `turns` 表重建的 |
+| [turns.ts:202](src/server/agent/turns.ts#L202) `createTurn(params)` | 轮次落库为 `status="running"`，`seq` 自增 |
 | [turn-runner.ts:76](src/server/agent/turn-runner.ts#L76) `await runTask({...})` | HTTP 层 → 任务层的交接点 |
 
 ### 2. 上下文装配（prompt 到底由什么拼成）
 
 | 位置 | 看什么 |
 | --- | --- |
-| [task-runner.ts:109](src/server/agent/task-runner.ts#L109) `history: params.history` | 历史从 HTTP 层传进 Agent 层 |
-| [sdk.ts:296](src/server/agent/sdk.ts#L296) `buildToolContext(params.user, ...)` | 工具上下文：权限计划、连接池缓存、审计出口 |
-| [sdk.ts:327](src/server/agent/sdk.ts#L327) `buildAgentSystemPrompt({...})` | **系统提示词**组装（入口在 [system-prompt.ts:42](src/server/agent/system-prompt.ts#L42)）；`mode` 决定 ask / govern 两套 |
-| [sdk.ts:336](src/server/agent/sdk.ts#L336) `withHistory(...)` → 下一行 `promptText` | **最终发给模型的完整文本**。这个变量是装配结果的唯一真相，直接看它 |
+| [task-runner.ts:119](src/server/agent/task-runner.ts#L119) `history: params.history` | 历史从 HTTP 层传进 Agent 层 |
+| [sdk.ts:306](src/server/agent/sdk.ts#L306) `buildToolContext(params.user, ...)` | 工具上下文：权限计划、连接池缓存、审计出口 |
+| [sdk.ts:337](src/server/agent/sdk.ts#L337) `buildAgentSystemPrompt({...})` | **系统提示词**组装（入口在 [system-prompt.ts:42](src/server/agent/system-prompt.ts#L42)）；`mode` 决定 ask / govern 两套 |
+| [sdk.ts:346](src/server/agent/sdk.ts#L346) `withHistory(...)` → 下一行 `promptText` | **最终发给模型的完整文本**。这个变量是装配结果的唯一真相，直接看它 |
 
-> 断在 `sdk.ts:336` 之后，把 `promptText` 和 `systemPrompt` 拷出来，就是模型看到的全部输入。
+> 断在 `sdk.ts:346` 之后，把 `promptText` 和 `systemPrompt` 拷出来，就是模型看到的全部输入。
 
 ### 3. 工具注册 / MCP
 
@@ -53,10 +53,10 @@ ABI 通过 `session.subscribe()` 旁观 loop 的每一步事件。所以聪明�
 
 | 链路 | 断点 | 看什么 |
 | --- | --- | --- |
-| 内置 Agent | [sdk.ts:357](src/server/agent/sdk.ts#L357) `new DefaultResourceLoader({...})` | `extensionFactories` 里塞的是 `abiToolsExtension` |
-| 内置 Agent | [sdk.ts:376](src/server/agent/sdk.ts#L376) `await resourceLoader.reload()` | 扩展真正执行、工具被 `pi.registerTool` 的时刻 |
+| 内置 Agent | [sdk.ts:367](src/server/agent/sdk.ts#L367) `new DefaultResourceLoader({...})` | `extensionFactories` 里塞的是 `abiToolsExtension` |
+| 内置 Agent | [sdk.ts:386](src/server/agent/sdk.ts#L386) `await resourceLoader.reload()` | 扩展真正执行、工具被 `pi.registerTool` 的时刻 |
 | 内置 Agent | [pi-tools.ts:265](src/server/agent/pi-tools.ts#L265) `for (const def of ALL_TOOLS)` | 逐个注册；`mode === "govern"` 时走的是上面另一个分支 |
-| 内置 Agent | [sdk.ts:418](src/server/agent/sdk.ts#L418) `excludeTools: PI_EXCLUDED_TOOLS` | 排除 Pi 内置的 read/bash/edit 等编码工具 |
+| 内置 Agent | [sdk.ts:439](src/server/agent/sdk.ts#L439) `excludeTools: PI_EXCLUDED_TOOLS` | 排除 Pi 内置的 read/bash/edit 等编码工具 |
 | 内置 Agent | [pi-tools.ts:146](src/server/agent/pi-tools.ts#L146) `await runTool(def, params, ctx)` | 工具回调的统一入口：Zod 校验 → handler → 包成 Pi 的 `{content, details}` |
 
 | MCP（外部 Agent 接入） | 断点 | 看什么 |
@@ -73,14 +73,14 @@ ABI 通过 `session.subscribe()` 旁观 loop 的每一步事件。所以聪明�
 
 | 位置 | 看什么 |
 | --- | --- |
-| [sdk.ts:520](src/server/agent/sdk.ts#L520) `await session.prompt(promptText)` | loop 起点；它 resolve 时整轮结束 |
-| [sdk.ts:437](src/server/agent/sdk.ts#L437) `session.subscribe((event) => {...})` | ★ **主断点**。Pi 的每一个事件都在这里过一遍 |
-| ↳ [sdk.ts:469](src/server/agent/sdk.ts#L469) `tool_execution_start` | 模型发起一次工具调用：`toolName` + `args` |
-| ↳ [sdk.ts:482](src/server/agent/sdk.ts#L482) `tool_execution_end` | 工具返回：`isError` / `durationMs` / `result` |
-| ↳ [sdk.ts:464](src/server/agent/sdk.ts#L464) `message_update` | 模型流式增量（`text_delta`） |
+| [sdk.ts:580](src/server/agent/sdk.ts#L580) `await session.prompt(promptText)` | loop 起点；它 resolve 时整轮结束 |
+| [sdk.ts:475](src/server/agent/sdk.ts#L475) `session.subscribe((event) => {...})` | ★ **主断点**。Pi 的每一个事件都在这里过一遍 |
+| ↳ [sdk.ts:515](src/server/agent/sdk.ts#L515) `tool_execution_start` | 模型发起一次工具调用：`toolName` + `args` |
+| ↳ [sdk.ts:528](src/server/agent/sdk.ts#L528) `tool_execution_end` | 工具返回：`isError` / `durationMs` / `result` |
+| ↳ [sdk.ts:510](src/server/agent/sdk.ts#L510) `message_update` | 模型流式增量（`text_delta`） |
 | [registry.ts:53](src/server/tools/registry.ts#L53) `runTool(def, rawInput, ctx)` | 单次工具内部：校验 → handler → 审计 |
 
-> **Conditional breakpoint 技巧**：`sdk.ts:437` 的回调会在后台编译/心跳时也触发。
+> **Conditional breakpoint 技巧**：`sdk.ts:475` 的回调会在后台编译/心跳时也触发。
 > 设条件 `e.type.startsWith("tool_execution")` 只在工具往返时停下。
 > 想单看某一次调用，条件写 `(e as any).toolName === "execute_sql"`。
 
@@ -89,16 +89,27 @@ ABI 通过 `session.subscribe()` 旁观 loop 的每一步事件。所以聪明�
 
 ### 5. 状态管理
 
+一轮的执行状态分散在**四个进程内登记表**里，职责各不相同（排查时先认清在问哪一个）：
+
 | 位置 | 看什么 |
 | --- | --- |
-| [turn-registry.ts:62](src/server/agent/turn-registry.ts#L62) `registerRunningTurn(...)` | 进程内登记「这轮在跑」，`Map<conversationId, RunningTurn>`；刷新页面能接上就靠它 |
-| [turn-registry.ts:87](src/server/agent/turn-registry.ts#L87) `finishRunningTurn(...)` | 幂等落库：`persisted` 标记让 HTTP 层与 `finally` 两边只写一次 |
-| [ask-user.ts:213](src/server/agent/ask-user.ts#L213) `askUser(...)` | `ask_user` 提问：返回一个**一直挂着的 Promise**，直到 `submitAnswer` 或超时 |
-| [ask-user.ts:174](src/server/agent/ask-user.ts#L174) `submitAnswer(...)` | 用户作答 → settle 那个 Promise → loop 接着往下跑 |
-| [run-stream.ts:493](src/server/agent/run-stream.ts#L493) `TaskFolder` | 累积状态：`steps` / `phases` / `traceItems` / `accumulated` |
+| [turn-registry.ts:80](src/server/agent/turn-registry.ts#L80) `registerRunningTurn` | 「这个会话现在有没有在跑」+ 按 `turnId` 索引的那一份（结束/中止都按它定位） |
+| [turn-session.ts:36](src/server/agent/turn-session.ts#L36) `registerLiveSession` | `turnId → 活着的 AgentSession`。**作答能唤醒同一轮**全靠它 |
+| [turn-bus.ts:63](src/server/agent/turn-bus.ts#L63) `publishTurnEvent` | 这一轮的事件广播（缓冲 + 多订阅者）。作答后 / 刷新后都从这里拿事件 |
+| [ask-user.ts:213](src/server/agent/ask-user.ts#L213) `askUser(...)` | `ask_user` 返回一个**一直挂着的 Promise**，直到 `submitAnswer` 或超时 |
 
-> 注意：`turn-registry` 与 `ask-user` 都是**进程内内存**，单进程假设。
-> 重启 dev server 后，等答案的轮次会丢——这不是 bug。
+关键机制（改这块前务必先读）：
+
+- `ask_user` 挂着时 `session.prompt()` **不会返回**、`session.isIdle === false`。
+  所以「等答案」期间 session 一直活着，作答只是 resolve 那个工具调用，
+  **不是**重新跑一轮。
+- 用户点「停止」走 `POST /api/conversations/turn/abort`（显式中止）；
+  客户端断开连接（刷新 / 切页）**只停止写帧、不中止本轮**。
+- [run-stream.ts:493](src/server/agent/run-stream.ts#L493) `TaskFolder` 负责 UI 侧的累积状态：
+  `steps` / `phases` / `traceItems` / `accumulated`。
+
+> 这四个登记表都是**进程内内存**，单进程假设。
+> 重启后 `turns` 里遗留的 `running` 会由启动钩子收敛成 `aborted`（见 §6）。
 
 ### 6. messages / 轮次持久化
 
@@ -108,10 +119,13 @@ ABI 通过 `session.subscribe()` 旁观 loop 的每一步事件。所以聪明�
 
 | 位置 | 看什么 |
 | --- | --- |
-| [turns.ts:219](src/server/agent/turns.ts#L219) `createTurn(...)` | 开始：插入 `status="running"` |
+| [turns.ts:202](src/server/agent/turns.ts#L202) `createTurn(...)` | 开始：插入 `status="running"` |
 | [turn-runner.ts:101](src/server/agent/turn-runner.ts#L101) `await finishRunningTurn(...)` | 正常收尾时 HTTP 层落库 |
-| [turns.ts:262](src/server/agent/turns.ts#L262) `finishTurn(params)` | ★ **实际写库的地方**：`steps`/`phases`/`outcome`/`trace` 全在这里序列化成 JSON |
-| [turns.ts:326](src/server/agent/turns.ts#L326) `loadConversationHistory(...)` | 下一轮开始时读回来：`limit=12`、只取非 running 且 `summary/explanation` 非空的 |
+| [turns.ts:249](src/server/agent/turns.ts#L249) `finishTurn(params)` | ★ **实际写库的地方**：`steps`/`phases`/`outcome`/`trace` 全在这里序列化成 JSON |
+| [turn-session-store.ts:69](src/server/agent/turn-session-store.ts#L69) `saveTurnMessages` | 每次工具往返把 `session.messages` 存进 `turns.agent_messages`（模型对话原文，含 `ask_user` 作答） |
+| [turn-session-store.ts:91](src/server/agent/turn-session-store.ts#L91) `buildSessionManagerFromMessages` | 进程重启后用这些消息重建 session（`SessionManager.inMemory(cwd, opts, entries)`） |
+| [turns.ts:431](src/server/agent/turns.ts#L431) `recoverOrphanTurns` | 启动时把遗留的 `running` 轮次标成 `aborted`（否则前端永远「正在规划」） |
+| [turns.ts:305](src/server/agent/turns.ts#L305) `loadConversationHistory(...)` | 下一轮开始时读回来：`limit=12`、只取非 running 且 `summary/explanation` 非空的 |
 
 ---
 
@@ -119,16 +133,22 @@ ABI 通过 `session.subscribe()` 旁观 loop 的每一步事件。所以聪明�
 
 只设 8 个断点就能覆盖全流程，按执行顺序：
 
-1. `src/app/api/conversations/turn/route.ts:79` — 请求进来
-2. `src/server/agent/sdk.ts:336` — 上下文装配完成（看 `promptText` / `systemPrompt`）
-3. `src/server/agent/sdk.ts:376` — 工具注册完成
-4. `src/server/agent/sdk.ts:520` — loop 开始
-5. `src/server/agent/sdk.ts:437`（条件：`e.type.startsWith("tool_execution")`）— 每次工具往返
+1. `src/app/api/conversations/turn/route.ts:80` — 请求进来
+2. `src/server/agent/sdk.ts:346` — 上下文装配完成（看 `promptText` / `systemPrompt`）
+3. `src/server/agent/sdk.ts:386` — 工具注册完成
+4. `src/server/agent/sdk.ts:580` — loop 开始
+5. `src/server/agent/sdk.ts:475`（条件：`e.type.startsWith("tool_execution")`）— 每次工具往返
 6. `src/server/tools/registry.ts:53` — 钻进某次工具内部
-7. `src/server/agent/turn-registry.ts:87` — 开始落库
-8. `src/server/agent/turns.ts:262` — 落库完成
+7. `src/server/agent/turn-registry.ts:126` — 开始落库
+8. `src/server/agent/turns.ts:249` — 落库完成
 
-想问「多轮上下文怎么来的」，再加 `turns.ts:326` 并在第 3 步之后回看 `promptText` 里的
+想跟 **`ask_user` 的作答链路**（这条最容易出错，见 §5），另外加三处：
+
+- `src/server/agent/ask-user.ts:213` `askUser(...)` — 提问挂起的位置
+- `src/server/agent/ask-user.ts:174` `submitAnswer(...)` — 作答唤醒的位置
+- `src/server/agent/turn-session.ts:36` `registerLiveSession(...)` — 确认作答时那一轮**确实还活着**
+
+想问「多轮上下文怎么来的」，再加 `turns.ts:305` 并在第 3 步之后回看 `promptText` 里的
 `## 此前的对话` 段。
 
 ## 常见坑
