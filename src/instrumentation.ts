@@ -34,6 +34,26 @@ export async function register() {
     const orphaned = await recoverOrphanTurns();
     if (orphaned > 0) console.log(`[abi] 已中断 ${orphaned} 个服务重启时遗留的轮次`);
 
+    /**
+     * 安全不变量：执行模型 SQL 的 runner 账号必须只读。
+     * 「只有平台能写结果工作区」的最终防线在数据库授权上，这里启动时校验一次。
+     */
+    try {
+      const { assertRunnerReadOnly } = await import("./server/workspace/pool");
+      const guard = await assertRunnerReadOnly();
+      if (guard.violations.length > 0) {
+        console.error(
+          `[abi] ⚠️ 结果工作区的只读账号权限过大，外部 Agent 可能直接写库：\n      ${guard.violations.join("\n      ")}\n` +
+            `      请执行 REVOKE 收回：REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA run_cache FROM workspace_runner;` +
+            ` REVOKE CREATE ON SCHEMA run_cache FROM workspace_runner;`,
+        );
+      } else if (guard.checked) {
+        console.log("[abi] 结果工作区只读账号权限校验通过");
+      }
+    } catch (e) {
+      console.error("[abi] 结果工作区权限校验失败（不影响启动）:", (e as Error).message);
+    }
+
     if (applied.length > 0 || cleaned.length > 0) {
       console.log(`[abi] 已升级数据库结构: ${applied.join(", ") || "无"}；清理自动生成名称 ${cleaned.length} 条`);
     }
