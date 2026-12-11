@@ -19,9 +19,9 @@ import { requirePermission } from "@/server/auth";
 import { fail } from "@/server/http";
 import { z } from "zod";
 import { getPendingQuestion, submitAnswer } from "@/server/agent/ask-user";
-import { getRunningTurn } from "@/server/agent/turn-registry";
+import { getRunningTurn, unregisterRunningTurn } from "@/server/agent/turn-registry";
 import { getLiveSession } from "@/server/agent/turn-session";
-import { getConversation, getTurn, normalizeMode } from "@/server/agent/turns";
+import { finishTurn, getConversation, getTurn, normalizeMode } from "@/server/agent/turns";
 import { resumeTurnStream } from "@/server/agent/turn-runner";
 
 export const maxDuration = 300;
@@ -66,7 +66,9 @@ export async function POST(req: NextRequest) {
         `running=${running ? running.turnId : "none"} live=${Boolean(getLiveSession(turnId))} ` +
         `pending=${getPendingQuestion(conversationId)?.id ?? "none"}`,
     );
-    return fail(410, "这一轮的执行已经中断（服务可能重启过），请重新提问");
+    const message = "这一轮的执行已经中断（服务可能重启过），请重新提问";
+    await persistOrphanedTurn(turnId, conversationId, message);
+    return fail(410, message);
   }
 
   /**
@@ -79,10 +81,20 @@ export async function POST(req: NextRequest) {
   const accepted = submitAnswer(conversationId, questionId, answer, turnId);
   if (!accepted) {
     // 已经不在等这个答案：可能超时了、被另一个标签页答掉了，或者这一轮已经结束
+    const stillPending = Boolean(getPendingQuestion(conversationId));
+    const stillLive = Boolean(getLiveSession(turnId));
     console.warn(
       `[turn/answer] 409 答复未被接受 conversation=${conversationId} turn=${turnId} question=${questionId} ` +
-        `running=${running.turnId} pending=${getPendingQuestion(conversationId)?.id ?? "none"}`,
+        `running=${running.turnId} pending=${getPendingQuestion(conversationId)?.id ?? "none"} live=${stillLive}`,
     );
+    /**
+     * 判别两种情况：
+     *   - 还有别的问题在等（或会话仍活着）→ 本次是**重复提交**，这一轮照常在跑，什么都不做
+     *   - 既没人等、也没有活着的会话     → 这一轮已成孤儿，收敛掉，别让它永远 running
+     */
+    if (!stillPending && !stillLive) {
+      await persistOrphanedTurn(turnId, conversationId, "作答时这一轮已不在进程中（服务重启或状态丢失），已中断");
+    }
     return fail(409, "这个问题已经失效（可能已超时、已回答，或本轮已结束）");
   }
 
@@ -116,4 +128,33 @@ export async function POST(req: NextRequest) {
 
   if (!stream) return fail(410, "这一轮的执行已经中断（服务可能重启过），请重新提问");
   return stream;
+}
+
+/**
+ * 把「已经没人推进」的轮次落成终态。
+ *
+ * 为什么需要它：作答被拒时如果只回一句错误，`turns` 里那条记录会永远停在
+ * `running` —— 前端显示报错、服务端却还在「跑」，两边状态不一致，刷新也修不好。
+ * 这里把它明确标成中断，让库与界面一致。
+ *
+ * 只在**确认没有活着的执行**时调用（410，或 409 且既无 pending 也无 live session）：
+ * 真正的重复提交不能走到这里，否则会把还在正常跑的一轮误判成中断。
+ */
+async function persistOrphanedTurn(turnId: string, conversationId: string, message: string): Promise<void> {
+  try {
+    await finishTurn({
+      id: turnId,
+      status: "aborted",
+      steps: [],
+      phases: [],
+      outcome: null,
+      error: message,
+      durationMs: 0,
+    });
+  } catch (e) {
+    // 落库失败不能改变「答复未送达」这个事实，也不该让请求变成 500
+    console.error("[turn/answer] 收敛孤儿轮次失败", turnId, (e as Error).message);
+  } finally {
+    unregisterRunningTurn(conversationId, turnId);
+  }
 }
