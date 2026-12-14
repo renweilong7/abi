@@ -603,6 +603,9 @@ const FIELD_LABEL: Record<string, string> = {
   conditions: "附加条件",
   displayColumns: "自动带出列",
   source: "来源",
+  filter: "默认筛选",
+  grain: "业务粒度",
+  grainNote: "粒度说明",
 };
 
 /** 把字段值转成一句可读文本（布尔值翻成中文，避免出现 "true → false" 这种不人话的 diff） */

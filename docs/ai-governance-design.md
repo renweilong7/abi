@@ -9,7 +9,7 @@
 
 > **更新（2026-12-14）**：治理写入口已从单一 `propose_governance` 拆成资源族工具
 > （`govern_domain` / `govern_table` / `govern_column` / `govern_tag` / `govern_definition`）
-> + `govern_submit`，并引入 `draft` 草稿状态；P0.5 补了管理员删除（域 / 标签 / 口径），P1a 补了关联关系。本文保留 V1 设计与验收记录；
+> + `govern_submit`，并引入 `draft` 草稿状态；P0.5 补了管理员删除（域 / 标签 / 口径），P1a 补了关联关系，P1b 补了默认筛选与业务粒度。本文保留 V1 设计与验收记录；
 > 新工具契约见 [ai-governance-tools-v2.md](ai-governance-tools-v2.md)。
 
 

@@ -1,21 +1,26 @@
 /** 表级 action：update_metadata / set_domain / set_time_dimension / set_recall */
-import { inArray } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import { db } from "@/server/db";
-import { objects } from "@/server/db/schema";
+import { datasources, objects } from "@/server/db/schema";
 import { parseJson } from "@/lib/utils";
 import { GovernError } from "@/server/govern/audit-meta";
 import { loadColumnsOfObjects } from "@/server/fields/read";
 import {
   getTable,
+  setDefaultFilter,
+  setGrain,
   setTableDomain,
   setTableRecallEnabled,
   setTimeDimension,
+  tagNumeric,
   updateTablePatch,
 } from "@/server/govern/catalog-write";
 import { assignTablesToDomain, getDomain } from "@/server/govern/domains";
 import { scanTableConflicts, type Conflict } from "@/server/govern/conflicts";
+import { checkPredicates, conditionTreeSql, groupSize, parseConditionTree, type PredicateGroup } from "@/server/govern/predicate";
+import { formatGrainKeys, parseGrainKeys, validateGrainKeys } from "@/server/govern/grain";
 import type { PatchValue, ProposalItem, RawProposalOp } from "@/server/govern/proposal-types";
-import type { ApplyItemsFn, ExpandFn, RevertFn, ReadSnapshotFn } from "./context";
+import type { ApplyItemsFn, ApplyTargetFn, ExpandFn, RevertFn, ReadSnapshotFn } from "./context";
 import {
   assertDomain,
   diff,
@@ -39,6 +44,9 @@ const OBJECT_COLUMN: Record<string, string> = {
   enabled: "enabled",
   timeDimension: "time_dimension",
   domainId: "domain_id",
+  defaultFilter: "default_filter",
+  grain: "grain",
+  grainNote: "grain_note",
 };
 
 const objectColumn = (field: string): string => OBJECT_COLUMN[field] ?? field;
@@ -170,6 +178,89 @@ export const expandTableOp: ExpandFn = async (opIndex, op) => {
     };
   }
 
+  if (op.op === "table.set_default_filter") {
+    const table = (await db.select().from(objects).where(eq(objects.id, op.objectId)).limit(1))[0];
+    if (!table) throw new GovernError(404, `表不存在：${op.objectId}`);
+    const cols = (await loadColumnsOfObjects([op.objectId])).filter((c) => c.enabled === 1);
+    const tree = parseConditionTree(op.filter);
+    const err = checkPredicates(tree, new Set(cols.map((c) => c.name)));
+    if (err) throw new GovernError(400, err);
+    tagNumeric(tree, new Map(cols.map((c) => [c.name, c.dataType])));
+    const ds = (await db.select({ type: datasources.type }).from(datasources).where(eq(datasources.id, table.datasourceId)).limit(1))[0];
+    const dialect = (ds?.type === "postgresql" ? "postgres" : ds?.type ?? "postgres") as "clickhouse" | "mysql" | "postgres" | "sqlite";
+    const sql = groupSize(tree) ? conditionTreeSql(tree, "", true, dialect) : "";
+    const currentTree = parseConditionTree(table.defaultFilter);
+    const before: Record<string, PatchValue> = { filter: groupSize(currentTree) ? JSON.stringify(currentTree) : "" };
+    const after: Record<string, PatchValue> = { filter: groupSize(tree) ? JSON.stringify(tree) : "" };
+    const diffs = diff(before, after);
+    return {
+      op: {
+        opIndex,
+        op: op.op,
+        label: groupSize(tree) ? `配置表级默认筛选 ${table.name}` : `清除表级默认筛选 ${table.name}`,
+        target: {
+          targetId: table.id,
+          entityType: "table",
+          label: table.name,
+          before,
+          after,
+          diffs,
+        },
+        items: [],
+        skippedAlreadyMatched: diffs.length === 0 ? 1 : 0,
+        detail: {
+          note: groupSize(tree) ? `WHERE ${sql}` : "清除后下游使用这张表时不再自动带任何行条件",
+          items: [`${groupSize(tree)} 条条件`],
+          filterTree: tree,
+        },
+      },
+    };
+  }
+
+  if (op.op === "table.set_grain") {
+    const table = (await db.select().from(objects).where(eq(objects.id, op.objectId)).limit(1))[0];
+    if (!table) throw new GovernError(404, `表不存在：${op.objectId}`);
+    const cols = (await loadColumnsOfObjects([op.objectId])).filter((c) => c.enabled === 1);
+    let keys: string[] = [];
+    if (op.grain.length > 0) {
+      const r = validateGrainKeys(op.grain, new Set(cols.map((c) => c.name)));
+      if (r.err) throw new GovernError(400, r.err);
+      keys = r.keys;
+    }
+    const before: Record<string, PatchValue> = {
+      grain: parseGrainKeys(table.grain).join(" + ") || "（未设置）",
+      grainNote: table.grainNote,
+    };
+    const after: Record<string, PatchValue> = {
+      grain: keys.join(" + ") || "（未设置）",
+      grainNote: op.grainNote.trim(),
+    };
+    const diffs = diff(before, after);
+    return {
+      op: {
+        opIndex,
+        op: op.op,
+        label: keys.length > 0 ? `配置业务粒度 ${table.name}` : `清除业务粒度 ${table.name}`,
+        target: {
+          targetId: table.id,
+          entityType: "table",
+          label: table.name,
+          before,
+          after,
+          diffs,
+        },
+        items: [],
+        skippedAlreadyMatched: diffs.length === 0 ? 1 : 0,
+        detail: {
+          note: keys.length > 0 ? `一行 = ${keys.map((k) => `一个 ${k}`).join(" + ")}` : "清除后这张表不再声明业务粒度",
+          items: [formatGrainKeys(keys)].filter(Boolean),
+          grain: keys,
+          grainNote: op.grainNote.trim(),
+        },
+      },
+    };
+  }
+
   throw new GovernError(400, `不支持的表操作：${(op as RawProposalOp).op}`);
 };
 
@@ -192,6 +283,49 @@ function pickText(patch: Record<string, PatchValue>): {
   if (typeof patch.certified === "boolean") out.certified = patch.certified;
   return out as never;
 }
+
+export const applyTableTarget: ApplyTargetFn = async (op, _override, ctx, snapshots, tx, user, proposalId) => {
+  const auditMeta = { source: "ai_proposal" as const, proposalId };
+
+  if (op.op === "table.set_default_filter") {
+    const table = ctx.tables.get(op.target!.targetId);
+    if (!table) throw new GovernError(404, "表已不存在（可能在生成提案后被删除）");
+    const tree = op.detail?.filterTree as PredicateGroup | undefined;
+    if (!tree) throw new GovernError(500, "提案缺少默认筛选条件树");
+    await setDefaultFilter(table.id, tree, user, auditMeta, { handle: tx, current: table, prevalidatedTree: tree });
+    snapshots.push({
+      entityType: "object",
+      entityId: table.id,
+      column: "default_filter",
+      before: table.defaultFilter,
+      after: JSON.stringify(tree),
+    });
+    return 1;
+  }
+
+  if (op.op === "table.set_grain") {
+    const table = ctx.tables.get(op.target!.targetId);
+    if (!table) throw new GovernError(404, "表已不存在（可能在生成提案后被删除）");
+    const grain = (op.detail?.grain as string[] | undefined) ?? [];
+    const grainNote = String(op.detail?.grainNote ?? "");
+    const beforeGrain = table.grain;
+    const beforeNote = table.grainNote;
+    await setGrain(table.id, { grain, grainNote }, user, auditMeta, {
+      handle: tx,
+      current: table,
+      skipColumnValidation: true,
+    });
+    if (beforeGrain !== JSON.stringify(grain)) {
+      snapshots.push({ entityType: "object", entityId: table.id, column: "grain", before: beforeGrain, after: JSON.stringify(grain) });
+    }
+    if (beforeNote !== grainNote) {
+      snapshots.push({ entityType: "object", entityId: table.id, column: "grain_note", before: beforeNote, after: grainNote });
+    }
+    return 1;
+  }
+
+  return 0;
+};
 
 export const applyTableItems: ApplyItemsFn = async (op, items, override, ctx, snapshots, tx, user, proposalId) => {
   const auditMeta = { source: "ai_proposal" as const, proposalId };
@@ -252,6 +386,26 @@ export const revertTable: RevertFn = async (s, ctx, tx, user, auditMeta) => {
 
   const field = objectFieldOfColumn(s.column);
   const cur = ctx.tables.get(s.entityId);
+  if (field === "defaultFilter") {
+    await setDefaultFilter(s.entityId, null, user, auditMeta, {
+      handle: tx,
+      current: cur,
+      prevalidatedTree: parseConditionTree(s.before),
+    });
+    return 1;
+  }
+  if (field === "grain") {
+    await setGrain(s.entityId, { grain: parseGrainKeys(String(s.before ?? "")) }, user, auditMeta, {
+      handle: tx,
+      current: cur,
+      skipColumnValidation: true,
+    });
+    return 1;
+  }
+  if (field === "grainNote") {
+    await setGrain(s.entityId, { grainNote: String(s.before ?? "") }, user, auditMeta, { handle: tx, current: cur });
+    return 1;
+  }
   if (field === "enabled") {
     await setTableRecallEnabled(s.entityId, s.before === true || s.before === 1, user, auditMeta, { handle: tx, current: cur });
     return 1;
@@ -281,6 +435,12 @@ export const readTableSnapshot: ReadSnapshotFn = async (s) => {
 export const tableExpanders: Record<string, ExpandFn> = {
   "table.batch_patch": expandTableOp,
   "table.set_domain": expandTableOp,
+  "table.set_default_filter": expandTableOp,
+  "table.set_grain": expandTableOp,
+};
+export const tableTargetAppliers: Record<string, ApplyTargetFn> = {
+  "table.set_default_filter": applyTableTarget,
+  "table.set_grain": applyTableTarget,
 };
 export const tableItemAppliers: Record<string, ApplyItemsFn> = {
   "table.batch_patch": applyTableItems,

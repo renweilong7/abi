@@ -241,7 +241,7 @@ export const governDomainTool: GovernTool = {
 export const governTableTool: GovernTool = {
   name: "govern_table",
   description:
-    `暂存表级配置：update_metadata（中文名/描述/负责人/认证/别名/关键词）、set_domain、set_time_dimension、set_recall。${stagedNote} ` +
+    `暂存表级配置：update_metadata（中文名/描述/负责人/认证/别名/关键词）、set_domain、set_time_dimension、set_recall、set_default_filter、set_grain。${stagedNote} ` +
     "objectIds 必须是 govern_inspect 返回的真实 id；停用召回前先看表的引用情况。",
   input: tableToolInput,
   handler: tableHandler as GovernTool["handler"],

@@ -194,6 +194,10 @@ export function buildAgentSystemPrompt(opts: AgentPromptOptions): string {
       "删除关联仅管理员可用，`confirm` 必须是 `govern_inspect view=\"relations\"` 返回的 `edge`；" +
       "不要尝试同步源库外键（govern 模式没有业务库连接）。",
     "- 表：改业务域用 `set_domain`，改召回开关用 `set_recall`；不要用 `update_metadata` 夹带。",
+    "- 表级默认筛选：只接受「列 op 字面量」的结构化条件，不要写自由 SQL；它会在下游强制执行，提案卡会展示生成的 WHERE。" +
+      "清除时传空条件树。",
+    "- 业务粒度：选「哪几列的组合唯一定位一行」，它不改写 SQL，只随 `get_table_detail` 下发给模型；" +
+      "不要用物理主键代替业务粒度。",
     "",
     "## 回答风格",
     "- 用简体中文，先给结论（数字 + 单位），再说关键口径与时间范围。",
@@ -346,6 +350,10 @@ function buildGovernSystemPrompt(opts: AgentPromptOptions): string {
       "删除关联仅管理员可用，`confirm` 必须是 `govern_inspect view=\"relations\"` 返回的 `edge`；" +
       "不要尝试同步源库外键（govern 模式没有业务库连接）。",
     "- 表：改业务域用 `set_domain`，改召回开关用 `set_recall`；不要用 `update_metadata` 夹带。",
+    "- 表级默认筛选：只接受「列 op 字面量」的结构化条件，不要写自由 SQL；它会在下游强制执行，提案卡会展示生成的 WHERE。" +
+      "清除时传空条件树。",
+    "- 业务粒度：选「哪几列的组合唯一定位一行」，它不改写 SQL，只随 `get_table_detail` 下发给模型；" +
+      "不要用物理主键代替业务粒度。",
     "",
     "## 回答风格",
     "- 用简体中文。先给结论（改了什么 / 需要用户做什么），再说依据。",

@@ -1,6 +1,6 @@
 # AI 治理工具 v2：资源级工具 + 统一提案管道（P0 设计稿）
 
-> 状态：**P0 + P0.5 + P1a（关联关系）已实施（2026-12-14）**。实施记录与差异见 §21。
+> 状态：**P0 + P0.5 + P1a（关联关系）+ P1b（默认筛选 / 粒度）已实施（2026-12-14）**。实施记录与差异见 §21。
 > 关联文档：[ai-governance-design.md](ai-governance-design.md)（V1 提案机制）、[overview.md](overview.md)（功能地图）。
 > 本文只覆盖 **P0**：业务域、表级配置、字段配置、标签、业务口径。
 
@@ -81,7 +81,7 @@
 | --- | --- | --- | --- | --- |
 | `govern_inspect` | 只读探查 | 现有 4 视图 + `tags` / `definitions` / `draft` | `catalog:write` 或 `metric:write` | 低 |
 | `govern_domain` | 业务域 | `create` / `update` / `assign_tables` / `set_datasource_default` / `delete` | `catalog:write`（delete 需管理员） | 中 / 高 |
-| `govern_table` | 表级配置 | `update_metadata` / `set_domain` / `set_time_dimension` / `set_recall` | `catalog:write` | 中 |
+| `govern_table` | 表级配置 | `update_metadata` / `set_domain` / `set_time_dimension` / `set_recall` / `set_default_filter` / `set_grain` | `catalog:write` | 中 / 高 |
 | `govern_column` | 字段配置 | `update` / `update_assets` / `set_tags` | `catalog:write` | 中 |
 | `govern_tag` | 标签 | `create` / `update` / `delete` | `catalog:write`（delete 需管理员） | 中 / 高 |
 | `govern_definition` | 业务口径 | `create` / `update` / `set_status` / `delete` | `metric:write`（delete 需管理员） | 中 / 高 |
@@ -199,6 +199,8 @@ export type GovernActionDef<I> = {
 | `table.set_domain` | `objectIds[]` / `domainId` | `catalog:write` | 中 | 表级单值域 |
 | `table.set_time_dimension` | `objectIds[]` / `timeDimension` | `catalog:write` | 中 | 字段必须存在且启用 |
 | `table.set_recall` | `objectIds[]` / `enabled` | `catalog:write` | 中 | 停用前扫 `usedBy` |
+| `table.set_default_filter` | `objectId` / 条件树 | `catalog:write` | 高 | 执行前强制注入；卡片展示生成 SQL |
+| `table.set_grain` | `objectId` / `grain[]` / `grainNote?` | `catalog:write` | 中 | 只声明粒度，不改写 SQL |
 | `column.update` | `columnIds[]` / `patch` | `catalog:write` | 中 | 启用、中文名、注释、语义、角色、敏感级 |
 | `column.update_assets` | `columnIds[]` / `patch` | `catalog:write` | 中 | 别名、关键词；同表别名唯一 |
 | `column.set_tags` | `columnIds[]` / `tags[]` / `mode` | `catalog:write` | 中 | `append` / `replace` |
@@ -912,7 +914,7 @@ applyDefinition(prepared, actor, meta?, handle?): Promise<string>
 | 阶段 | 内容 | 前置 |
 | --- | --- | --- |
 | P1a ✅ | 关联关系 | 已实施：`govern_relation` + `actions/relation.ts` + `relation-write.ts`；预览 ON / 基数；`__document` / `__deleted` 快照 |
-| P1b | 表级默认筛选、业务粒度 | 提案卡支持生成 SQL 预览；冲突扫描扩展 |
+| P1b ✅ | 表级默认筛选、业务粒度 | 已实施：`table.set_default_filter` / `table.set_grain` + `actions/table.ts`；卡片展示生成的 WHERE |
 | P2 | 数据源元信息、测试连接、扫描 | 凭据不进模型；扫描改后台任务；删除保持人工 |
 | P0.5 ✅ | 域 / 标签 / 口径删除 | 影响面预览、管理员二次确认、`__deleted` 快照 |
 | 不做 | 权限 / 授权 / 数据范围、凭据读取、原始 SQL | 越权或不可逆 |
@@ -1000,3 +1002,14 @@ npm run build       # 通过
 | 预览 | 提案卡展示 edge、JOIN 方式、基数、附加条件、lookup 带出列与 ON 子句 |
 | 删除 | 人工关系硬删除；外键同步关系只停用并标记 `dismissed:`；仅管理员，confirm 必须等于 edge；回滚按 `__deleted` 重建/恢复 |
 | 边界 | `sync_fk` 仍只由扫描/页面触发：它要连源库，治理模式没有业务库连接，不暴露给模型 |
+
+
+### 21.6 P1b 默认筛选 / 业务粒度补充（2026-12-14）
+
+| 能力 | 实现 |
+| --- | --- |
+| 默认筛选 | `govern_table action=set_default_filter`；条件树递归 schema；expand 阶段校验字段、操作符与值形态，并按字段类型标注 numeric |
+| 生成 SQL | 提案卡 `detail.note` 展示 `WHERE ...`；服务在 apply 前完成校验，事务内只写 |
+| 粒度 | `govern_table action=set_grain`；选启用列作为粒度键，可带 ≤200 字说明；空数组清除 |
+| 快照 | `object.default_filter` / `object.grain` / `object.grain_note`；revert 恢复 |
+| 边界 | 默认筛选不接受自由 SQL；粒度不参与 SQL 改写，只下发给模型 |

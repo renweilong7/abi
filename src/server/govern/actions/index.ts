@@ -6,7 +6,7 @@
  */
 import type { ApplyItemsFn, ApplyTargetFn, ExpandFn, ReadSnapshotFn, RevertFn } from "./context";
 import { domainExpanders, domainItemAppliers, domainTargetAppliers, domainReverts, domainReaders } from "./domain";
-import { tableExpanders, tableItemAppliers, tableReverts, tableReaders } from "./table";
+import { tableExpanders, tableItemAppliers, tableTargetAppliers, tableReverts, tableReaders } from "./table";
 import { columnExpanders, columnItemAppliers, columnReverts, columnReaders } from "./column";
 import { tagExpanders, tagTargetAppliers, tagReverts, tagReaders } from "./tag";
 import { definitionExpanders, definitionTargetAppliers, definitionReverts, definitionReaders } from "./definition";
@@ -41,6 +41,7 @@ register({
 });
 register({
   expanders: tableExpanders,
+  targetAppliers: tableTargetAppliers,
   itemAppliers: tableItemAppliers,
   reverts: tableReverts,
   readers: tableReaders,

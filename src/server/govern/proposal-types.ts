@@ -15,6 +15,7 @@
  */
 import { z } from "zod";
 import { CONDITION_OPS } from "./relation-conditions";
+import type { PredicateGroup } from "./predicate";
 
 /* ------------------------------------------------------------------ 批量上限 */
 
@@ -78,6 +79,21 @@ const columnPatchSchema = z
     tags: z.array(z.string()).optional().describe("字段标签 key（必须是标签词表里已启用的 key）"),
   })
   .refine((p) => Object.keys(p).length > 0, { message: "patch 不能为空" });
+
+/** 默认筛选条件树（递归；与 predicate.ts 的 PredicateGroup 对齐） */
+const conditionLeafSchema = z.object({
+  column: z.string().min(1),
+  op: z.enum(CONDITION_OPS),
+  values: z.array(z.string().max(500)).max(500).default([]),
+  numeric: z.boolean().optional(),
+  link: z.enum(["and", "or", "not"]).optional(),
+});
+export const conditionGroupSchema: z.ZodType<PredicateGroup> = z.lazy(() =>
+  z.object({
+    items: z.array(z.union([conditionLeafSchema, conditionGroupSchema])).max(50),
+    link: z.enum(["and", "or", "not"]).optional(),
+  }),
+);
 
 /* ------------------------------------------------------------------ 业务口径 */
 
@@ -159,6 +175,17 @@ export const proposalOpSchema = z.discriminatedUnion("op", [
     op: z.literal("table.set_domain"),
     objectIds,
     domainId: z.string().describe("目标域 ID；空串 = 取消显式归类（回退跟随数据源默认域）"),
+  }),
+  z.object({
+    op: z.literal("table.set_default_filter"),
+    objectId: z.string().min(1),
+    filter: conditionGroupSchema.describe("条件树；空 items = 清除默认筛选"),
+  }),
+  z.object({
+    op: z.literal("table.set_grain"),
+    objectId: z.string().min(1),
+    grain: z.array(z.string().min(1)).max(20).describe("粒度键；空数组 = 清除"),
+    grainNote: z.string().max(200).default("").describe("粒度补充说明"),
   }),
   z.object({
     op: z.literal("column.batch_patch"),

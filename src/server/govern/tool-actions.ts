@@ -10,7 +10,7 @@
  */
 import { z } from "zod";
 import type { Permission } from "@/server/validation";
-import { MAX_BATCH_SIZE, definitionDraftSchema, type RawProposalOp } from "./proposal-types";
+import { MAX_BATCH_SIZE, conditionGroupSchema, definitionDraftSchema, type RawProposalOp } from "./proposal-types";
 import { CONDITION_OPS } from "./relation-conditions";
 
 /* ------------------------------------------------------------------ 表 / 字段补丁 */
@@ -105,6 +105,17 @@ export const tableToolInput = z.discriminatedUnion("action", [
     action: z.literal("set_recall"),
     objectIds,
     enabled: z.boolean(),
+  }),
+  z.object({
+    action: z.literal("set_default_filter"),
+    objectId: z.string().min(1),
+    filter: conditionGroupSchema.describe("条件树；空 items = 清除默认筛选"),
+  }),
+  z.object({
+    action: z.literal("set_grain"),
+    objectId: z.string().min(1),
+    grain: z.array(z.string().min(1)).max(20).describe("粒度键；空数组 = 清除"),
+    grainNote: z.string().max(200).default(""),
   }),
 ]);
 
@@ -327,6 +338,28 @@ export const TOOL_ACTIONS: Record<string, ToolActionDef> = {
       op: "table.batch_patch",
       objectIds: i.objectIds as string[],
       patch: { enabled: i.enabled as boolean },
+    }),
+  },
+
+  "table.set_default_filter": {
+    id: "table.set_default_filter",
+    permission: "catalog:write",
+    risk: "high",
+    build: (i) => ({
+      op: "table.set_default_filter",
+      objectId: i.objectId as string,
+      filter: i.filter as never,
+    }),
+  },
+  "table.set_grain": {
+    id: "table.set_grain",
+    permission: "catalog:write",
+    risk: "medium",
+    build: (i) => ({
+      op: "table.set_grain",
+      objectId: i.objectId as string,
+      grain: i.grain as string[],
+      grainNote: (i.grainNote as string) ?? "",
     }),
   },
 

@@ -417,6 +417,52 @@ await test("draft 视图返回本轮草稿（或明确说没有）", async () =>
   assert.ok("draft" in r);
 });
 
+/* ------------------------------------------------------------------ 4.5 默认筛选 / 粒度（P1b） */
+
+console.log("\n[P1b 默认筛选 / 业务粒度]");
+
+await test("table.set_default_filter：apply 后强制条件生效，revert 恢复", async () => {
+  const before = (await q<{ default_filter: string }>("SELECT default_filter FROM objects WHERE id='obj_1'"))[0].default_filter;
+  await governTableTool.handler(
+    {
+      action: "set_default_filter",
+      objectId: "obj_1",
+      filter: { items: [{ column: "status", op: "=", values: ["paid"] }] },
+    },
+    ctx,
+    apiFor(),
+  );
+  const draft = await getDraftRowOfTurn("conv_1", "turn_1", "u_admin");
+  const view = await getProposalView(draft!.id, admin);
+  assert.ok(String(view?.operations[0]?.detail?.note ?? "").includes("WHERE"));
+  const id = await submitDraftNow("默认筛选", "测试");
+  await applyProposal(id, admin);
+  const stored = (await q<{ default_filter: string }>("SELECT default_filter FROM objects WHERE id='obj_1'"))[0].default_filter;
+  assert.ok(stored.includes('"status"'));
+  assert.equal(JSON.parse(stored).items[0].column, "status");
+  await revertProposal(id, admin);
+  const back = (await q<{ default_filter: string }>("SELECT default_filter FROM objects WHERE id='obj_1'"))[0].default_filter;
+  assert.equal(JSON.parse(back).items.length, JSON.parse(before || "[]").items?.length ?? 0);
+});
+
+await test("table.set_grain：apply 后写入粒度键与说明，revert 恢复", async () => {
+  const before = (await q<{ grain: string; grain_note: string }>("SELECT grain, grain_note FROM objects WHERE id='obj_1'"))[0];
+  await governTableTool.handler(
+    { action: "set_grain", objectId: "obj_1", grain: ["status"], grainNote: "一行一个状态" },
+    ctx,
+    apiFor(),
+  );
+  const id = await submitDraftNow("粒度", "测试");
+  await applyProposal(id, admin);
+  const after = (await q<{ grain: string; grain_note: string }>("SELECT grain, grain_note FROM objects WHERE id='obj_1'"))[0];
+  assert.equal(after.grain, '["status"]');
+  assert.equal(after.grain_note, "一行一个状态");
+  await revertProposal(id, admin);
+  const back = (await q<{ grain: string; grain_note: string }>("SELECT grain, grain_note FROM objects WHERE id='obj_1'"))[0];
+  assert.equal(back.grain, before.grain);
+  assert.equal(back.grain_note, before.grain_note);
+});
+
 /* ------------------------------------------------------------------ 4.6 关联关系（P1） */
 
 console.log("\n[P1 关联关系：create / update / toggle / lookup / delete]");

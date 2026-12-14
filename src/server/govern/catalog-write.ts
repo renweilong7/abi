@@ -228,7 +228,7 @@ export async function setGrain(
   input: { grain?: unknown; grainNote?: string },
   actor: SessionUser,
   auditMeta?: AuditMeta,
-  opts: { handle?: DbHandle; current?: TableRow } = {},
+  opts: { handle?: DbHandle; current?: TableRow; skipColumnValidation?: boolean } = {},
 ): Promise<{ before: { grain: string; grainNote: string }; after: { grain: string; grainNote: string } }> {
   const handle = opts.handle ?? db;
   const table = opts.current ?? (await getTable(objectId, handle));
@@ -239,7 +239,10 @@ export async function setGrain(
   if (input.grain !== undefined) {
     const empty = Array.isArray(input.grain) && input.grain.length === 0;
     if (empty) nextKeys = [];
-    else {
+    else if (opts.skipColumnValidation) {
+      const keys = (input.grain as unknown[]).map((x) => String(x).trim()).filter(Boolean);
+      nextKeys = [...new Set(keys)];
+    } else {
       const cols = (await loadColumnsOfObjects([objectId])).filter((c) => c.enabled === 1);
       const { keys, err } = validateGrainKeys(input.grain, new Set(cols.map((c) => c.name)));
       if (err) throw new GovernError(400, err);
@@ -282,19 +285,25 @@ export async function setDefaultFilter(
   raw: unknown,
   actor: SessionUser,
   auditMeta?: AuditMeta,
-  opts: { handle?: DbHandle; current?: TableRow } = {},
+  opts: { handle?: DbHandle; current?: TableRow; prevalidatedTree?: PredicateGroup } = {},
 ): Promise<{ before: string; after: PredicateGroup }> {
   const handle = opts.handle ?? db;
   const table = opts.current ?? (await getTable(objectId, handle));
   if (!table) throw new GovernError(404, "表不存在");
-  const cols = (await loadColumnsOfObjects([objectId])).filter((c) => c.enabled === 1);
-  // 解析 + 归一：接受条件树 { items: [...] } 或旧数组形态；操作符统一成大写字面量
-  const tree = parseConditionTree(raw);
-  const err = checkPredicates(tree, new Set(cols.map((c) => c.name)));
-  if (err) throw new GovernError(400, err);
-  // 按字段类型标注 numeric：数值/日期列原样渲染，其余一律加引号（年份、邮编不能变数字）
-  const typeOf = new Map(cols.map((c) => [c.name, c.dataType]));
-  tagNumeric(tree, typeOf);
+  let tree: PredicateGroup;
+  if (opts.prevalidatedTree) {
+    // 事务内只写：校验与 numeric 标注已在 expand 阶段完成
+    tree = opts.prevalidatedTree;
+  } else {
+    const cols = (await loadColumnsOfObjects([objectId])).filter((c) => c.enabled === 1);
+    // 解析 + 归一：接受条件树 { items: [...] } 或旧数组形态；操作符统一成大写字面量
+    tree = parseConditionTree(raw);
+    const err = checkPredicates(tree, new Set(cols.map((c) => c.name)));
+    if (err) throw new GovernError(400, err);
+    // 按字段类型标注 numeric：数值/日期列原样渲染，其余一律加引号（年份、邮编不能变数字）
+    const typeOf = new Map(cols.map((c) => [c.name, c.dataType]));
+    tagNumeric(tree, typeOf);
+  }
 
   const next = JSON.stringify(tree);
   if (table.defaultFilter === next) return { before: table.defaultFilter, after: tree };

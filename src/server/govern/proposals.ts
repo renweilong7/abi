@@ -645,6 +645,7 @@ async function collectApplyContext(
       if (op.op === "domain.create") continue;
       if (op.op === "domain.update" || op.op === "domain.delete") domainIds.push(op.target!.targetId);
       if (op.op === "domain.set_datasource_default") datasourceIds.push(op.target!.targetId);
+      if (op.op === "table.set_default_filter" || op.op === "table.set_grain") tableIds.push(op.target!.targetId);
       if (op.op === "tag.update" || op.op === "tag.delete") tagIds.push(op.target!.targetId);
       if (op.op === "definition.update" || op.op === "definition.set_status" || op.op === "definition.delete") {
         definitionIds.push(op.target!.targetId);
