@@ -385,6 +385,9 @@ function OpSection({
 }) {
   const conflictCount = op.items.filter((it) => it.conflict).length;
   const selectedCount = op.items.filter((it) => !excluded.has(it.itemId)).length;
+  const isDefinition = op.target?.entityType === "definition";
+  /** 口径全文与绑定由 DefinitionBlock 专门展示，不再塞进逐行 diff */
+  const hiddenDiffs = isDefinition ? new Set(["definition", "inputs"]) : new Set<string>();
 
   return (
     <div className="rounded-lg border border-slate-200">
@@ -414,7 +417,7 @@ function OpSection({
       {/* 域 / 数据源级操作：before → after，文本可就地编辑 */}
       {op.target && op.target.diffs.length > 0 && (
         <div className="space-y-1.5 border-t border-slate-100 px-2.5 py-2">
-          {op.target.diffs.map((d) => (
+          {op.target.diffs.filter((d) => !hiddenDiffs.has(d.field)).map((d) => (
             <DiffRow
               key={d.field}
               diff={d}
@@ -425,6 +428,8 @@ function OpSection({
           ))}
         </div>
       )}
+
+      {isDefinition && <DefinitionBlock op={op} />}
 
       {/* 资源专用影响面（删除类）：note + 前 N 个受影响对象 */}
       {op.detail && (typeof op.detail.note === "string" || (op.detail.items?.length ?? 0) > 0) && (
@@ -462,6 +467,49 @@ function OpSection({
         </div>
       )}
     </div>
+  );
+}
+
+/** 业务口径专用区块：全文可折叠，避免 8000 字 definition 把卡片 diff 撑爆 */
+function DefinitionBlock({ op }: { op: ProposalOp }) {
+  const text = typeof op.detail?.definitionText === "string" ? op.detail.definitionText : "";
+  if (!text) return null;
+  const before = typeof op.detail?.beforeDefinitionText === "string" ? op.detail.beforeDefinitionText : "";
+  const bindings = Array.isArray(op.detail?.inputBindings) ? op.detail.inputBindings : [];
+  const changed = Boolean(before && before !== text);
+  return (
+    <details className="border-t border-slate-100 px-2.5 py-2">
+      <summary className="cursor-pointer select-none text-[12px] font-medium text-slate-700">
+        业务定义 · {text.length} 字
+        {bindings.length > 0 && <span className="ml-1 font-normal text-slate-500">· 输入绑定 {bindings.length} 条</span>}
+        <span className="ml-1 font-normal text-slate-400">（点击展开）</span>
+      </summary>
+      <div className="mt-2 max-h-72 space-y-2 overflow-auto rounded-lg bg-slate-50/70 p-2.5 text-[12px] leading-relaxed text-slate-700 ring-1 ring-slate-200">
+        {changed && (
+          <div className="rounded bg-white px-2 py-1.5 ring-1 ring-slate-200">
+            <p className="text-[10.5px] uppercase tracking-wide text-slate-400">修改前</p>
+            <p className="whitespace-pre-wrap text-slate-500">{before}</p>
+          </div>
+        )}
+        <div className="rounded bg-white px-2 py-1.5 ring-1 ring-slate-200">
+          <p className="text-[10.5px] uppercase tracking-wide text-slate-400">{changed ? "修改后" : "定义全文"}</p>
+          <p className="whitespace-pre-wrap">{text}</p>
+        </div>
+        {bindings.length > 0 && (
+          <div>
+            <p className="mb-1 text-[10.5px] uppercase tracking-wide text-slate-400">输入绑定</p>
+            <ul className="space-y-0.5">
+              {bindings.map((b) => (
+                <li key={`${b.alias}-${b.path}`} className={cn("font-mono text-[11.5px]", b.resolved ? "text-slate-700" : "text-red-700")}>
+                  {b.alias} → {b.path}
+                  {!b.resolved && "（绑定失效）"}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </div>
+    </details>
   );
 }
 

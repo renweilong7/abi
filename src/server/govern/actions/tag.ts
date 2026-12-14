@@ -10,6 +10,7 @@ import {
   deleteTagRow,
   deleteTagWithFields,
   loadTagUsage,
+  MAX_TAG_DELETE_FIELDS,
   restoreTagDoc,
   updateTag,
 } from "@/server/govern/tags";
@@ -94,6 +95,12 @@ export const expandTagOp: ExpandFn = async (opIndex, op) => {
       fieldsDoc.push({ fieldId: f.id, tagsBefore, tagsAfter });
       const table = f.objectId ? tableRows.get(f.objectId) : undefined;
       items.push([dsNames.get(table?.datasourceId ?? ""), table ? `${table.schemaName}.${table.name}` : "", f.key].filter(Boolean).join("."));
+    }
+    if (fieldsDoc.length > MAX_TAG_DELETE_FIELDS) {
+      throw new GovernError(
+        400,
+        `标签「${cur.name}」被 ${fieldsDoc.length} 个字段使用，超过 AI 删除上限 ${MAX_TAG_DELETE_FIELDS}；请到「标签管理」页人工处理`,
+      );
     }
     const before: Record<string, PatchValue> = {
       key: cur.key,

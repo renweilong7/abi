@@ -195,7 +195,14 @@ export type ProposalOp = {
     diffs: ProposalDiff[];
   };
   /** 资源专用预览：删除影响面、口径绑定等 */
-  detail?: { note?: string; items?: string[]; [key: string]: unknown };
+  detail?: {
+    note?: string;
+    items?: string[];
+    definitionText?: string;
+    beforeDefinitionText?: string;
+    inputBindings?: { alias: string; path: string; resolved: boolean }[];
+    [key: string]: unknown;
+  };
   items: ProposalItem[];
   skippedAlreadyMatched: number;
 };

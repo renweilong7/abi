@@ -260,7 +260,8 @@ export const governTagTool: GovernTool = {
   name: "govern_tag",
   description:
     `暂存标签词表变更：create / update / delete。${stagedNote} ` +
-    "标签是字段的业务含义标签，不是业务域；delete 仅管理员可用，confirm 必须与标签名完全一致。",
+    "标签是字段的业务含义标签，不是业务域；delete 仅管理员可用，confirm 必须与标签名完全一致；" +
+    "单次删除影响超过 200 个字段时会拒绝，请到标签页人工处理。",
   input: tagToolInput,
   handler: tagHandler as GovernTool["handler"],
 };

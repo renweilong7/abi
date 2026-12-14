@@ -15,6 +15,9 @@ import { newId, nowSeconds, parseJson } from "@/lib/utils";
 import type { SessionUser } from "@/server/auth";
 import { auditDetail, GovernError, type AuditMeta, type DbHandle } from "./audit-meta";
 
+/** AI 单次删除标签允许影响的最大字段数（超过请人工在标签页处理） */
+export const MAX_TAG_DELETE_FIELDS = 200;
+
 export type TagInput = {
   key?: string;
   name: string;

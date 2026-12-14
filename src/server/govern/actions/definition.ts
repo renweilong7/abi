@@ -58,6 +58,14 @@ async function inputLabels(fieldIds: string[]): Promise<Map<string, string>> {
 }
 
 /** 卡片 / diff 用的文档视图：输入绑定压成 `alias → 库.表.字段` */
+function bindingList(doc: DefinitionDocument, labels: Map<string, string>) {
+  return doc.inputs.map((i) => ({
+    alias: i.alias,
+    path: labels.get(i.fieldId) ?? i.fieldId,
+    resolved: labels.has(i.fieldId),
+  }));
+}
+
 function definitionDocView(doc: DefinitionDocument, labels: Map<string, string>): Record<string, PatchValue> {
   return {
     key: doc.key,
@@ -105,7 +113,12 @@ export const expandDefinitionOp: ExpandFn = async (opIndex, op) => {
         target: { targetId: "", entityType: "definition", label: v.name, before, after, diffs: diff(before, after) },
         items: [],
         skippedAlreadyMatched: 0,
-        detail: { draft: v },
+        detail: {
+          draft: v,
+          definitionText: v.definition,
+          beforeDefinitionText: "",
+          inputBindings: bindingList(afterDoc, labels),
+        },
       },
     };
   }
@@ -131,6 +144,9 @@ export const expandDefinitionOp: ExpandFn = async (opIndex, op) => {
           draft: v,
           beforeDocument: JSON.stringify(beforeDoc),
           afterDocument: JSON.stringify(afterDoc),
+          definitionText: v.definition,
+          beforeDefinitionText: beforeDoc.definition,
+          inputBindings: bindingList(afterDoc, labels),
         },
       },
     };
@@ -188,6 +204,9 @@ export const expandDefinitionOp: ExpandFn = async (opIndex, op) => {
           note: `删除后 ${doc.inputs.length} 条输入绑定会一并删除`,
           items: doc.inputs.map((i) => `${i.alias} → ${labels.get(i.fieldId) ?? i.fieldId}`).slice(0, 20),
           deleteDoc: doc,
+          definitionText: doc.definition,
+          beforeDefinitionText: "",
+          inputBindings: bindingList(doc, labels),
         },
       },
     };

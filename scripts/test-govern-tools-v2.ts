@@ -290,6 +290,14 @@ const definitionDraft = {
 
 await test("definition.create → apply → revert", async () => {
   await governDefinitionTool.handler({ action: "create", ...definitionDraft }, ctx, apiFor());
+  const draft = await getDraftRowOfTurn("conv_1", "turn_1", "u_admin");
+  const view = await getProposalView(draft!.id, admin);
+  const detail = view?.operations[0]?.detail as
+    | { definitionText?: string; inputBindings?: { alias: string; path: string; resolved: boolean }[] }
+    | undefined;
+  assert.equal(detail?.definitionText, definitionDraft.definition);
+  assert.equal(detail?.inputBindings?.[0]?.alias, "A");
+  assert.ok(String(detail?.inputBindings?.[0]?.path ?? "").includes("t_fact.amount"));
   const id = await submitDraftNow("建口径", "测试");
   await applyProposal(id, admin);
   const defs = await q<{ id: string }>("SELECT id FROM business_definitions WHERE key='t_gmv'");
