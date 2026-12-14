@@ -96,10 +96,10 @@
 
 ### 5.1 类型（示意）
 
-> **实施说明（2026-12-14）**：P0 落地的是「工具动作注册表」——
+> **实施说明（2026-12-14）**：分两层注册表——
 > `server/govern/tool-actions.ts` 负责工具入参 → `RawProposalOp`；
-> 展开 / 事务应用 / 回滚仍在 `proposals.ts` 的 switch 里（新增 action 加分支）。
-> 完整的「执行层注册表」是后续重构，不阻塞 P0。
+> `server/govern/actions/` 负责展开 / 事务应用 / 回滚 / 快照读取。
+> `proposals.ts` 现在只做编排（约 900 行，原 2400+ 行）。
 
 ```ts
 // server/govern/actions/types.ts
@@ -931,6 +931,7 @@ applyDefinition(prepared, actor, meta?, handle?): Promise<string>
 | --- | --- |
 | 资源族工具（domain/table/column/tag/definition/submit） | `src/server/agent/govern-tools.ts` |
 | 工具动作注册表（入参 → `RawProposalOp`） | `src/server/govern/tool-actions.ts` |
+| 执行层动作注册表（expand / apply / revert / snapshot） | `src/server/govern/actions/`（domain / table / column / tag / definition） |
 | 草稿：暂存 / 提交 / 丢弃 | `src/server/govern/proposals.ts`（`stageDraftOp` / `submitDraft` / `discardDraft`） |
 | 草稿状态与草稿卡 | `governance_proposals.status = "draft"`、`proposal-card.tsx` |
 | 草稿提交 / 丢弃端点 | `POST /api/govern/proposals/[id]/submit`、`DELETE /api/govern/proposals/[id]` |
@@ -945,8 +946,9 @@ applyDefinition(prepared, actor, meta?, handle?): Promise<string>
 
 ### 21.2 与设计稿的差异
 
-1. **执行层没有做成完整注册表**：P0 只在工具层引入注册表，`proposals.ts` 仍是 switch + 分支。
-   好处是改动面小、现有 26 条提案测试零回归；后续可以把 switch 分支逐个收进 action 定义。
+1. **执行层已收口**：`proposals.ts` 只保留编排（事务、快照、审批状态机、权限），
+   各资源的 expand / apply / revert / readSnapshot 在 `server/govern/actions/`。
+   新增一种操作 = 注册一个 action，不再改 `proposals.ts` 的大 switch。
 2. **`propose_governance` 保留代码但不注册**：历史 pending 提案仍可审批；新会话只看到资源族工具。
 3. **P0 不含删除、数据源、权限**：与设计稿一致；删除留 P0.5，数据源留 P2。
 4. **`govern_table.set_time_dimension` 复用 `table.batch_patch`**：没有为它单独加 op；

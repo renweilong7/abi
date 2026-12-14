@@ -415,6 +415,16 @@ await test("domain.delete：清空表归属与数据源默认域，回滚后重�
   assert.equal((await q<{ default_domain_id: string }>("SELECT default_domain_id FROM datasources WHERE id='ds_1'"))[0].default_domain_id, restored.id);
 });
 
+await test("domain.set_datasource_default：apply → revert 恢复数据源默认域", async () => {
+  const before = (await q<{ default_domain_id: string }>("SELECT default_domain_id FROM datasources WHERE id='ds_1'"))[0].default_domain_id;
+  await governDomainTool.handler({ action: "set_datasource_default", datasourceId: "ds_1", domainId: "dom_1" }, ctx, apiFor());
+  const id = await submitDraftNow("设默认域", "测试");
+  await applyProposal(id, admin);
+  assert.equal((await q<{ default_domain_id: string }>("SELECT default_domain_id FROM datasources WHERE id='ds_1'"))[0].default_domain_id, "dom_1");
+  await revertProposal(id, admin);
+  assert.equal((await q<{ default_domain_id: string }>("SELECT default_domain_id FROM datasources WHERE id='ds_1'"))[0].default_domain_id, before);
+});
+
 await test("tag.delete：从字段摘除标签，回滚后重建词表并恢复字段标签", async () => {
   await ins("INSERT INTO field_tags (id,key,name,description,enabled,sort_order,created_at) VALUES (?,?,?,?,1,9,0)", [
     "ftag_del",

@@ -38,7 +38,7 @@
 | [search-assets-recall-implementation-plan.md](search-assets-recall-implementation-plan.md) | 已实施（2026-12-09）。⚠️ 其中 §6.3 的 `metrics[]` 指标召回已被 `business-definitions-design.md` 取代（现为 `businessDefinitions[]`）；表召回与打分部分仍然有效 | 0 处（`tools/search-assets.ts` 注释指向它） |
 | [agent-debug-breakpoints.md](agent-debug-breakpoints.md) | 现行：一次提问的全链路断点清单（提问入口 / 上下文装配 / 工具与 MCP / 核心 loop / 状态 / 持久化），行号已逐条核对 | 0 处（开发者工具文档） |
 | [business-definitions-design.md](business-definitions-design.md) | **已实施**（2026-12-09，阶段 A–D）：业务口径为独立语义资产（名称 / 定义文本 / 原生字段绑定），经 `search_assets` 的 `businessDefinitions[]` 下发；旧派生字段的公式存储与执行期展开已删除 | 多处（`govern/business-definitions.ts`、`tools/search-assets.ts`、`db/schema.ts`…） |
-| [ai-governance-tools-v2.md](ai-governance-tools-v2.md) | **P0 + P0.5 已实施**（2026-12-14）：资源族工具 + 草稿/提交 + 删除（管理员）+ 统一提案；执行层完整注册表留待后续 | 多处（`govern/tool-actions.ts`、`agent/govern-tools.ts`、`govern/tags.ts`…） |
+| [ai-governance-tools-v2.md](ai-governance-tools-v2.md) | **P0 + P0.5 已实施**（2026-12-14）：资源族工具 + 草稿/提交 + 删除（管理员）+ 统一提案；执行层已按资源收口 | 多处（`govern/tool-actions.ts`、`agent/govern-tools.ts`、`govern/tags.ts`…） |
 
 ## 4. 历史稿（中间设计方案，保留备查）
 
