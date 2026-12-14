@@ -267,7 +267,7 @@ export async function deleteDomain(
   actor: SessionUser,
   auditMeta?: AuditMeta,
   handle: DbHandle = db,
-): Promise<{ unassigned: number }> {
+): Promise<{ unassigned: number; clearedDefaults: number }> {
   const cur = await getDomain(id, handle);
   if (!cur) throw new GovernError(404, "域不存在");
   const affected = await handle.select({ id: objects.id }).from(objects).where(eq(objects.domainId, id));
@@ -282,6 +282,15 @@ export async function deleteDomain(
         ),
       );
   }
+  /**
+   * 数据源的「默认域」也指向这里时必须一起清空。
+   * 否则会留下一个指向已删除域的 default_domain_id：表继承不到域，
+   * 但配置页仍显示一个不存在的默认域。
+   */
+  const defaults = await handle.select({ id: datasources.id }).from(datasources).where(eq(datasources.defaultDomainId, id));
+  if (defaults.length > 0) {
+    await handle.update(datasources).set({ defaultDomainId: "" }).where(eq(datasources.defaultDomainId, id));
+  }
   await handle.delete(domains).where(eq(domains.id, id));
   await logAudit({
     userId: actor.id,
@@ -289,9 +298,12 @@ export async function deleteDomain(
     action: "domain.delete",
     targetType: "domain",
     targetId: id,
-    detail: auditDetail(`${cur.name}（${affected.length} 张表转为未归类）`, auditMeta),
+    detail: auditDetail(
+      `${cur.name}（${affected.length} 张表转为未归类${defaults.length ? `，${defaults.length} 个数据源默认域被清空` : ""}）`,
+      auditMeta,
+    ),
   }, handle);
-  return { unassigned: affected.length };
+  return { unassigned: affected.length, clearedDefaults: defaults.length };
 }
 
 /**

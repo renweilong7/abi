@@ -186,7 +186,16 @@ export type ProposalOp = {
   opIndex: number;
   op: string;
   label: string;
-  target?: { targetId: string; before: Record<string, ProposalValue>; after: Record<string, ProposalValue>; diffs: ProposalDiff[] };
+  target?: {
+    targetId: string;
+    entityType?: string;
+    label?: string;
+    before: Record<string, ProposalValue>;
+    after: Record<string, ProposalValue>;
+    diffs: ProposalDiff[];
+  };
+  /** 资源专用预览：删除影响面、口径绑定等 */
+  detail?: { note?: string; items?: string[]; [key: string]: unknown };
   items: ProposalItem[];
   skippedAlreadyMatched: number;
 };
@@ -199,7 +208,7 @@ export type ProposalPreview = {
   warnings: string[];
 };
 
-export type ProposalStatus = "pending" | "applying" | "applied" | "rejected" | "reverted";
+export type ProposalStatus = "draft" | "pending" | "applying" | "applied" | "rejected" | "reverted";
 
 export type ProposalView = {
   id: string;
@@ -216,6 +225,8 @@ export type ProposalView = {
   resolvedAt: number | null;
   revertedAt: number | null;
   canApprove: boolean;
+  /** 草稿是否可由当前用户提交（仅 draft 有意义） */
+  canSubmit?: boolean;
 };
 
 /** Agent 通过 ask_user 提出的问题（本轮暂停等用户） */
@@ -389,7 +400,14 @@ export const TOOL_LABEL: Record<string, string> = {
   export_data: "导出文件",
   ask_user: "向用户提问",
   govern_inspect: "探查治理资产",
-  propose_governance: "生成治理提案",
+  // 资源族工具（P0）；propose_governance 仅历史回放用
+  govern_domain: "暂存业务域变更",
+  govern_table: "暂存表配置",
+  govern_column: "暂存字段配置",
+  govern_tag: "暂存标签变更",
+  govern_definition: "暂存业务口径",
+  govern_submit: "提交治理提案",
+  propose_governance: "生成治理提案（旧）",
 };
 
 export function stepLabel(step: TaskStep): string {

@@ -24,18 +24,23 @@ import { parseJson } from "@/lib/utils";
 import { can } from "@/server/auth";
 import { tableAllowed, type AccessPlan } from "@/server/policy/access";
 import { loadColumnsOfObjects } from "@/server/fields/read";
-import { domainByObject } from "@/server/govern/field-assets";
+import { domainByObject, loadFieldTags } from "@/server/govern/field-assets";
 import { loadDomainOverview } from "@/server/govern/domains";
+import { loadAllDefinitions, loadDefinition } from "@/server/govern/business-definitions";
+import { getDraftRowOfTurn, getProposalView } from "@/server/govern/proposals";
 import { ToolError, type ToolContext } from "./context";
 
 export const governInspectInput = z.object({
   view: z
-    .enum(["domains", "tables", "columns", "table_sample_meta"])
+    .enum(["domains", "tables", "columns", "table_sample_meta", "tags", "definitions", "draft"])
     .describe(
       "domains=业务域全景 + 每个数据源下有哪些 schema（**定位范围歧义时先调它**）；" +
         "tables=按数据源/schema/域/表名找表（含已移出召回的）；" +
         "columns=跨表检索字段（含已停用的列）；" +
-        "table_sample_meta=批量读表名+注释+重要列，用于归纳业务域边界",
+        "table_sample_meta=批量读表名+注释+重要列，用于归纳业务域边界；" +
+        "tags=标签词表 + 使用数；" +
+        "definitions=业务口径列表（传 definitionId 可读单条全文与绑定）；" +
+        "draft=本轮已暂存的变更与预览",
     ),
   datasource: z
     .string()
@@ -52,6 +57,7 @@ export const governInspectInput = z.object({
     .optional()
     .describe("字段名精确匹配（大小写不敏感），如 [\"create_user\",\"create_time\"]"),
   columnEnabled: z.boolean().optional().describe("按字段启用状态过滤；**省略 = 不过滤**（默认能查到已停用列）"),
+  definitionId: z.string().optional().describe("definitions 视图：传了就返回这一条的全文与全部输入绑定"),
   offset: z.number().int().min(0).optional().describe("分页偏移，默认 0"),
   limit: z.number().int().min(1).max(200).optional().describe("返回条数上限，默认 50，最大 200（table_sample_meta 最多 40）"),
 });
@@ -116,9 +122,10 @@ async function resolveDatasource(
 
 export async function governInspect(input: GovernInspectInput, ctx: ToolContext): Promise<unknown> {
   const user = ctx.user;
-  // 与提案工具同一道权限门：探查会把已停用的资产结构摊开，不属于普通问数权限
-  if (!can(user, "catalog:write")) {
-    throw new ToolError("没有治理权限（需要 catalog:write）", "forbidden");
+  // 与提案工具同一道权限门：探查会把已停用的资产结构摊开，不属于普通问数权限。
+  // 业务口径治理者（metric:write）也需要读表 / 字段来绑定输入。
+  if (!can(user, "catalog:write") && !can(user, "metric:write")) {
+    throw new ToolError("没有治理权限（需要 catalog:write 或 metric:write）", "forbidden");
   }
 
   switch (input.view) {
@@ -130,6 +137,12 @@ export async function governInspect(input: GovernInspectInput, ctx: ToolContext)
       return inspectColumns(input, ctx);
     case "table_sample_meta":
       return inspectTableSampleMeta(input, ctx);
+    case "tags":
+      return inspectTags(input);
+    case "definitions":
+      return inspectDefinitions(input);
+    case "draft":
+      return inspectDraft(ctx);
   }
 }
 
@@ -347,6 +360,8 @@ async function inspectColumns(input: GovernInspectInput, ctx: ToolContext) {
       const t = tableById.get(r.objectId ?? "")!;
       const u = usage.get(r.fieldId);
       return {
+        /** 完整字段 id：业务口径输入绑定用它（不要用 columnId） */
+        fieldId: r.fieldId,
         columnId: r.fieldId.replace(/^fld_/, ""),
         objectId: r.objectId,
         tableName: t.name,
@@ -442,13 +457,124 @@ function importance(c: { isPk: number; semanticType: string; dataType: string })
   return 4;
 }
 
+/* ------------------------------------------------------------------ view: tags / definitions / draft */
+
+/** 标签词表 + 使用数：改标签前先看影响面 */
+async function inspectTags(input: GovernInspectInput) {
+  const tags = await loadFieldTags(true);
+  const fieldRows = await db.select({ id: fields.id, objectId: fields.objectId, tags: fields.tags }).from(fields);
+  const byKey = new Map<string, { fieldId: string; objectId: string | null }[]>();
+  for (const f of fieldRows) {
+    for (const key of parseJson<string[]>(f.tags, [])) {
+      const list = byKey.get(key) ?? [];
+      list.push({ fieldId: f.id, objectId: f.objectId });
+      byKey.set(key, list);
+    }
+  }
+  const limit = input.limit ?? 200;
+  return {
+    total: tags.length,
+    tags: tags.slice(input.offset ?? 0, (input.offset ?? 0) + limit).map((t) => {
+      const used = byKey.get(t.key) ?? [];
+      return {
+        id: t.id,
+        key: t.key,
+        name: t.name,
+        description: t.description,
+        enabled: t.enabled,
+        usedBy: used.length,
+        fields: used.slice(0, 20).map((u) => u.fieldId.replace(/^fld_/, "")),
+      };
+    }),
+    hasMore: tags.length > (input.offset ?? 0) + limit,
+  };
+}
+
+/** 业务口径：列表只给摘要；传 definitionId 才读全文与绑定，避免一次灌 8000 字 × N */
+async function inspectDefinitions(input: GovernInspectInput) {
+  if (input.definitionId) {
+    const one = await loadDefinition(input.definitionId);
+    if (!one) throw new ToolError(`业务口径不存在：${input.definitionId}`, "not_found");
+    return {
+      definition: {
+        id: one.id,
+        key: one.key,
+        name: one.name,
+        definition: one.definition,
+        aliases: one.aliases,
+        keywords: one.keywords,
+        tags: one.tags,
+        enabled: one.enabled,
+        status: one.status,
+        version: one.version,
+        effectiveFrom: one.effectiveFrom,
+        owner: one.owner,
+        reviewNeeded: one.reviewNeeded,
+        inputs: one.inputs.map((i) => ({
+          alias: i.alias,
+          fieldId: i.fieldId,
+          path: `${i.datasourceName}.${i.tableName}.${i.fieldName}`,
+          resolved: i.resolved,
+          brokenReason: i.brokenReason,
+        })),
+      },
+    };
+  }
+
+  const all = await loadAllDefinitions();
+  const offset = input.offset ?? 0;
+  const limit = input.limit ?? 50;
+  return {
+    total: all.length,
+    definitions: all.slice(offset, offset + limit).map((d) => ({
+      id: d.id,
+      key: d.key,
+      name: d.name,
+      status: d.status,
+      enabled: d.enabled,
+      reviewNeeded: d.reviewNeeded,
+      summary: d.definition.replace(/\s+/g, " ").slice(0, 160),
+      inputs: d.inputs.map((i) => ({
+        alias: i.alias,
+        path: `${i.datasourceName}.${i.tableName}.${i.fieldName}`,
+        resolved: i.resolved,
+      })),
+      brokenInputs: d.inputs.filter((i) => !i.resolved).length,
+    })),
+    hasMore: all.length > offset + limit,
+  };
+}
+
+/** 本轮草稿：提交前自检，避免模型「以为已经提交」 */
+async function inspectDraft(ctx: ToolContext) {
+  if (!ctx.conversationId || !ctx.turnId) {
+    return { draft: null, message: "当前上下文没有会话 / 轮次，无法查草稿" };
+  }
+  const row = await getDraftRowOfTurn(ctx.conversationId, ctx.turnId, ctx.user.id);
+  if (!row) return { draft: null, message: "本轮还没有暂存任何变更" };
+  const view = await getProposalView(row.id, ctx.user);
+  return {
+    draft: view
+      ? {
+          id: view.id,
+          status: view.status,
+          preview: view.preview,
+          operations: view.operations.map((o) => ({ label: o.label, items: o.items.length, diffs: o.target?.diffs.length ?? 0 })),
+        }
+      : null,
+  };
+}
+
 export const governInspectToolDescription =
   "**治理模式专用**的只读探查工具：看业务域、找数据源下的 schema、找表、批量找字段、批量读表结构。" +
   "与问数工具的关键差别：它**能看到已停用的表和字段**（问数工具看不到），并能告诉你每个数据源下有哪些 schema —— " +
   "用户说的「xx 库」到底是 datasource.name 还是 schemaName，用 view=\"domains\" 一看便知，不必猜也不必问。" +
   "view 怎么选：「帮我完善某个业务域」→ 先 domains 再 table_sample_meta；" +
   "「把某库某些字段取消召回」→ 先 domains 确认范围，再 columns（传 columnNames）；" +
-  "需要表的 objectId / 列的 columnId 来做提案时，都用本工具取，**不要自己拼 id**。" +
+  "改标签 → tags；改业务口径 → definitions（传 definitionId 读全文与绑定）；" +
+  "提交前自检 → draft。" +
+  "需要表的 objectId / 列的 columnId 来做提案时，都用本工具取，**不要自己拼 id**；" +
+  "业务口径的输入绑定要用 columns 视图里的 **fieldId**（完整 id），不是 columnId。" +
   "字段的 usedBy 列告诉你它被哪些配置引用（时间维度 / 粒度 / 默认筛选 / 业务口径 / 关联），停用前请先看它。";
 
 export const governInspectTool = {

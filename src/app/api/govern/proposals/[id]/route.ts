@@ -13,7 +13,7 @@
 import { NextRequest } from "next/server";
 import { requireUser } from "@/server/auth";
 import { fail, handle } from "@/server/http";
-import { getProposalView } from "@/server/govern/proposals";
+import { discardDraft, getProposalView } from "@/server/govern/proposals";
 
 export const dynamic = "force-dynamic";
 
@@ -24,5 +24,15 @@ export async function GET(_req: NextRequest, ctx: { params: Promise<{ id: string
     const view = await getProposalView(id, user);
     if (!view) return fail(404, "提案不存在或无权查看");
     return Response.json(view);
+  });
+}
+
+/** 丢弃草稿（只有 draft 可删；已提交的提案只能取消 / 撤销） */
+export async function DELETE(_req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
+  return handle(async () => {
+    const user = await requireUser();
+    const { id } = await ctx.params;
+    await discardDraft(id, user);
+    return Response.json({ ok: true });
   });
 }

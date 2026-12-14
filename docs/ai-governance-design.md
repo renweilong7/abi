@@ -7,6 +7,12 @@
 
 ---
 
+> **更新（2026-12-14）**：治理写入口已从单一 `propose_governance` 拆成资源族工具
+> （`govern_domain` / `govern_table` / `govern_column` / `govern_tag` / `govern_definition`）
+> + `govern_submit`，并引入 `draft` 草稿状态；P0.5 又补了管理员删除（域 / 标签 / 口径）。本文保留 V1 设计与验收记录；
+> 新工具契约见 [ai-governance-tools-v2.md](ai-governance-tools-v2.md)。
+
+
 ## 1. 背景与定位
 
 当前 ABI 平台的治理资产（业务域、表/字段元数据、是否纳入问数召回、默认筛选、业务粒度、关联关系、业务口径）全部依赖前端表单逐项配置。在实际使用中，表单在两类高频场景下效率极低：

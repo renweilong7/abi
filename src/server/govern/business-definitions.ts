@@ -25,6 +25,9 @@ import {
 } from "@/server/db/schema";
 import { newId, parseJson } from "@/lib/utils";
 import { cleanWords, loadFieldTags, validateTags } from "@/server/govern/field-assets";
+import { logAudit } from "@/server/audit";
+import type { SessionUser } from "@/server/auth";
+import { auditDetail, type AuditMeta, type DbHandle } from "./audit-meta";
 
 export type DefinitionStatus = "draft" | "certified" | "deprecated";
 
@@ -86,6 +89,28 @@ export type DefinitionDraft = {
   effectiveFrom: number;
   owner: string;
   /** 输入绑定：变量名 + 原生字段 id */
+  inputs: { alias: string; fieldId: string }[];
+};
+
+/**
+ * 一份口径的完整文档（定义行 + 输入绑定）。
+ *
+ * 用于提案快照 / 回滚：口径是多行结构（定义 + N 条绑定），逐列快照不划算，
+ * 整份文档作为一个值存进 `ProposalSnapshot`，回滚时整体恢复。
+ */
+export type DefinitionDocument = {
+  key: string;
+  name: string;
+  definition: string;
+  aliases: string[];
+  keywords: string[];
+  tags: string[];
+  enabled: boolean;
+  status: DefinitionStatus;
+  version: string;
+  effectiveFrom: number;
+  owner: string;
+  reviewNeeded: boolean;
   inputs: { alias: string; fieldId: string }[];
 };
 
@@ -386,10 +411,60 @@ export async function validateDraft(draft: DefinitionDraft, selfId?: string): Pr
 
 /* ================================================================== 写入 */
 
-async function writeInputs(definitionId: string, inputs: { alias: string; fieldId: string }[]): Promise<void> {
-  await db.delete(businessDefinitionInputs).where(eq(businessDefinitionInputs.definitionId, definitionId));
+/**
+ * 读一份完整文档（**不做输入解析**）。
+ *
+ * 与 `loadDefinition` 的区别：这里只读定义行 + 绑定行，不 joins 字段/表/数据源。
+ * 提案的 expand / 快照只需要原始文档；解析展示仍走 `loadDefinition`。
+ */
+export async function loadDefinitionDocument(id: string, handle: DbHandle = db): Promise<DefinitionDocument | null> {
+  const [row] = await handle.select().from(businessDefinitions).where(eq(businessDefinitions.id, id)).limit(1);
+  if (!row) return null;
+  const inputs = await handle
+    .select()
+    .from(businessDefinitionInputs)
+    .where(eq(businessDefinitionInputs.definitionId, id))
+    .orderBy(businessDefinitionInputs.position);
+  return {
+    key: row.key,
+    name: row.name,
+    definition: row.definition,
+    aliases: parseJson<string[]>(row.aliases, []),
+    keywords: parseJson<string[]>(row.keywords, []),
+    tags: parseJson<string[]>(row.tags, []),
+    enabled: row.enabled === 1,
+    status: (row.status as DefinitionStatus) ?? "draft",
+    version: row.version,
+    effectiveFrom: row.effectiveFrom,
+    owner: row.owner,
+    reviewNeeded: row.reviewNeeded === 1,
+    inputs: inputs.map((i) => ({ alias: i.alias, fieldId: i.fieldId })),
+  };
+}
+
+/** 把校验后的草稿转成文档（新建 / 更新共用） */
+export function documentFromDraft(v: DefinitionDraft, reviewNeeded = 0): DefinitionDocument {
+  return {
+    key: v.key,
+    name: v.name,
+    definition: v.definition,
+    aliases: v.aliases,
+    keywords: v.keywords,
+    tags: v.tags,
+    enabled: v.enabled,
+    status: v.status,
+    version: v.version,
+    effectiveFrom: v.effectiveFrom,
+    owner: v.owner,
+    reviewNeeded: reviewNeeded === 1,
+    inputs: v.inputs,
+  };
+}
+
+async function writeInputs(definitionId: string, inputs: { alias: string; fieldId: string }[], handle: DbHandle = db): Promise<void> {
+  await handle.delete(businessDefinitionInputs).where(eq(businessDefinitionInputs.definitionId, definitionId));
   for (let i = 0; i < inputs.length; i++) {
-    await db.insert(businessDefinitionInputs).values({
+    await handle.insert(businessDefinitionInputs).values({
       id: newId("bdi"),
       definitionId,
       alias: inputs[i].alias,
@@ -399,10 +474,13 @@ async function writeInputs(definitionId: string, inputs: { alias: string; fieldI
   }
 }
 
-export async function createDefinition(draft: DefinitionDraft): Promise<string> {
-  const v = await validateDraft(draft);
+type ApplyOpts = { actor?: SessionUser; meta?: AuditMeta; handle?: DbHandle; audit?: boolean };
+
+/** 事务内可调用的「只写」新建：校验在 `validateDraft` 里已完成 */
+export async function applyDefinitionCreate(v: DefinitionDraft, opts: ApplyOpts = {}): Promise<string> {
+  const handle = opts.handle ?? db;
   const id = newId("bd");
-  await db.insert(businessDefinitions).values({
+  await handle.insert(businessDefinitions).values({
     id,
     key: v.key,
     name: v.name,
@@ -418,15 +496,27 @@ export async function createDefinition(draft: DefinitionDraft): Promise<string> 
     // 人工创建 / 编辑一律视为已复核；迁移来的口径才带待复核标记
     reviewNeeded: 0,
   });
-  await writeInputs(id, v.inputs);
+  await writeInputs(id, v.inputs, handle);
+  if (opts.audit !== false) {
+    await logAudit(
+      {
+        userId: opts.actor?.id,
+        actorName: opts.actor?.name,
+        action: "business_definitions.create",
+        targetType: "business_definition",
+        targetId: id,
+        detail: auditDetail(JSON.stringify({ key: v.key, name: v.name, inputs: v.inputs.length }), opts.meta),
+      },
+      handle,
+    );
+  }
   return id;
 }
 
-export async function updateDefinition(id: string, draft: DefinitionDraft, opts?: { keepReview?: boolean }): Promise<void> {
-  const [existing] = await db.select().from(businessDefinitions).where(eq(businessDefinitions.id, id));
-  if (!existing) throw new DefinitionValidationError("业务口径不存在");
-  const v = await validateDraft(draft, id);
-  await db
+/** 事务内可调用的「只写」整份更新 */
+export async function applyDefinitionUpdate(id: string, v: DefinitionDraft, opts: ApplyOpts & { keepReview?: boolean } = {}): Promise<void> {
+  const handle = opts.handle ?? db;
+  await handle
     .update(businessDefinitions)
     .set({
       key: v.key,
@@ -444,10 +534,159 @@ export async function updateDefinition(id: string, draft: DefinitionDraft, opts?
        * 人工在治理页保存过 = 有人看过这条定义。
        * 待复核标记因此清 0（§5.4 的人工确认路径），除非显式要求保留（迁移脚本回填时用）。
        */
-      ...(opts?.keepReview ? {} : { reviewNeeded: 0 }),
+      ...(opts.keepReview ? {} : { reviewNeeded: 0 }),
     })
     .where(eq(businessDefinitions.id, id));
-  await writeInputs(id, v.inputs);
+  await writeInputs(id, v.inputs, handle);
+  if (opts.audit !== false) {
+    await logAudit(
+      {
+        userId: opts.actor?.id,
+        actorName: opts.actor?.name,
+        action: "business_definitions.update",
+        targetType: "business_definition",
+        targetId: id,
+        detail: auditDetail(JSON.stringify({ key: v.key, name: v.name, inputs: v.inputs.length }), opts.meta),
+      },
+      handle,
+    );
+  }
+}
+
+/** 事务内可调用的「只写」局部更新 */
+export async function applyDefinitionPatch(
+  id: string,
+  patch: Partial<Pick<BusinessDefinition, "enabled" | "status" | "reviewNeeded">>,
+  opts: ApplyOpts = {},
+): Promise<void> {
+  const handle = opts.handle ?? db;
+  const set: Partial<typeof businessDefinitions.$inferInsert> = {};
+  if (patch.enabled !== undefined) set.enabled = patch.enabled ? 1 : 0;
+  if (patch.status !== undefined) set.status = patch.status;
+  if (patch.reviewNeeded !== undefined) set.reviewNeeded = patch.reviewNeeded ? 1 : 0;
+  if (Object.keys(set).length === 0) return;
+  await handle.update(businessDefinitions).set(set).where(eq(businessDefinitions.id, id));
+  if (opts.audit !== false) {
+    await logAudit(
+      {
+        userId: opts.actor?.id,
+        actorName: opts.actor?.name,
+        action: "business_definitions.patch",
+        targetType: "business_definition",
+        targetId: id,
+        detail: auditDetail(JSON.stringify(patch), opts.meta),
+      },
+      handle,
+    );
+  }
+}
+
+/** 事务内可调用的「只写」整份文档恢复（回滚用） */
+export async function applyDefinitionDocument(id: string, doc: DefinitionDocument, opts: ApplyOpts = {}): Promise<void> {
+  const handle = opts.handle ?? db;
+  await handle
+    .update(businessDefinitions)
+    .set({
+      key: doc.key,
+      name: doc.name,
+      definition: doc.definition,
+      aliases: JSON.stringify(doc.aliases),
+      keywords: JSON.stringify(doc.keywords),
+      tags: JSON.stringify(doc.tags),
+      enabled: doc.enabled ? 1 : 0,
+      status: doc.status,
+      version: doc.version,
+      effectiveFrom: doc.effectiveFrom,
+      owner: doc.owner,
+      reviewNeeded: doc.reviewNeeded ? 1 : 0,
+    })
+    .where(eq(businessDefinitions.id, id));
+  await writeInputs(id, doc.inputs, handle);
+  if (opts.audit !== false) {
+    await logAudit(
+      {
+        userId: opts.actor?.id,
+        actorName: opts.actor?.name,
+        action: "business_definitions.revert",
+        targetType: "business_definition",
+        targetId: id,
+        detail: auditDetail(doc.key, opts.meta),
+      },
+      handle,
+    );
+  }
+}
+
+/** 事务内可调用的「只写」恢复（回滚「删除」用）：新建一条同 key 的定义 + 绑定 */
+export async function restoreDefinitionDocument(
+  doc: DefinitionDocument,
+  opts: ApplyOpts = {},
+): Promise<string> {
+  const handle = opts.handle ?? db;
+  const id = newId("bd");
+  await handle.insert(businessDefinitions).values({
+    id,
+    key: doc.key,
+    name: doc.name,
+    definition: doc.definition,
+    aliases: JSON.stringify(doc.aliases),
+    keywords: JSON.stringify(doc.keywords),
+    tags: JSON.stringify(doc.tags),
+    enabled: doc.enabled ? 1 : 0,
+    status: doc.status,
+    version: doc.version,
+    effectiveFrom: doc.effectiveFrom,
+    owner: doc.owner,
+    reviewNeeded: doc.reviewNeeded ? 1 : 0,
+  });
+  await writeInputs(id, doc.inputs, handle);
+  if (opts.audit !== false) {
+    await logAudit(
+      {
+        userId: opts.actor?.id,
+        actorName: opts.actor?.name,
+        action: "business_definitions.restore",
+        targetType: "business_definition",
+        targetId: id,
+        detail: auditDetail(doc.key, opts.meta),
+      },
+      handle,
+    );
+  }
+  return id;
+}
+
+/** 事务内可调用的「只写」删除（回滚「新建」用） */
+export async function deleteDefinitionDocument(id: string, opts: ApplyOpts = {}): Promise<void> {
+  const handle = opts.handle ?? db;
+  await handle.delete(businessDefinitionInputs).where(eq(businessDefinitionInputs.definitionId, id));
+  await handle.delete(businessDefinitions).where(eq(businessDefinitions.id, id));
+  if (opts.audit !== false) {
+    await logAudit(
+      {
+        userId: opts.actor?.id,
+        actorName: opts.actor?.name,
+        action: "business_definitions.delete",
+        targetType: "business_definition",
+        targetId: id,
+        detail: auditDetail(id, opts.meta),
+      },
+      handle,
+    );
+  }
+}
+
+export async function createDefinition(draft: DefinitionDraft): Promise<string> {
+  const v = await validateDraft(draft);
+  // 表单路径的审计在路由层（含 HTTP 语义）；这里只复用写逻辑，避免两份 insert
+  return applyDefinitionCreate(v, { audit: false });
+}
+
+export async function updateDefinition(id: string, draft: DefinitionDraft, opts?: { keepReview?: boolean }): Promise<void> {
+  const existing = await loadDefinitionDocument(id);
+  if (!existing) throw new DefinitionValidationError("业务口径不存在");
+  const v = await validateDraft(draft, id);
+  await applyDefinitionUpdate(id, v, { keepReview: opts?.keepReview, audit: false });
 }
 
 /** 局部更新（启用开关 / 认证状态 / 待复核标记等单字段操作，避免整份草稿往返） */
@@ -455,18 +694,12 @@ export async function patchDefinition(
   id: string,
   patch: Partial<Pick<BusinessDefinition, "enabled" | "status" | "reviewNeeded">>,
 ): Promise<void> {
-  const set: Partial<typeof businessDefinitions.$inferInsert> = {};
-  if (patch.enabled !== undefined) set.enabled = patch.enabled ? 1 : 0;
-  if (patch.status !== undefined) set.status = patch.status;
-  if (patch.reviewNeeded !== undefined) set.reviewNeeded = patch.reviewNeeded ? 1 : 0;
-  if (Object.keys(set).length === 0) return;
-  await db.update(businessDefinitions).set(set).where(eq(businessDefinitions.id, id));
+  await applyDefinitionPatch(id, patch, { audit: false });
 }
 
 export async function deleteDefinition(id: string): Promise<void> {
   // 没有外键约束，显式删子表，避免留下悬空绑定
-  await db.delete(businessDefinitionInputs).where(eq(businessDefinitionInputs.definitionId, id));
-  await db.delete(businessDefinitions).where(eq(businessDefinitions.id, id));
+  await deleteDefinitionDocument(id, { audit: false });
 }
 
 /** 某个业务域下、当前可召回的口径数（首页 / 数据源列表的统计） */

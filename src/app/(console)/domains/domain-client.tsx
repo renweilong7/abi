@@ -125,7 +125,7 @@ export function DomainManager({
      */
     const msg =
       d.tableCount > 0
-        ? `确定删除「${d.name}」？该域下的 ${d.tableCount} 张表会变成「未归类」，需要重新指定。`
+        ? `确定删除「${d.name}」？该域下的 ${d.tableCount} 张表会变成「未归类」，使用它作为默认域的数据源也会被清空。`
         : `确定删除「${d.name}」？`;
     if (!window.confirm(msg)) return;
     try {

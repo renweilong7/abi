@@ -45,7 +45,7 @@ export default async function ChatPage({
    * 注意这里**不 redirect**：一个没有写权限的用户拿着别人分享的 `?mode=govern` 链接进来，
    * 看到的应当是一个正常的问数页，而不是 403 或空白页 —— 治理模式对他来说根本不存在。
    */
-  const canGovern = can(user, "catalog:write");
+  const canGovern = can(user, "catalog:write") || can(user, "metric:write");
   const dsRows = await db.select().from(datasources);
   const allObjects = await db.select({ id: objects.id, datasourceId: objects.datasourceId, schemaName: objects.schemaName, name: objects.name }).from(objects).where(eq(objects.missing, 0));
 

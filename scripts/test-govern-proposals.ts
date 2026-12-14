@@ -5,7 +5,7 @@
  *
  * 覆盖 docs/ai-governance-design.md §10「验收标准」里能自动化验证的部分：
  *
- *   1. **协议隔离**：govern_inspect / propose_governance 不在 ALL_TOOLS（`/api/mcp` 看不到），
+ *   1. **协议隔离**：govern_inspect / 资源族治理工具不在 ALL_TOOLS（`/api/mcp` 看不到），
  *      两个模式的工具集互斥（治理模式拿不到 execute_sql）
  *   2. **未确认零副作用**：pending / rejected 时 domains / objects / fields 无任何写入
  *   3. **冲突保护**：停用被 timeDimension / grain / defaultFilter / business_definition_inputs /
@@ -148,7 +148,7 @@ async function assetFingerprint(): Promise<string> {
 
 console.log("\n[协议隔离：治理工具不进 MCP，两种模式工具集互斥]");
 
-await test("govern_inspect / propose_governance 不在 ALL_TOOLS（/api/mcp 看不到）", () => {
+await test("govern_inspect / 资源族治理工具不在 ALL_TOOLS（/api/mcp 看不到）", () => {
   const names = ALL_TOOLS.map((t) => t.name);
   assert.ok(!names.includes("govern_inspect"), "govern_inspect 不应出现在 ALL_TOOLS");
   assert.ok(!names.includes("propose_governance"), "propose_governance 不应出现在 ALL_TOOLS");
@@ -162,7 +162,9 @@ await test("治理模式提示词不含 SQL / 图表约束，且写明「禁止�
   const ask = buildAgentSystemPrompt({ user: admin, mode: "ask", today: "2026-12-10" });
   assert.ok(!govern.includes("execute_sql("), "治理提示词不该讲 execute_sql 的用法");
   assert.ok(!govern.includes("abi://"), "治理提示词不该提结果表引用");
-  assert.ok(govern.includes("propose_governance"), "必须点名提案工具");
+  assert.ok(govern.includes("govern_submit"), "必须点名提交工具");
+  assert.ok(govern.includes("govern_domain"), "必须点名资源族工具");
+  assert.ok(!govern.includes("propose_governance"), "旧提案工具不应再出现在提示词里");
   assert.ok(govern.includes("禁止口头承诺"), "必须有「禁止口头承诺」");
   assert.ok(govern.includes("【不含】"), "必须写清域说明的负向边界规范");
   assert.ok(ask.includes("execute_sql"), "问数提示词不受影响");

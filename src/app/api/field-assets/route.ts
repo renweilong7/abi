@@ -6,9 +6,10 @@ import { fieldIdOfColumn } from "@/server/fields/sync";
 import { and, eq } from "drizzle-orm";
 import { requireUser, requirePermission, can } from "@/server/auth";
 import { handle, json, fail } from "@/server/http";
-import { newId, nowSeconds, toJson } from "@/lib/utils";
+import { toJson } from "@/lib/utils";
 import { logAudit } from "@/server/audit";
 import { aliasConflicts, cleanWords, keywordSpread, loadFieldTags, loadTableFieldAssets, MAX_ALIASES, MAX_KEYWORDS, validateTags } from "@/server/govern/field-assets";
+import { createTag, updateTag } from "@/server/govern/tags";
 
 /**
  * 字段召回资产（别名 / 关键词 / 标签）与标签词表管理
@@ -155,42 +156,14 @@ export async function POST(req: NextRequest) {
     /* -------------------------------------------------- 标签词表 */
     if (body.action === "create_tag") {
       const user = await requirePermission("catalog:write");
-      const name = (body.name ?? "").trim();
-      if (!name) return fail(400, "缺少标签名");
-      const key = (body.key ?? "").trim() || `tag:${name}`;
-      const [dup] = await db.select().from(fieldTags).where(eq(fieldTags.key, key)).limit(1);
-      if (dup) return fail(400, `标签 key 已存在：${key}`);
-      const id = newId("ftag");
-      const maxSort = await db.select().from(fieldTags);
-      await db.insert(fieldTags).values({
-        id,
-        key,
-        name,
-        description: (body.description ?? "").trim(),
-        enabled: 1,
-        sortOrder: maxSort.length,
-        createdAt: nowSeconds(),
-      });
-      await logAudit({ userId: user.id, actorName: user.name, action: "tag.create", targetType: "tag", targetId: id, detail: `${key} ${name}` });
-      return Response.json({ id }, { status: 201 });
+      const row = await createTag({ key: body.key, name: body.name ?? "", description: body.description }, user);
+      return Response.json({ id: row.id }, { status: 201 });
     }
 
     if (body.action === "update_tag") {
       const user = await requirePermission("catalog:write");
       if (!body.id) return fail(400, "缺少 id");
-      const [cur] = await db.select().from(fieldTags).where(eq(fieldTags.id, body.id)).limit(1);
-      if (!cur) return fail(404, "标签不存在");
-      // key 是列引用锚点，禁止修改；改名只动 name / domain / description / enabled
-      await db
-        .update(fieldTags)
-        .set({
-          ...(body.name !== undefined ? { name: body.name.trim() } : {}),
-          ...(body.domain !== undefined ? { domain: body.domain.trim() } : {}),
-          ...(body.description !== undefined ? { description: body.description.trim() } : {}),
-          ...(body.enabled !== undefined ? { enabled: body.enabled ? 1 : 0 } : {}),
-        })
-        .where(eq(fieldTags.id, body.id));
-      await logAudit({ userId: user.id, actorName: user.name, action: "tag.update", targetType: "tag", targetId: body.id, detail: cur.key });
+      await updateTag(body.id, { name: body.name, description: body.description, enabled: body.enabled }, user);
       return Response.json({ ok: true });
     }
 

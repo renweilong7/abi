@@ -24,7 +24,7 @@ import { client, db } from "../src/server/db";
 import { datasources, fieldTags, objects, userRoles, users } from "../src/server/db/schema";
 import { loadAllColumns } from "../src/server/fields/read";
 import { loadRecallEnabledIds } from "../src/server/tools/access-scope";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { ALL_TOOLS, describeTools, getToolDef, runTool, toolNames, zodToJsonSchema } from "../src/server/tools/registry";
 import { buildToolContext } from "../src/server/tools/context-builder";
 import { listDatasourcesInput } from "../src/server/tools/list-datasources";
@@ -480,7 +480,7 @@ if (!hasRealData) {
     assert.deepEqual(overlap, [], `翻页重叠：${overlap.join(",")}`);
   });
 
-  await test("数据地图：各业务域计数之和 = 表总数（多域表逐域计入）", () => {
+  await test("数据地图：各业务域计数之和 = 表总数（多域表逐域计入）", async () => {
     assert.ok(Array.isArray(all.domains), "缺少 domains 数据地图");
     const sum = (all.domains ?? []).reduce((n, d) => n + d.count, 0);
     // 一张表可属于多个域，各域各计一次，因此 sum >= total；等价条件：每个域计数 <= total
@@ -489,10 +489,31 @@ if (!hasRealData) {
       assert.ok(d.count <= all.page.total, `业务域 ${d.domain} 的计数超过总数`);
       assert.ok(d.certifiedCount <= d.count, `业务域 ${d.domain} 的认证数超过总数`);
     }
-    assert.ok(
-      (all.domains ?? []).some((d) => d.domain === UNCLASSIFIED_DOMAIN),
-      "没有标签的库应以 (未分类) 呈现，而不是隐藏这些表",
-    );
+    /**
+     * 「未分类」桶只在**确实有未归类表**时必须出现。
+     *
+     * 当前开发库里这个数据源可能整体挂了默认域（所有表都被继承归类），
+     * 这时没有未分类表是正确结果，不该为了断言而要求一个空桶。
+     */
+    const unclassified = await db
+      .select({ id: objects.id })
+      .from(objects)
+      .leftJoin(datasources, eq(objects.datasourceId, datasources.id))
+      .where(
+        and(
+          eq(objects.datasourceId, ds.id),
+          eq(objects.missing, 0),
+          eq(objects.domainId, ""),
+          eq(datasources.defaultDomainId, ""),
+        ),
+      )
+      .limit(1);
+    if (unclassified.length > 0) {
+      assert.ok(
+        (all.domains ?? []).some((d) => d.domain === UNCLASSIFIED_DOMAIN),
+        "存在未归类表时，应以 (未分类) 呈现，而不是隐藏这些表",
+      );
+    }
   });
 
   await test("只返回轻量索引：结果体积与表数量无关（一页 50 条仍很小）", async () => {

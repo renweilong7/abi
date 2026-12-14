@@ -15,7 +15,8 @@ import { ALL_TOOLS, runTool, type ToolDef } from "@/server/tools/registry";
 import { ToolError, type ToolContext } from "@/server/tools/context";
 import { askUserTool } from "./ask-user";
 import { governInspectTool } from "@/server/tools/govern-inspect";
-import { proposeGovernanceTool, type ProposalToolApi } from "./propose-governance";
+import type { ProposalToolApi } from "./propose-governance";
+import { availableGovernTools, type GovernTool } from "./govern-tools";
 import type { ConversationMode } from "./turns";
 
 /**
@@ -212,26 +213,30 @@ export function adaptGovernInspectTool(ctx: ToolContext) {
 }
 
 /**
- * `propose_governance` 的 Pi 工具描述。
+ * 资源族治理工具（govern_domain / table / column / tag / definition / submit）的适配。
  *
  * 与普通工具不同，它的 handler 要拿到「本轮 run 的提案会话」与「向前端推事件」两个能力，
  * 所以不走 `adaptTool`（那套只认 ctx）。
  */
-export function adaptProposeGovernanceTool(ctx: ToolContext, api: ProposalToolApi) {
+export function adaptGovernTool(def: GovernTool, ctx: ToolContext, api: ProposalToolApi) {
   return {
-    name: proposeGovernanceTool.name,
-    label: "生成治理提案",
-    description: proposeGovernanceTool.description,
-    parameters: zodToTypeBox(proposeGovernanceTool.input),
+    name: def.name,
+    label: def.name,
+    description: def.description,
+    parameters: zodToTypeBox(def.input),
     execute: async (_toolCallId: string, params: unknown) => {
+      const parsed = def.input.safeParse(params ?? {});
+      if (!parsed.success) {
+        const first = parsed.error.issues[0];
+        const path = first?.path?.join(".") ?? "";
+        return toPiError(`参数不合法${path ? `（${path}）` : ""}：${first?.message ?? "未知错误"}`, "invalid_input");
+      }
       try {
-        const data = await proposeGovernanceTool.handler(params, ctx, api);
+        const data = await def.handler(parsed.data, ctx, api);
         return toPiResult(data);
       } catch (e) {
-        if (e instanceof ToolError) {
-          return toPiError(e.message, e.code, e.suggestions);
-        }
-        return toPiError((e as Error).message ?? "提案生成失败", "internal");
+        if (e instanceof ToolError) return toPiError(e.message, e.code, e.suggestions);
+        return toPiError((e as Error).message ?? "治理工具执行失败", "internal");
       }
     },
   };
@@ -241,7 +246,8 @@ export function adaptProposeGovernanceTool(ctx: ToolContext, api: ProposalToolAp
  * 生成一个 Pi 扩展工厂：按**会话模式**注册工具。
  *
  *   ask（默认）：ALL_TOOLS + ask_user（与现状完全一致）
- *   govern      ：govern_inspect + propose_governance + ask_user（不含任何问数 / 执行工具）
+ *   govern      ：govern_inspect + 资源族治理工具 + govern_submit + ask_user
+ *                 （不含任何问数 / 执行工具）
  *
  * 门控放在注册这一层而不是工具内部：模型看不到的工具它就不会去调，
  * 比「工具存在但一调就报错」少一轮无效往返，也更难被提示词绕过。
@@ -256,7 +262,9 @@ export function abiToolsExtension(
       // 治理工具只给内置 Agent 且有提案通道的上下文（MCP 链路根本不会走到这里）
       if (opts.proposals) {
         pi.registerTool(adaptGovernInspectTool(ctx) as never);
-        pi.registerTool(adaptProposeGovernanceTool(ctx, opts.proposals) as never);
+        for (const tool of availableGovernTools(ctx)) {
+          pi.registerTool(adaptGovernTool(tool, ctx, opts.proposals) as never);
+        }
       }
       // 澄清范围歧义：与问数复用同一个 broker（设计文档 §6）
       if (ctx.ask) pi.registerTool(adaptAskUserTool(ctx) as never);

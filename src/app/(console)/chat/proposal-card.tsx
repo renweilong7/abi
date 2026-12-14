@@ -43,6 +43,7 @@ type Props = {
 };
 
 export function GovernanceProposalCard({ proposal, onChange, onError }: Props) {
+  const draft = proposal.status === "draft";
   const pending = proposal.status === "pending";
   const applied = proposal.status === "applied";
 
@@ -55,7 +56,9 @@ export function GovernanceProposalCard({ proposal, onChange, onError }: Props) {
   const [excluded, setExcluded] = useState<Set<string>>(() => new Set(proposal.userEdits.excludedItemIds ?? []));
   /** 卡内文本微调：`overrides[opIndex][field]` */
   const [overrides, setOverrides] = useState<Record<string, Record<string, ProposalValue>>>(() => proposal.userEdits.overrides ?? {});
-  const [busy, setBusy] = useState<null | "apply" | "reject" | "revert">(null);
+  const [busy, setBusy] = useState<null | "apply" | "reject" | "revert" | "submit" | "discard">(null);
+  const [draftTitle, setDraftTitle] = useState(proposal.title === "待提交的治理草稿" ? "" : proposal.title);
+  const [draftSummary, setDraftSummary] = useState(proposal.summary);
   const [expanded, setExpanded] = useState<Record<number, boolean>>({});
   const [confirmRevert, setConfirmRevert] = useState(false);
   const [confirmConflict, setConfirmConflict] = useState(false);
@@ -88,6 +91,38 @@ export function GovernanceProposalCard({ proposal, onChange, onError }: Props) {
 
   const setOverride = (opIndex: number, field: string, value: ProposalValue) => {
     setOverrides((prev) => ({ ...prev, [String(opIndex)]: { ...(prev[String(opIndex)] ?? {}), [field]: value } }));
+  };
+
+  const submitDraft = async () => {
+    if (!draftTitle.trim() || !draftSummary.trim()) return;
+    setBusy("submit");
+    try {
+      const res = await api<{ proposal?: ProposalView | null; empty?: boolean; preview?: unknown }>(
+        `/api/govern/proposals/${proposal.id}/submit`,
+        { method: "POST", body: JSON.stringify({ title: draftTitle.trim(), summary: draftSummary.trim() }) },
+      );
+      if (res.empty) {
+        onError?.("这份草稿没有有效变更，已丢弃");
+        return;
+      }
+      if (res.proposal) onChange(res.proposal);
+    } catch (e) {
+      onError?.((e as Error).message ?? "提交失败");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const discardDraft = async () => {
+    setBusy("discard");
+    try {
+      await api(`/api/govern/proposals/${proposal.id}`, { method: "DELETE" });
+      onChange({ ...proposal, status: "rejected", errorMessage: "草稿已丢弃" });
+    } catch (e) {
+      onError?.((e as Error).message ?? "丢弃失败");
+    } finally {
+      setBusy(null);
+    }
   };
 
   const act = async (kind: "apply" | "reject" | "revert") => {
@@ -189,6 +224,49 @@ export function GovernanceProposalCard({ proposal, onChange, onError }: Props) {
         </p>
       )}
 
+      {/* 草稿：模型暂存后没提交时，用户可以手动提交或丢弃 */}
+      {draft && proposal.canSubmit && (
+        <div className="mt-3 space-y-2 border-t border-slate-100 pt-2.5">
+          <p className="text-[11.5px] leading-relaxed text-slate-500">
+            这是一份尚未提交的草稿，还没有生效。填写标题与依据后提交审批，或直接丢弃。
+          </p>
+          <input
+            className="input h-8 text-[12.5px]"
+            placeholder="提案标题，如「完善售后退货域」"
+            value={draftTitle}
+            onChange={(e) => setDraftTitle(e.target.value)}
+            aria-label="草稿标题"
+          />
+          <textarea
+            className="textarea text-[12.5px]"
+            rows={2}
+            placeholder="变更依据：读了哪些表、边界怎么判断的（审批人靠它决定批不批）"
+            value={draftSummary}
+            onChange={(e) => setDraftSummary(e.target.value)}
+            aria-label="草稿变更理由"
+          />
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              className="btn-primary btn-sm"
+              disabled={Boolean(busy) || !draftTitle.trim() || !draftSummary.trim()}
+              onClick={() => void submitDraft()}
+            >
+              {busy === "submit" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
+              提交审批
+            </button>
+            <button type="button" className="btn-secondary btn-sm" disabled={Boolean(busy)} onClick={() => void discardDraft()}>
+              {busy === "discard" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <X className="h-3.5 w-3.5" />}
+              丢弃
+            </button>
+          </div>
+        </div>
+      )}
+
+      {!proposal.canSubmit && draft && (
+        <p className="mt-2 text-[11.5px] text-slate-500">你没有提交这份草稿的权限（需要对应的治理写权限，且是草稿创建人或管理员）。</p>
+      )}
+
       {/* 底部操作栏 */}
       {pending && proposal.canApprove && (
         <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-2.5">
@@ -256,6 +334,7 @@ export function GovernanceProposalCard({ proposal, onChange, onError }: Props) {
 
 function StatusBadge({ proposal }: { proposal: ProposalView }) {
   const map: Record<ProposalView["status"], { text: string; cls: string; icon: React.ReactNode }> = {
+    draft: { text: "草稿 · 未提交", cls: "bg-slate-100 text-slate-600 ring-slate-200", icon: null },
     pending: { text: "待确认", cls: "bg-brand-50 text-brand-800 ring-brand-200", icon: null },
     applying: { text: "执行中", cls: "bg-slate-100 text-slate-700 ring-slate-200", icon: <Loader2 className="h-3 w-3 animate-spin" /> },
     applied: {
@@ -344,6 +423,22 @@ function OpSection({
               onChange={(v) => onOverride(op.opIndex, d.field, v)}
             />
           ))}
+        </div>
+      )}
+
+      {/* 资源专用影响面（删除类）：note + 前 N 个受影响对象 */}
+      {op.detail && (typeof op.detail.note === "string" || (op.detail.items?.length ?? 0) > 0) && (
+        <div className="border-t border-amber-100 bg-amber-50/60 px-2.5 py-2 text-[12px] leading-relaxed text-amber-900">
+          {typeof op.detail.note === "string" && op.detail.note && <p className="font-medium">{op.detail.note}</p>}
+          {(op.detail.items?.length ?? 0) > 0 && (
+            <ul className="mt-1 max-h-32 overflow-auto text-[11.5px] text-amber-800">
+              {(op.detail.items ?? []).map((x) => (
+                <li key={x} className="truncate font-mono">
+                  {x}
+                </li>
+              ))}
+            </ul>
+          )}
         </div>
       )}
 
@@ -485,12 +580,21 @@ const FIELD_LABEL: Record<string, string> = {
   enabled: "纳入问数",
   timeDimension: "时间维度",
   domainId: "业务域",
+  __delete: "删除",
   defaultDomainId: "默认业务域",
   comment: "注释",
   semanticType: "语义类型",
   role: "角色",
   classification: "敏感级",
   tags: "标签",
+  key: "稳定标识",
+  definition: "业务定义",
+  status: "状态",
+  version: "版本",
+  effectiveFrom: "生效时间",
+  owner: "维护人",
+  inputs: "输入绑定",
+  reviewNeeded: "待复核",
 };
 
 /** 把字段值转成一句可读文本（布尔值翻成中文，避免出现 "true → false" 这种不人话的 diff） */

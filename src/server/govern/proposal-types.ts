@@ -47,6 +47,7 @@ const tablePatchSchema = z
   .object({
     displayName: z.string().max(80).optional().describe("中文名，例如「订单主表」"),
     description: z.string().max(500).optional().describe("表的一句话业务说明：这张表在业务上代表什么"),
+    owner: z.string().max(64).optional().describe("负责人：出问题找谁"),
     aliases: z.array(z.string().max(40)).max(10).optional().describe("别名：与表名**等价**的其他叫法（保义）"),
     keywords: z
       .array(z.string().max(40))
@@ -76,6 +77,29 @@ const columnPatchSchema = z
     tags: z.array(z.string()).optional().describe("字段标签 key（必须是标签词表里已启用的 key）"),
   })
   .refine((p) => Object.keys(p).length > 0, { message: "patch 不能为空" });
+
+/* ------------------------------------------------------------------ 业务口径 */
+
+const definitionInputSchema = z.object({
+  alias: z.string().min(1).max(32).describe("定义文本里的变量名"),
+  fieldId: z.string().min(1).describe("绑定的原生字段 id（来自 govern_inspect 的 columns 视图 fieldId）"),
+});
+
+/** 业务口径草稿：新建 / 更新共用。`definition` 是文本，平台不解析、不执行 */
+export const definitionDraftSchema = z.object({
+  key: z.string().min(1).max(64).describe("稳定标识，字母 / 数字 / 下划线 / 连字符"),
+  name: z.string().min(1).max(80),
+  definition: z.string().min(1).max(8000).describe("业务定义文本：含义、计算步骤、必要条件"),
+  aliases: z.array(z.string().max(64)).max(10).default([]),
+  keywords: z.array(z.string().max(64)).max(20).default([]),
+  tags: z.array(z.string()).max(20).default([]),
+  enabled: z.boolean().default(true),
+  status: z.enum(["draft", "certified", "deprecated"]).default("draft"),
+  version: z.string().max(32).default(""),
+  effectiveFrom: z.number().int().min(0).default(0),
+  owner: z.string().max(64).default(""),
+  inputs: z.array(definitionInputSchema).default([]),
+});
 
 /**
  * V1 操作集（设计文档 §6.2）。
@@ -120,14 +144,70 @@ export const proposalOpSchema = z.discriminatedUnion("op", [
     objectIds,
   }),
   z.object({
+    op: z.literal("domain.delete"),
+    domainId: z.string().min(1),
+    /** 必须与域名完全一致：删除是管理员高危操作，防止模型手滑 */
+    confirm: z.string().min(1).describe("确认串：必须与业务域名称完全一致"),
+  }),
+  z.object({
     op: z.literal("table.batch_patch"),
     objectIds,
     patch: tablePatchSchema,
   }),
   z.object({
+    op: z.literal("table.set_domain"),
+    objectIds,
+    domainId: z.string().describe("目标域 ID；空串 = 取消显式归类（回退跟随数据源默认域）"),
+  }),
+  z.object({
     op: z.literal("column.batch_patch"),
     columnIds,
     patch: columnPatchSchema,
+  }),
+  z.object({
+    op: z.literal("tag.delete"),
+    tagId: z.string().min(1),
+    confirm: z.string().min(1).describe("确认串：必须与标签名称完全一致"),
+  }),
+  z.object({
+    op: z.literal("column.set_tags"),
+    columnIds,
+    tags: z.array(z.string().min(1)).max(20).describe("目标标签 key 列表"),
+    mode: z.enum(["append", "replace"]).default("append").describe("append = 追加；replace = 用这份列表替换"),
+  }),
+  z.object({
+    op: z.literal("tag.create"),
+    key: z.string().max(60).optional().describe("标签 key；不传默认 tag:名称"),
+    name: z.string().min(1).max(40),
+    description: z.string().max(500).default(""),
+  }),
+  z.object({
+    op: z.literal("tag.update"),
+    tagId: z.string().min(1),
+    name: z.string().min(1).max(40).optional(),
+    description: z.string().max(500).optional(),
+    enabled: z.boolean().optional(),
+  }),
+  z.object({
+    op: z.literal("definition.create"),
+    ...definitionDraftSchema.shape,
+  }),
+  z.object({
+    op: z.literal("definition.update"),
+    definitionId: z.string().min(1),
+    ...definitionDraftSchema.shape,
+  }),
+  z.object({
+    op: z.literal("definition.set_status"),
+    definitionId: z.string().min(1),
+    enabled: z.boolean().optional(),
+    status: z.enum(["draft", "certified", "deprecated"]).optional(),
+    reviewNeeded: z.boolean().optional(),
+  }),
+  z.object({
+    op: z.literal("definition.delete"),
+    definitionId: z.string().min(1),
+    confirm: z.string().min(1).describe("确认串：必须与业务口径名称完全一致"),
   }),
 ]);
 
@@ -163,11 +243,24 @@ export type PatchDiff = { field: string; before: PatchValue; after: PatchValue }
  */
 export type ProposalItem = {
   itemId: string;
-  /** 表 / 字段的显示信息，卡片直接渲染，不再回表查 */
+  /**
+   * 对象展示名。
+   *
+   * 历史字段名叫 `tableName`，但它实际承担的是「这一行是什么对象」；
+   * 标签 / 业务口径等新资源没有表名，仍复用这个字段放展示名，卡片无需改结构。
+   */
   tableName: string;
   schemaName?: string;
   datasourceName?: string;
   columnName?: string;
+  /** 通用实体标识：新资源（标签 / 口径）用它，旧卡片可忽略 */
+  entityType?: "domain" | "table" | "column" | "tag" | "definition";
+  entityId?: string;
+  /** 展示用的短标签（优先于 tableName 渲染） */
+  label?: string;
+  sublabel?: string;
+  /** 资源专用预览：标签影响面、口径输入绑定等 */
+  detail?: Record<string, unknown>;
   /** before → after 的逐字段对比（只放**真的变了**的字段） */
   diffs: PatchDiff[];
   /** 冲突告警：命中即默认不勾选 */
@@ -185,6 +278,8 @@ export type ConflictHit = { itemId: string; reasons: string[] };
 /** 展开后的操作：批量条件在这时已经变成 `items` */
 export type ProposalOp = {
   opIndex: number;
+  /** 新：注册表里的动作 id（如 "tag.create"）。历史提案没有这个字段 */
+  actionId?: string;
   op: RawProposalOp["op"];
   /** 一句话描述这次操作，卡片标题行用 */
   label: string;
@@ -194,11 +289,15 @@ export type ProposalOp = {
    */
   target?: {
     targetId: string;
+    entityType?: "domain" | "datasource" | "tag" | "definition" | "table";
+    label?: string;
     before: Record<string, PatchValue>;
     after: Record<string, PatchValue>;
     diffs: PatchDiff[];
   };
   items: ProposalItem[];
+  /** 资源专用预览数据（标签影响面、口径全文等）；卡片按需渲染 */
+  detail?: Record<string, unknown>;
   /** 被幂等剔除（已经是目标值）的项数，用于卡片上的「另有 N 项本已满足」 */
   skippedAlreadyMatched: number;
 };
@@ -208,7 +307,14 @@ export type ProposalPreview = {
   /** 「38 张表共 72 个字段待停用」这类聚合结论 */
   headline: string;
   /** 按操作拆开的数量统计 */
-  counts: { tables: number; columns: number; domains: number; datasources: number };
+  counts: {
+    tables: number;
+    columns: number;
+    domains: number;
+    datasources: number;
+    tags?: number;
+    definitions?: number;
+  };
   /** 有冲突的行数（默认不勾选） */
   conflictCount: number;
   /** 本已满足目标值、未进入清单的行数 */
@@ -233,11 +339,13 @@ export type ProposalView = {
   createdAt: number;
   resolvedAt: number | null;
   revertedAt: number | null;
-  /** 当前用户是否可以审批 / 撤销（本人或管理员，且有 catalog:write） */
+  /** 当前用户是否可以审批 / 撤销（本人或管理员，且有对应权限） */
   canApprove: boolean;
+  /** 当前用户是否可以提交这份草稿（仅 draft 状态有意义） */
+  canSubmit: boolean;
 };
 
-export type ProposalStatus = "pending" | "applying" | "applied" | "rejected" | "reverted";
+export type ProposalStatus = "draft" | "pending" | "applying" | "applied" | "rejected" | "reverted";
 
 /** 用户在卡片上做的微调 */
 export type ProposalUserEdits = {
@@ -255,7 +363,7 @@ export type ProposalUserEdits = {
  * 也一起回滚掉。
  */
 export type ProposalSnapshot = {
-  entityType: "domain" | "object" | "field" | "datasource";
+  entityType: "domain" | "object" | "field" | "datasource" | "tag" | "definition";
   entityId: string;
   /** 列名（库里的 snake_case），一条快照只记一列 */
   column: string;

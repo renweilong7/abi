@@ -903,7 +903,7 @@ export const governanceProposals = sqliteTable(
     title: text("title").notNull(),
     /** 变更理由与范围说明（模型写给审批人看的） */
     summary: text("summary").notNull().default(""),
-    /** pending | applying | applied | rejected | reverted */
+    /** draft | pending | applying | applied | rejected | reverted */
     status: text("status").notNull().default("pending"),
     /**
      * 规范化操作列表（JSON `ProposalOp[]`）。

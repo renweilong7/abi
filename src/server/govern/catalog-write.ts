@@ -367,7 +367,7 @@ export async function updateColumns(
   patch: ColumnPatch,
   actor: SessionUser,
   auditMeta?: AuditMeta,
-  opts: { handle?: DbHandle; current?: Map<string, FieldRow> } = {},
+  opts: { handle?: DbHandle; current?: Map<string, FieldRow>; /** 已在外层校验过的标签 key，避免事务内读词表 */ tagKeys?: string[] } = {},
 ): Promise<ColumnWriteResult> {
   const handle = opts.handle ?? db;
   const ids = [...new Set(columnIds.filter(Boolean))];
@@ -385,7 +385,9 @@ export async function updateColumns(
   // 2. 标签词表校验：只允许已启用的 key，未知 key 一律剔除（与表单同口径）
   let tagKeys: string[] | undefined;
   const warnings: string[] = [];
-  if (patch.tags !== undefined) {
+  if (opts.tagKeys) {
+    tagKeys = opts.tagKeys;
+  } else if (patch.tags !== undefined) {
     const tagMap = new Map((await loadFieldTags(true)).map((t) => [t.key, t]));
     const v = validateTags(patch.tags, tagMap);
     tagKeys = v.keys;
