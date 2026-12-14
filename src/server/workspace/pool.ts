@@ -213,13 +213,30 @@ export async function assertRunnerReadOnly(): Promise<{ checked: boolean; violat
   }
 }
 
-export async function pingWorkspace(): Promise<{ ok: boolean; message: string; latencyMs: number }> {
+/**
+ * 连通性探针。除了「连得上」，还顺带检查 `run_cache` schema 是否存在 ——
+ * 之前只看 `SELECT 1`，缺 schema 也会显示「已就绪」，管理员配完才发现结果落不了盘。
+ */
+export async function pingWorkspace(): Promise<{
+  ok: boolean;
+  message: string;
+  latencyMs: number;
+  hasSchema?: boolean;
+}> {
   const start = Date.now();
   const st = await workspaceStatus();
   if (!st.enabled) return { ok: false, message: st.reason ?? "未启用", latencyMs: 0 };
   try {
-    await withRunner({ userId: "probe", statementTimeoutMs: 3_000 }, (c) => c.query("SELECT 1"));
-    return { ok: true, message: "连接成功", latencyMs: Date.now() - start };
+    const hasSchema = await withRunner({ userId: "probe", statementTimeoutMs: 3_000 }, async (c) => {
+      const res = await c.query<{ has: boolean }>("SELECT to_regnamespace('run_cache') IS NOT NULL AS has");
+      return res.rows[0]?.has === true;
+    });
+    return {
+      ok: true,
+      message: hasSchema ? "连接成功" : "连接成功，但缺少 run_cache schema",
+      latencyMs: Date.now() - start,
+      hasSchema,
+    };
   } catch (e) {
     return { ok: false, message: (e as Error).message, latencyMs: Date.now() - start };
   }

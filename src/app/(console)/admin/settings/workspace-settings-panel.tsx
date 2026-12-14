@@ -18,8 +18,8 @@
  * 填完先点「测试连接」：能立刻知道是「连不上」「没有 run_cache schema」还是「账号没权限」。
  * 保存后才发现连不上，管理员只能反复改、反复猜。
  */
-import { useCallback, useEffect, useState } from "react";
-import { AlertTriangle, CheckCircle2, Database, Loader2, PlugZap, Save, Trash2 } from "lucide-react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { AlertTriangle, CheckCircle2, Database, Loader2, PlugZap, Save, Sparkles, Trash2 } from "lucide-react";
 import { api, useToast } from "@/components/ui/toast";
 import { cn } from "@/components/ui/cn";
 
@@ -35,18 +35,35 @@ type Payload = {
   };
   enabled: boolean;
   reason: string;
-  ping: { ok: boolean; message: string; latencyMs: number };
+  ping: { ok: boolean; message: string; latencyMs: number; hasSchema?: boolean };
   writerUrlMasked: string;
   runnerUrlMasked: string;
 };
 
 type TestResult = { ok: boolean; latencyMs?: number; user?: string; database?: string; hasSchema?: boolean; hint?: string; error?: string };
 
+type ProvisionResponse = {
+  ok: boolean;
+  database: string;
+  schema: string;
+  created: { database: boolean; schema: boolean; roles: { writer: boolean; runner: boolean } };
+  guard: { checked: boolean; violations: string[] };
+};
+
 const SOURCE_TEXT = {
   db: { text: "已配置（数据库）", cls: "text-emerald-700" },
   env: { text: "来自环境变量", cls: "text-amber-700" },
   none: { text: "未配置", cls: "text-slate-400" },
 } as const;
+
+const EMPTY_ADMIN = {
+  host: "127.0.0.1",
+  port: "5432",
+  username: "postgres",
+  password: "",
+  database: "mcp_workspace",
+  sslmode: "prefer" as "disable" | "prefer" | "require",
+};
 
 export function WorkspaceSettingsPanel({ canEdit }: { canEdit: boolean }) {
   const toast = useToast();
@@ -58,6 +75,9 @@ export function WorkspaceSettingsPanel({ canEdit }: { canEdit: boolean }) {
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState<"writer" | "runner" | null>(null);
   const [testResult, setTestResult] = useState<{ which: "writer" | "runner"; r: TestResult } | null>(null);
+  const [admin, setAdmin] = useState(EMPTY_ADMIN);
+  const [provisioning, setProvisioning] = useState(false);
+  const [provisionResult, setProvisionResult] = useState<ProvisionResponse | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -133,6 +153,43 @@ export function WorkspaceSettingsPanel({ canEdit }: { canEdit: boolean }) {
     }
   };
 
+  /**
+   * 一键初始化：管理账号密码只随本次请求发送，后端用完即丢，不落库。
+   * 已存在的 ABI 角色密码会被重置（否则拿不到可用的连接串），所以先确认一次。
+   */
+  const provision = async () => {
+    if (!admin.host.trim() || !admin.username.trim() || !admin.password) {
+      toast.push({ kind: "info", title: "请填写完整的 PostgreSQL 管理连接信息", description: "主机、用户名、密码都不能为空" });
+      return;
+    }
+    const database = admin.database.trim() || "mcp_workspace";
+    const ok = confirm(
+      `将用 ${admin.username}@${admin.host}:${admin.port} 初始化结果库「${database}」。\n\n` +
+        "会创建（或复用）：库、workspace_writer / workspace_runner 两个低权限账号、run_cache schema。\n" +
+        "已存在的 ABI 专用角色密码会被重置。\n\n" +
+        "管理账号密码只用于本次请求，不会保存。继续？",
+    );
+    if (!ok) return;
+
+    setProvisioning(true);
+    setProvisionResult(null);
+    try {
+      const r = await api<ProvisionResponse>("/api/admin/workspace/provision", {
+        method: "POST",
+        body: JSON.stringify({ ...admin, database, port: Number(admin.port) }),
+      });
+      setProvisionResult(r);
+      setAdmin((a) => ({ ...a, password: "" }));
+      setTestResult(null);
+      await load();
+      toast.push({ kind: "success", title: "初始化完成", description: "连接串已加密保存，下一条查询生效，无需重启" });
+    } catch (e) {
+      toast.push({ kind: "error", title: "初始化失败", description: (e as Error).message });
+    } finally {
+      setProvisioning(false);
+    }
+  };
+
   if (loading) {
     return (
       <section className="section">
@@ -145,6 +202,8 @@ export function WorkspaceSettingsPanel({ canEdit }: { canEdit: boolean }) {
   }
 
   const src = SOURCE_TEXT[data?.view.source ?? "none"];
+  /** 连接通了但 schema 没建：之前这种情况也显示「已就绪」，配完才发现落不了盘 */
+  const needsSchema = Boolean(data?.enabled && data.ping.hasSchema === false);
 
   return (
     <section className="section space-y-4">
@@ -165,10 +224,23 @@ export function WorkspaceSettingsPanel({ canEdit }: { canEdit: boolean }) {
       <div
         className={cn(
           "rounded-lg border px-3 py-2.5 text-[12px]",
-          data?.enabled ? "border-emerald-200 bg-emerald-50/60" : "border-amber-200 bg-amber-50/60",
+          needsSchema
+            ? "border-amber-200 bg-amber-50/60"
+            : data?.enabled
+              ? "border-emerald-200 bg-emerald-50/60"
+              : "border-amber-200 bg-amber-50/60",
         )}
       >
-        {data?.enabled ? (
+        {needsSchema ? (
+          <p className="flex items-start gap-1.5 text-amber-800">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>
+              连接成功，但缺少 <code className="rounded bg-white/70 px-1">run_cache</code> schema —— 结果仍然落不了盘。
+              <br />
+              用下面的「一键初始化」，或执行 <code className="rounded bg-white/70 px-1">npm run db:workspace</code>。
+            </span>
+          </p>
+        ) : data?.enabled ? (
           <p className="flex items-start gap-1.5 text-emerald-800">
             <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
             <span>
@@ -185,6 +257,126 @@ export function WorkspaceSettingsPanel({ canEdit }: { canEdit: boolean }) {
             </span>
           </p>
         )}
+      </div>
+
+      {/* 一键初始化：只填管理账号，库 / 角色 / schema 由系统建 */}
+      <div className="rounded-lg border border-slate-200 bg-white p-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="flex items-center gap-1.5 text-[12.5px] font-semibold text-slate-700">
+            <Sparkles className="h-3.5 w-3.5 text-amber-500" />
+            一键初始化（推荐）
+          </h3>
+          <span className="text-[11px] text-slate-400">管理密码只用于本次请求，不会保存</span>
+        </div>
+        <p className="mt-1 text-[11.5px] leading-relaxed text-slate-500">
+          填一个有建库 / 建角色权限的 PostgreSQL 账号（超级用户，或同时具备 <code className="rounded bg-slate-100 px-1">CREATEDB</code> +{" "}
+          <code className="rounded bg-slate-100 px-1">CREATEROLE</code>）。系统会自动创建库、两个低权限账号和{" "}
+          <code className="rounded bg-slate-100 px-1">run_cache</code>，并直接启用。
+        </p>
+
+        <div className="mt-2 grid gap-2 sm:grid-cols-2">
+          <AdminField label="主机">
+            <input
+              className="input h-8 w-full font-mono text-[11.5px]"
+              value={admin.host}
+              onChange={(e) => setAdmin((a) => ({ ...a, host: e.target.value }))}
+              placeholder="127.0.0.1"
+              disabled={!canEdit || provisioning}
+              spellCheck={false}
+            />
+          </AdminField>
+          <AdminField label="端口">
+            <input
+              className="input h-8 w-full font-mono text-[11.5px]"
+              value={admin.port}
+              onChange={(e) => setAdmin((a) => ({ ...a, port: e.target.value.replace(/[^0-9]/g, "") }))}
+              placeholder="5432"
+              inputMode="numeric"
+              disabled={!canEdit || provisioning}
+            />
+          </AdminField>
+          <AdminField label="用户名">
+            <input
+              className="input h-8 w-full font-mono text-[11.5px]"
+              value={admin.username}
+              onChange={(e) => setAdmin((a) => ({ ...a, username: e.target.value }))}
+              placeholder="postgres"
+              autoComplete="off"
+              spellCheck={false}
+              disabled={!canEdit || provisioning}
+            />
+          </AdminField>
+          <AdminField label="密码">
+            <input
+              type="password"
+              className="input h-8 w-full font-mono text-[11.5px]"
+              value={admin.password}
+              onChange={(e) => setAdmin((a) => ({ ...a, password: e.target.value }))}
+              placeholder="只用于本次初始化"
+              autoComplete="off"
+              spellCheck={false}
+              disabled={!canEdit || provisioning}
+            />
+          </AdminField>
+          <AdminField label="结果库名">
+            <input
+              className="input h-8 w-full font-mono text-[11.5px]"
+              value={admin.database}
+              onChange={(e) => setAdmin((a) => ({ ...a, database: e.target.value }))}
+              placeholder="mcp_workspace"
+              spellCheck={false}
+              disabled={!canEdit || provisioning}
+            />
+          </AdminField>
+          <AdminField label="SSL">
+            <select
+              className="input h-8 w-full text-[11.5px]"
+              value={admin.sslmode}
+              onChange={(e) => setAdmin((a) => ({ ...a, sslmode: e.target.value as typeof a.sslmode }))}
+              disabled={!canEdit || provisioning}
+            >
+              <option value="prefer">prefer（默认，能连就用）</option>
+              <option value="disable">disable（内网 / 本地）</option>
+              <option value="require">require（强制 SSL）</option>
+            </select>
+          </AdminField>
+        </div>
+
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            className="btn-primary btn-sm"
+            onClick={() => void provision()}
+            disabled={!canEdit || provisioning}
+          >
+            {provisioning ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+            初始化并启用
+          </button>
+          {!canEdit && <span className="text-[11.5px] text-slate-400">需要「系统设置」写权限</span>}
+          {provisionResult && (
+            <span className="text-[11px] text-emerald-700">
+              已完成：{provisionResult.database} / {provisionResult.schema}
+              {provisionResult.guard.violations.length > 0 && (
+                <span className="ml-1 text-amber-700">· runner 权限校验有告警</span>
+              )}
+            </span>
+          )}
+        </div>
+        {provisionResult && provisionResult.guard.violations.length > 0 && (
+          <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[11px] text-amber-700">
+            {provisionResult.guard.violations.map((v) => (
+              <li key={v}>{v}</li>
+            ))}
+          </ul>
+        )}
+      </div>
+
+      {/* 手动配置：已有库 / 托管 PG 不允许建库时用 */}
+      <div className="border-t border-slate-100 pt-2">
+        <h3 className="text-[12.5px] font-semibold text-slate-700">手动填写连接串</h3>
+        <p className="mt-0.5 text-[11.5px] text-slate-400">
+          适合数据库已由 DBA 建好，或托管 PG 不允许建库 / 建角色的场景。连接串里有密码，保存后只显示脱敏形态。
+        </p>
       </div>
 
       {/* 两个账号 */}
@@ -229,10 +421,20 @@ export function WorkspaceSettingsPanel({ canEdit }: { canEdit: boolean }) {
       </div>
 
       <p className="text-[11.5px] leading-relaxed text-slate-400">
-        还没有数据库？在服务器上执行 <code className="rounded bg-slate-100 px-1">npm run db:workspace</code> 会自动建库、
-        建这两个低权限账号并打印连接串。平台自身的配置库与结果库分开，互不影响。
+        「一键初始化」需要 PostgreSQL 管理账号；没有建库权限时，可以让 DBA 建好后在下面填连接串，
+        或在服务器上执行 <code className="rounded bg-slate-100 px-1">npm run db:workspace</code>。
+        平台自身的配置库与结果库分开，互不影响。
       </p>
     </section>
+  );
+}
+
+function AdminField({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <label className="block">
+      <span className="mb-0.5 block text-[11px] text-slate-500">{label}</span>
+      {children}
+    </label>
   );
 }
 
