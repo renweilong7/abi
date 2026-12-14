@@ -1,6 +1,6 @@
 import { NextRequest } from "next/server";
 import { db } from "@/server/db";
-import { semanticRelations, objects } from "@/server/db/schema";
+import { semanticRelations, objects, datasources } from "@/server/db/schema";
 import { loadColumnsOfObjects } from "@/server/fields/read";
 import { and, eq, or, inArray } from "drizzle-orm";
 import { requireUser, requirePermission, can } from "@/server/auth";
@@ -115,10 +115,25 @@ export async function GET(req: NextRequest) {
           .where(inArray(objects.id, ids))
       : [];
 
+    /**
+     * 每张表都要带上**它自己所属的数据源**。
+     *
+     * 关联关系自 `a2f6714` 起可以跨库（两端各记一个 datasourceId），
+     * 于是「对端表」不在当前页面这个库里 —— 端上的链接必须用对端的库 id 才能跳过去。
+     * 这里若不返回，前端只能拿到 `undefined`，拼出 `/metadata/undefined?table=...` 直接 404。
+     */
+    const dsIds = Array.from(new Set(objs.map((o) => o.datasourceId)));
+    const dsRows = dsIds.length
+      ? await db.select({ id: datasources.id, name: datasources.name }).from(datasources).where(inArray(datasources.id, dsIds))
+      : [];
+    const dsName = new Map(dsRows.map((d) => [d.id, d.name]));
+
     return Response.json({
       relations: rows.map(shape),
       tables: objs.map((o) => ({
         id: o.id,
+        datasourceId: o.datasourceId,
+        datasourceName: dsName.get(o.datasourceId) ?? "",
         name: o.name,
         displayName: o.displayName,
         schema: o.schemaName,

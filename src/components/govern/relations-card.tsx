@@ -35,7 +35,14 @@ import {
 /** 关联关系：左表=「多」端，右表=「一」端 */
 export type Relation = {
   id: string;
-  datasourceId: string;
+  /**
+   * 两端**各自**所属的数据源。
+   *
+   * 关联关系可以跨库（见 `semantic_relations` 的注释），所以「这条边属于哪个库」不再有单一答案：
+   * 跳转对端表时要用对端那一侧的 datasourceId，不能用当前页面的库。
+   */
+  leftDatasourceId: string;
+  rightDatasourceId: string;
   leftTableId: string;
   leftColumns: string[];
   rightTableId: string;
@@ -215,6 +222,8 @@ export function RelationsCard({
             const fromCol = formatCols(isLeft ? r.leftColumns : r.rightColumns);
             const toCol = formatCols(isLeft ? r.rightColumns : r.leftColumns);
             const card = CARDINALITY_LABEL[r.cardinality] ?? CARDINALITY_LABEL.many_to_one;
+            /** 对端在别的库里：链接会跳到另一个数据源的元数据页，标出来免得点过去莫名其妙 */
+            const crossDs = !!other && !!other.datasourceId && other.datasourceId !== datasourceId;
             return (
               <li key={r.id} className={cn("px-4 py-2.5", !r.enabled && "opacity-60")}>
                 <div className="flex items-start justify-between gap-2">
@@ -224,7 +233,7 @@ export function RelationsCard({
                       <ArrowRight className="h-3 w-3 shrink-0 text-slate-300" aria-hidden />
                       {other ? (
                         <Link
-                          href={`/metadata/${r.datasourceId}?table=${other.id}`}
+                          href={`/metadata/${other.datasourceId || (isLeft ? r.rightDatasourceId : r.leftDatasourceId)}?table=${other.id}`}
                           className="inline-flex items-center gap-1 font-medium text-slate-800 hover:text-brand-700"
                         >
                           {other.displayName && other.displayName !== other.name ? (
@@ -246,6 +255,11 @@ export function RelationsCard({
                         {isLeft ? card.label : card.reversed}
                       </span>
                       {r.joinType === "inner" && <span className="badge-slate">内连接</span>}
+                      {crossDs && (
+                        <span className="badge-slate" title={`对端表在数据源「${other.datasourceName}」`}>
+                          跨库 · {other.datasourceName || "其他数据源"}
+                        </span>
+                      )}
                       {r.source === "foreign_key" ? (
                         <span className="badge-blue" title={r.constraintName ? `源库外键 ${r.constraintName}` : "源库外键"}>
                           <KeyRound className="h-3 w-3" />
