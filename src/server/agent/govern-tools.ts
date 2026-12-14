@@ -22,6 +22,7 @@ import {
   columnToolInput,
   definitionToolInput,
   domainToolInput,
+  relationToolInput,
   requireToolAction,
   submitToolInput,
   tableToolInput,
@@ -29,6 +30,7 @@ import {
   type ColumnToolInput,
   type DefinitionToolInput,
   type DomainToolInput,
+  type RelationToolInput,
   type TableToolInput,
   type TagToolInput,
 } from "@/server/govern/tool-actions";
@@ -134,6 +136,10 @@ async function tagHandler(input: TagToolInput, ctx: ToolContext, api?: ProposalT
 
 async function definitionHandler(input: DefinitionToolInput, ctx: ToolContext, api?: ProposalToolApi) {
   return stage("definition", input as unknown as Record<string, unknown>, ctx, api);
+}
+
+async function relationHandler(input: RelationToolInput, ctx: ToolContext, api?: ProposalToolApi) {
+  return stage("relation", input as unknown as Record<string, unknown>, ctx, api);
 }
 
 type SubmitResult =
@@ -271,6 +277,17 @@ export const governDefinitionTool: GovernTool = {
   handler: definitionHandler as GovernTool["handler"],
 };
 
+export const governRelationTool: GovernTool = {
+  name: "govern_relation",
+  description:
+    `暂存关联关系变更：create / update / toggle / declare_lookup / revoke_lookup / delete。${stagedNote} ` +
+    "create 的 leftTableId/rightTableId 与列名必须来自 govern_inspect；多端在左、一端在右；" +
+    "跨库关联必须显式给 cardinality；declare_lookup 只允许 many_to_one / one_to_one；" +
+    "delete 仅管理员可用，confirm 必须与 inspect 返回的 edge 完全一致。",
+  input: relationToolInput,
+  handler: relationHandler as GovernTool["handler"],
+};
+
 export const governSubmitTool: GovernTool = {
   name: "govern_submit",
   description:
@@ -285,7 +302,7 @@ export const governSubmitTool: GovernTool = {
 export function availableGovernTools(ctx: ToolContext): GovernTool[] {
   const out: GovernTool[] = [];
   if (can(ctx.user, "catalog:write")) {
-    out.push(governDomainTool, governTableTool, governColumnTool, governTagTool);
+    out.push(governDomainTool, governTableTool, governColumnTool, governTagTool, governRelationTool);
   }
   if (can(ctx.user, "metric:write")) out.push(governDefinitionTool);
   if (out.length > 0) out.push(governSubmitTool);

@@ -35,6 +35,7 @@ const {
   governDefinitionTool,
   governDomainTool,
   governTableTool,
+  governRelationTool,
   governSubmitTool,
   governTagTool,
 } = await import("../src/server/agent/govern-tools");
@@ -68,6 +69,14 @@ const metricUser = {
   roleIds: [],
   permissions: ["metric:write", "catalog:read"],
 } as never;
+const catalogUser = {
+  id: "u_catalog",
+  email: "c@x",
+  name: "资产治理",
+  isAdmin: false,
+  roleIds: [],
+  permissions: ["catalog:write", "catalog:read"],
+} as never;
 
 await ensureSchema((sql) => client.execute(sql));
 await migrate();
@@ -99,6 +108,28 @@ for (const [id, name, type] of [
   ]);
   await ins("INSERT INTO native_fields (field_id,name) VALUES (?,?)", [fieldId, name]);
 }
+// 第二张表：给关联关系用
+await ins("INSERT INTO objects (id,datasource_id,schema_name,name,enabled,missing) VALUES (?,?,?,?,1,0)", [
+  "obj_2",
+  "ds_1",
+  "main",
+  "t_dim",
+]);
+for (const [id, name, type] of [
+  ["c_dim_id", "id", "string"],
+  ["c_dim_name", "name", "string"],
+  ["c_dim_status", "status", "string"],
+] as const) {
+  const fieldId = `fld_${id}`;
+  await ins("INSERT INTO fields (id,object_id,key,kind,data_type,position,enabled) VALUES (?,?,?,'native',?,0,1)", [
+    fieldId,
+    "obj_2",
+    name,
+    type,
+  ]);
+  await ins("INSERT INTO native_fields (field_id,name) VALUES (?,?)", [fieldId, name]);
+}
+
 await ins("INSERT INTO field_tags (id,key,name,description,enabled,sort_order,created_at) VALUES (?,?,?,?,1,0,0)", [
   "ftag_1",
   "tag:boundary",
@@ -384,6 +415,164 @@ await test("draft 视图返回本轮草稿（或明确说没有）", async () =>
   const r = (await governInspect({ view: "draft" } as never, ctx)) as { draft: unknown };
   // conv_1/turn_1 的草稿在前面已被丢弃；这里只验证视图可用、不抛错
   assert.ok("draft" in r);
+});
+
+/* ------------------------------------------------------------------ 4.6 关联关系（P1） */
+
+console.log("\n[P1 关联关系：create / update / toggle / lookup / delete]");
+
+const REL_EDGE = "t_fact.status → t_dim.status";
+
+await test("relation.create → apply → revert", async () => {
+  await governRelationTool.handler(
+    {
+      action: "create",
+      leftTableId: "obj_1",
+      leftColumns: ["status"],
+      rightTableId: "obj_2",
+      rightColumns: ["status"],
+      joinType: "left",
+      cardinality: "many_to_one",
+      conditions: [],
+      description: "测试关联",
+    },
+    ctx,
+    apiFor(),
+  );
+  const id = await submitDraftNow("建关联", "测试");
+  await applyProposal(id, admin);
+  const rows = await q<{ id: string; left_column: string; right_column: string; role: string }>(
+    "SELECT id, left_column, right_column, role FROM semantic_relations WHERE left_table_id='obj_1' AND right_table_id='obj_2'",
+  );
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].left_column, '["status"]');
+  assert.equal(rows[0].right_column, '["status"]');
+  assert.equal(rows[0].role, "join");
+  await revertProposal(id, admin);
+  assert.equal((await q("SELECT id FROM semantic_relations WHERE left_table_id='obj_1' AND right_table_id='obj_2'")).length, 0);
+});
+
+await test("relation.update：基数 / 说明 / 条件 → apply → revert", async () => {
+  await governRelationTool.handler(
+    { action: "create", leftTableId: "obj_1", leftColumns: ["status"], rightTableId: "obj_2", rightColumns: ["status"], cardinality: "many_to_one", description: "原说明" },
+    ctx,
+    apiFor(),
+  );
+  const createId = await submitDraftNow("建关联", "测试");
+  await applyProposal(createId, admin);
+  const [rel] = await q<{ id: string }>("SELECT id FROM semantic_relations WHERE left_table_id='obj_1' AND right_table_id='obj_2'");
+
+  await governRelationTool.handler(
+    {
+      action: "update",
+      relationId: rel.id,
+      cardinality: "one_to_one",
+      description: "新说明",
+      conditions: [{ side: "RIGHT", column: "name", op: "IS NOT NULL", values: [] }],
+    },
+    ctx,
+    apiFor(),
+  );
+  const updateId = await submitDraftNow("改关联", "测试");
+  await applyProposal(updateId, admin);
+  const [after] = await q<{ cardinality: string; description: string; conditions: string }>(
+    "SELECT cardinality, description, conditions FROM semantic_relations WHERE id=?",
+    [rel.id],
+  );
+  assert.equal(after.cardinality, "one_to_one");
+  assert.equal(after.description, "新说明");
+  assert.ok(after.conditions.includes("IS NOT NULL"));
+  await revertProposal(updateId, admin);
+  const [back] = await q<{ cardinality: string; description: string; conditions: string }>(
+    "SELECT cardinality, description, conditions FROM semantic_relations WHERE id=?",
+    [rel.id],
+  );
+  assert.equal(back.cardinality, "many_to_one");
+  assert.equal(back.description, "原说明");
+  assert.equal(back.conditions, "[]");
+});
+
+await test("relation.toggle → apply → revert", async () => {
+  const [rel] = await q<{ id: string }>("SELECT id FROM semantic_relations WHERE left_table_id='obj_1' AND right_table_id='obj_2'");
+  await governRelationTool.handler({ action: "toggle", relationId: rel.id, enabled: false }, ctx, apiFor());
+  const id = await submitDraftNow("停用关联", "测试");
+  await applyProposal(id, admin);
+  assert.equal((await q<{ enabled: number }>("SELECT enabled FROM semantic_relations WHERE id=?", [rel.id]))[0].enabled, 0);
+  await revertProposal(id, admin);
+  assert.equal((await q<{ enabled: number }>("SELECT enabled FROM semantic_relations WHERE id=?", [rel.id]))[0].enabled, 1);
+});
+
+await test("declare_lookup → apply → revoke → apply → revert", async () => {
+  const [rel] = await q<{ id: string }>("SELECT id FROM semantic_relations WHERE left_table_id='obj_1' AND right_table_id='obj_2'");
+  await governRelationTool.handler({ action: "declare_lookup", relationId: rel.id, displayColumns: ["name"] }, ctx, apiFor());
+  const declareId = await submitDraftNow("声明退化", "测试");
+  await applyProposal(declareId, admin);
+  const [lookup] = await q<{ role: string; display_columns: string }>("SELECT role, display_columns FROM semantic_relations WHERE id=?", [rel.id]);
+  assert.equal(lookup.role, "lookup");
+  assert.equal(lookup.display_columns, '["name"]');
+
+  await governRelationTool.handler({ action: "revoke_lookup", relationId: rel.id }, ctx, apiFor());
+  const revokeId = await submitDraftNow("撤销退化", "测试");
+  await applyProposal(revokeId, admin);
+  const [join] = await q<{ role: string; display_columns: string }>("SELECT role, display_columns FROM semantic_relations WHERE id=?", [rel.id]);
+  assert.equal(join.role, "join");
+  assert.equal(join.display_columns, "[]");
+  await revertProposal(revokeId, admin);
+  const [back] = await q<{ role: string; display_columns: string }>("SELECT role, display_columns FROM semantic_relations WHERE id=?", [rel.id]);
+  assert.equal(back.role, "lookup");
+  assert.equal(back.display_columns, '["name"]');
+});
+
+await test("relation.delete：管理员确认 edge，apply 后删除，revert 重建", async () => {
+  const [rel] = await q<{ id: string }>("SELECT id FROM semantic_relations WHERE left_table_id='obj_1' AND right_table_id='obj_2'");
+  await governRelationTool.handler({ action: "delete", relationId: rel.id, confirm: REL_EDGE }, ctx, apiFor());
+  const id = await submitDraftNow("删关联", "测试");
+  await applyProposal(id, admin);
+  assert.equal((await q("SELECT id FROM semantic_relations WHERE id=?", [rel.id])).length, 0);
+  await revertProposal(id, admin);
+  assert.equal((await q("SELECT id FROM semantic_relations WHERE left_table_id='obj_1' AND right_table_id='obj_2'")).length, 1);
+});
+
+await test("relationship.delete 外键关系：只停用并标记 dismissed，回滚恢复", async () => {
+  await ins(
+    "INSERT INTO semantic_relations (id,left_datasource_id,left_table_id,left_column,right_datasource_id,right_table_id,right_column,join_type,cardinality,enabled,source,constraint_name,conditions,role,display_columns,description,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,1,'foreign_key',?,'[]','join','[]','源库外键 fk_test','system',0,0)",
+    ["rel_fk", "ds_1", "obj_1", '["status"]', "ds_1", "obj_2", '["status"]', "left", "many_to_one", "fk_test"],
+  );
+  await governRelationTool.handler({ action: "delete", relationId: "rel_fk", confirm: REL_EDGE }, ctx, apiFor());
+  const id = await submitDraftNow("删外键关联", "测试");
+  await applyProposal(id, admin);
+  const [soft] = await q<{ enabled: number; description: string }>("SELECT enabled, description FROM semantic_relations WHERE id='rel_fk'");
+  assert.equal(soft.enabled, 0);
+  assert.equal(soft.description, "dismissed:fk_test");
+  await revertProposal(id, admin);
+  const [back] = await q<{ enabled: number; description: string }>("SELECT enabled, description FROM semantic_relations WHERE id='rel_fk'");
+  assert.equal(back.enabled, 1);
+  assert.equal(back.description, "源库外键 fk_test");
+  await ins("DELETE FROM semantic_relations WHERE id='rel_fk'");
+});
+
+await test("relation.delete：确认串不匹配 / 非管理员被拒绝", async () => {
+  const [rel] = await q<{ id: string }>("SELECT id FROM semantic_relations WHERE left_table_id='obj_1' AND right_table_id='obj_2'");
+  await assert.rejects(
+    () => governRelationTool.handler({ action: "delete", relationId: rel.id, confirm: "错" }, ctx, apiFor()),
+    /确认串不匹配/,
+  );
+  const catalogCtx = { ...(ctx as Record<string, unknown>), user: catalogUser } as never;
+  await assert.rejects(
+    () => governRelationTool.handler({ action: "delete", relationId: rel.id, confirm: REL_EDGE }, catalogCtx, apiFor()),
+    /管理员/,
+  );
+});
+
+await test("govern_inspect relations 视图返回 edge / ON", async () => {
+  const r = (await governInspect({ view: "relations", objectIds: ["obj_1"] } as never, ctx)) as {
+    relations: { edge: string; on: string; cardinality: string; role: string }[];
+  };
+  const hit = r.relations.find((x) => x.edge === REL_EDGE);
+  assert.ok(hit);
+  assert.ok(hit!.on.includes("t_fact.status = t_dim.status"));
+  assert.equal(hit!.cardinality, "many_to_one");
+  assert.equal(hit!.role, "lookup");
 });
 
 /* ------------------------------------------------------------------ 4.7 删除（P0.5） */

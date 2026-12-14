@@ -577,7 +577,7 @@ const FIELD_LABEL: Record<string, string> = {
   aliases: "别名",
   keywords: "关键词",
   certified: "认证",
-  enabled: "纳入问数",
+  enabled: "启用 / 纳入问数",
   timeDimension: "时间维度",
   domainId: "业务域",
   __delete: "删除",
@@ -595,6 +595,14 @@ const FIELD_LABEL: Record<string, string> = {
   owner: "维护人",
   inputs: "输入绑定",
   reviewNeeded: "待复核",
+  edge: "关联",
+  leftTableId: "左表（多端）",
+  rightTableId: "右表（一端）",
+  joinType: "连接方式",
+  cardinality: "基数",
+  conditions: "附加条件",
+  displayColumns: "自动带出列",
+  source: "来源",
 };
 
 /** 把字段值转成一句可读文本（布尔值翻成中文，避免出现 "true → false" 这种不人话的 diff） */

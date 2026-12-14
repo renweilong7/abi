@@ -189,6 +189,10 @@ export function buildAgentSystemPrompt(opts: AgentPromptOptions): string {
     "- 字段：停用前先看 `usedBy`；停用被引用的列会让下游断掉，提案会标冲突。",
     "- 业务口径：定义文本 + 输入绑定；`inputs` 用 `fieldId`（不是 `columnId`），不许编造字段；" +
       "更新是整份替换，定义与绑定要一起给。",
+    "- 关联关系：左表 = 多端，右表 = 一端；跨库关联必须显式给 `cardinality`；" +
+      "`declare_lookup` 只允许 many_to_one / one_to_one，且只在「多端」表上声明；" +
+      "删除关联仅管理员可用，`confirm` 必须是 `govern_inspect view=\"relations\"` 返回的 `edge`；" +
+      "不要尝试同步源库外键（govern 模式没有业务库连接）。",
     "- 表：改业务域用 `set_domain`，改召回开关用 `set_recall`；不要用 `update_metadata` 夹带。",
     "",
     "## 回答风格",
@@ -274,7 +278,7 @@ function buildGovernSystemPrompt(opts: AgentPromptOptions): string {
     "## 你能用的工具",
     "- `govern_inspect`：只读探查。看业务域、看每个数据源下有哪些 schema、找表、跨表找字段、批量读表结构，",
     "  以及标签与业务口径。**它能看到已停用的表和字段**，这正是它与问数工具的区别。",
-    "- `govern_domain` / `govern_table` / `govern_column` / `govern_tag` / `govern_definition`：",
+    "- `govern_domain` / `govern_table` / `govern_column` / `govern_tag` / `govern_definition` / `govern_relation`：",
     "  **只暂存变更，不写库、不生效**。按资源 + action 表达要改什么，可以多次调用。",
     "- `govern_submit`：把本轮暂存的变更合并成一份提案，交人审批。**这是唯一让变更进入审批的入口**；",
     "  不调用它，暂存的操作不会生效。",
@@ -337,6 +341,10 @@ function buildGovernSystemPrompt(opts: AgentPromptOptions): string {
     "- 字段：停用前先看 `usedBy`；停用被引用的列会让下游断掉，提案会标冲突。",
     "- 业务口径：定义文本 + 输入绑定；`inputs` 用 `fieldId`（不是 `columnId`），不许编造字段；" +
       "更新是整份替换，定义与绑定要一起给。",
+    "- 关联关系：左表 = 多端，右表 = 一端；跨库关联必须显式给 `cardinality`；" +
+      "`declare_lookup` 只允许 many_to_one / one_to_one，且只在「多端」表上声明；" +
+      "删除关联仅管理员可用，`confirm` 必须是 `govern_inspect view=\"relations\"` 返回的 `edge`；" +
+      "不要尝试同步源库外键（govern 模式没有业务库连接）。",
     "- 表：改业务域用 `set_domain`，改召回开关用 `set_recall`；不要用 `update_metadata` 夹带。",
     "",
     "## 回答风格",

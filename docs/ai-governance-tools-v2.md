@@ -1,6 +1,6 @@
 # AI 治理工具 v2：资源级工具 + 统一提案管道（P0 设计稿）
 
-> 状态：**P0 + P0.5 已实施（2026-12-14）**。实施记录与差异见 §21。
+> 状态：**P0 + P0.5 + P1a（关联关系）已实施（2026-12-14）**。实施记录与差异见 §21。
 > 关联文档：[ai-governance-design.md](ai-governance-design.md)（V1 提案机制）、[overview.md](overview.md)（功能地图）。
 > 本文只覆盖 **P0**：业务域、表级配置、字段配置、标签、业务口径。
 
@@ -85,6 +85,7 @@
 | `govern_column` | 字段配置 | `update` / `update_assets` / `set_tags` | `catalog:write` | 中 |
 | `govern_tag` | 标签 | `create` / `update` / `delete` | `catalog:write`（delete 需管理员） | 中 / 高 |
 | `govern_definition` | 业务口径 | `create` / `update` / `set_status` / `delete` | `metric:write`（delete 需管理员） | 中 / 高 |
+| `govern_relation` | 关联关系 | `create` / `update` / `toggle` / `declare_lookup` / `revoke_lookup` / `delete` | `catalog:write`（delete 需管理员） | 高 |
 | `govern_submit` | 提交提案 | 冻结草稿、等待审批 | 任一写权限 | — |
 
 > `domain.delete` / `tag.delete` / `definition.delete` 已按 P0.5 接入：仅管理员可暂存 / 审批，
@@ -208,6 +209,12 @@ export type GovernActionDef<I> = {
 | `definition.update` | `definitionId` + 完整草稿 | `metric:write` | 中 | 全量替换，避免半更新 |
 | `definition.set_status` | `definitionId` / `enabled?` / `status?` / `reviewNeeded?` | `metric:write` | 低 | 状态流转与复核 |
 | `definition.delete` | `definitionId` / `confirm` | `metric:write` + 管理员 | 高 | 定义与输入绑定一并删除 |
+| `relation.create` | 两端表 / 列 / 基数 / 条件 | `catalog:write` | 高 | 跨库必须显式基数 |
+| `relation.update` | `relationId` + 连接方式 / 基数 / 条件 / 说明 | `catalog:write` | 高 | 外键同步关系不可编辑 |
+| `relation.toggle` | `relationId` / `enabled` | `catalog:write` | 中 | 启停 |
+| `relation.declare_lookup` | `relationId` / `displayColumns` | `catalog:write` | 高 | 仅多→一 / 一对一 |
+| `relation.revoke_lookup` | `relationId` | `catalog:write` | 中 | 保留关联本身 |
+| `relation.delete` | `relationId` / `confirm` | `catalog:write` + 管理员 | 高 | 外键关系只停用并 dismissed |
 
 ### 5.3 注册表与工具的关系
 
@@ -904,7 +911,8 @@ applyDefinition(prepared, actor, meta?, handle?): Promise<string>
 
 | 阶段 | 内容 | 前置 |
 | --- | --- | --- |
-| P1 | 关联关系、表级默认筛选、业务粒度 | 提案卡支持 `ON` 子句 / 生成 SQL 预览；冲突扫描扩展 |
+| P1a ✅ | 关联关系 | 已实施：`govern_relation` + `actions/relation.ts` + `relation-write.ts`；预览 ON / 基数；`__document` / `__deleted` 快照 |
+| P1b | 表级默认筛选、业务粒度 | 提案卡支持生成 SQL 预览；冲突扫描扩展 |
 | P2 | 数据源元信息、测试连接、扫描 | 凭据不进模型；扫描改后台任务；删除保持人工 |
 | P0.5 ✅ | 域 / 标签 / 口径删除 | 影响面预览、管理员二次确认、`__deleted` 快照 |
 | 不做 | 权限 / 授权 / 数据范围、凭据读取、原始 SQL | 越权或不可逆 |
@@ -979,3 +987,16 @@ npm run build       # 通过
 - `confirm` 必须与名称完全一致（模型必须先用 `govern_inspect` 读到真实名称）。
 - 提案卡展示影响面（表 / 字段 / 绑定数量与前 20 个对象）。
 - 回滚冲突：同 key 已被重建、删除后表被归到别的域 / 数据源默认域被改、或标签删除后字段 tags 又被改过，拒绝覆盖并列出冲突项。
+
+
+### 21.5 P1a 关联关系补充（2026-12-14）
+
+| 能力 | 实现 |
+| --- | --- |
+| 关系写服务 | `server/govern/relation-write.ts`：校验、创建、更新、启停、lookup、删除、文档恢复 |
+| 执行层 action | `server/govern/actions/relation.ts`：expand / apply / revert / readSnapshot |
+| 工具 | `govern_relation`：create / update / toggle / declare_lookup / revoke_lookup / delete |
+| 读侧 | `govern_inspect` 新增 `relations` 视图（按 objectIds / datasource 过滤，返回 edge 与 ON） |
+| 预览 | 提案卡展示 edge、JOIN 方式、基数、附加条件、lookup 带出列与 ON 子句 |
+| 删除 | 人工关系硬删除；外键同步关系只停用并标记 `dismissed:`；仅管理员，confirm 必须等于 edge；回滚按 `__deleted` 重建/恢复 |
+| 边界 | `sync_fk` 仍只由扫描/页面触发：它要连源库，治理模式没有业务库连接，不暴露给模型 |

@@ -9,6 +9,7 @@ import type { FieldRow, TableRow } from "@/server/govern/catalog-write";
 import type { DomainRow } from "@/server/govern/domains";
 import type { TagRow } from "@/server/govern/tags";
 import type { DefinitionDocument } from "@/server/govern/business-definitions";
+import type { RelationDocument } from "@/server/govern/relation-write";
 import type {
   PatchValue,
   ProposalItem,
@@ -26,6 +27,7 @@ export type ApplyContext = {
   tags: Map<string, TagRow>;
   tagCount: number;
   definitions: Map<string, DefinitionDocument>;
+  relations: Map<string, RelationDocument>;
   columnNames: Map<string, Set<string>>;
 };
 

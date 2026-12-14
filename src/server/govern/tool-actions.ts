@@ -11,6 +11,7 @@
 import { z } from "zod";
 import type { Permission } from "@/server/validation";
 import { MAX_BATCH_SIZE, definitionDraftSchema, type RawProposalOp } from "./proposal-types";
+import { CONDITION_OPS } from "./relation-conditions";
 
 /* ------------------------------------------------------------------ 表 / 字段补丁 */
 
@@ -164,6 +165,54 @@ export const definitionToolInput = z.discriminatedUnion("action", [
   }),
 ]);
 
+const relationConditionSchema = z.object({
+  side: z.enum(["LEFT", "RIGHT"]).describe("LEFT = 多端（左表），RIGHT = 一端（右表）"),
+  column: z.string().min(1).describe("该端的字段名"),
+  op: z.enum(CONDITION_OPS),
+  values: z.array(z.string()).max(50).default([]).describe("IS NULL / IS NOT NULL 为空；IN / NOT IN 多个；BETWEEN 不支持"),
+});
+
+export const relationToolInput = z.discriminatedUnion("action", [
+  z.object({
+    action: z.literal("create"),
+    leftTableId: z.string().min(1).describe("多端表 objectId"),
+    leftColumns: z.array(z.string().min(1)).min(1).max(10),
+    rightTableId: z.string().min(1).describe("一端表 objectId"),
+    rightColumns: z.array(z.string().min(1)).min(1).max(10),
+    joinType: z.enum(["left", "inner"]).default("left"),
+    cardinality: z.enum(["many_to_one", "one_to_one", "one_to_many", "many_to_many"]).optional(),
+    conditions: z.array(relationConditionSchema).max(20).default([]),
+    description: z.string().max(500).default(""),
+  }),
+  z.object({
+    action: z.literal("update"),
+    relationId: z.string().min(1),
+    joinType: z.enum(["left", "inner"]).optional(),
+    cardinality: z.enum(["many_to_one", "one_to_one", "one_to_many", "many_to_many"]).optional(),
+    conditions: z.array(relationConditionSchema).max(20).optional(),
+    description: z.string().max(500).optional(),
+  }),
+  z.object({
+    action: z.literal("toggle"),
+    relationId: z.string().min(1),
+    enabled: z.boolean(),
+  }),
+  z.object({
+    action: z.literal("declare_lookup"),
+    relationId: z.string().min(1),
+    displayColumns: z.array(z.string().min(1)).min(1).max(20).describe("右表（一端）要自动带出的展示列"),
+  }),
+  z.object({
+    action: z.literal("revoke_lookup"),
+    relationId: z.string().min(1),
+  }),
+  z.object({
+    action: z.literal("delete"),
+    relationId: z.string().min(1),
+    confirm: z.string().min(1).describe("确认串：必须与 govern_inspect 返回的 edge 完全一致"),
+  }),
+]);
+
 export const submitToolInput = z.object({
   title: z.string().min(1).max(80),
   summary: z.string().min(1).max(500),
@@ -174,6 +223,7 @@ export type TableToolInput = z.infer<typeof tableToolInput>;
 export type ColumnToolInput = z.infer<typeof columnToolInput>;
 export type TagToolInput = z.infer<typeof tagToolInput>;
 export type DefinitionToolInput = z.infer<typeof definitionToolInput>;
+export type RelationToolInput = z.infer<typeof relationToolInput>;
 
 /* ------------------------------------------------------------------ 动作定义 */
 
@@ -342,6 +392,79 @@ export const TOOL_ACTIONS: Record<string, ToolActionDef> = {
     risk: "high",
     adminOnly: true,
     build: (i) => ({ op: "tag.delete", tagId: i.tagId as string, confirm: i.confirm as string }),
+  },
+
+  "relation.create": {
+    id: "relation.create",
+    permission: "catalog:write",
+    risk: "high",
+    build: (i) => ({
+      op: "relation.create",
+      leftTableId: i.leftTableId as string,
+      leftColumns: i.leftColumns as string[],
+      rightTableId: i.rightTableId as string,
+      rightColumns: i.rightColumns as string[],
+      joinType: (i.joinType as "left" | "inner") ?? "left",
+      ...(i.cardinality ? { cardinality: i.cardinality as "many_to_one" | "one_to_one" | "one_to_many" | "many_to_many" } : {}),
+      conditions: ((i.conditions as { side: "LEFT" | "RIGHT"; column: string; op: string; values: string[] }[] | undefined) ?? []).map((c) => ({
+        side: c.side,
+        column: c.column,
+        op: c.op as never,
+        values: c.values,
+      })),
+      description: (i.description as string) ?? "",
+    }),
+  },
+  "relation.update": {
+    id: "relation.update",
+    permission: "catalog:write",
+    risk: "high",
+    build: (i) => ({
+      op: "relation.update",
+      relationId: i.relationId as string,
+      ...(i.joinType !== undefined ? { joinType: i.joinType as "left" | "inner" } : {}),
+      ...(i.cardinality !== undefined ? { cardinality: i.cardinality as "many_to_one" | "one_to_one" | "one_to_many" | "many_to_many" } : {}),
+      ...(i.conditions !== undefined
+        ? {
+            conditions: ((i.conditions as { side: "LEFT" | "RIGHT"; column: string; op: string; values: string[] }[] | undefined) ?? []).map((c) => ({
+              side: c.side,
+              column: c.column,
+              op: c.op as never,
+              values: c.values,
+            })),
+          }
+        : {}),
+      ...(i.description !== undefined ? { description: i.description as string } : {}),
+    }),
+  },
+  "relation.toggle": {
+    id: "relation.toggle",
+    permission: "catalog:write",
+    risk: "medium",
+    build: (i) => ({ op: "relation.toggle", relationId: i.relationId as string, enabled: i.enabled as boolean }),
+  },
+  "relation.declare_lookup": {
+    id: "relation.declare_lookup",
+    permission: "catalog:write",
+    risk: "high",
+    build: (i) => ({
+      op: "relation.declare_lookup",
+      relationId: i.relationId as string,
+      displayColumns: i.displayColumns as string[],
+    }),
+  },
+  "relation.revoke_lookup": {
+    id: "relation.revoke_lookup",
+    permission: "catalog:write",
+    risk: "medium",
+    build: (i) => ({ op: "relation.revoke_lookup", relationId: i.relationId as string }),
+  },
+  "relation.delete": {
+    id: "relation.delete",
+    permission: "catalog:write",
+    risk: "high",
+    adminOnly: true,
+    build: (i) => ({ op: "relation.delete", relationId: i.relationId as string, confirm: i.confirm as string }),
   },
 
   "definition.create": {

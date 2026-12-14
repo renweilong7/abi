@@ -14,6 +14,7 @@
  * 就很容易在某个地方偷偷把语法糖直接落库，于是 apply 时才发现展开规则与预览时不一致。
  */
 import { z } from "zod";
+import { CONDITION_OPS } from "./relation-conditions";
 
 /* ------------------------------------------------------------------ 批量上限 */
 
@@ -209,6 +210,66 @@ export const proposalOpSchema = z.discriminatedUnion("op", [
     definitionId: z.string().min(1),
     confirm: z.string().min(1).describe("确认串：必须与业务口径名称完全一致"),
   }),
+
+  /* ---------------------------------------------------------------- 关联关系 */
+  z.object({
+    op: z.literal("relation.create"),
+    leftTableId: z.string().min(1),
+    leftColumns: z.array(z.string().min(1)).min(1).max(10),
+    rightTableId: z.string().min(1),
+    rightColumns: z.array(z.string().min(1)).min(1).max(10),
+    joinType: z.enum(["left", "inner"]).default("left"),
+    cardinality: z.enum(["many_to_one", "one_to_one", "one_to_many", "many_to_many"]).optional(),
+    conditions: z
+      .array(
+        z.object({
+          side: z.enum(["LEFT", "RIGHT"]),
+          column: z.string().min(1),
+          op: z.enum(CONDITION_OPS),
+          values: z.array(z.string()).default([]),
+        }),
+      )
+      .max(20)
+      .default([]),
+    description: z.string().max(500).default(""),
+  }),
+  z.object({
+    op: z.literal("relation.update"),
+    relationId: z.string().min(1),
+    joinType: z.enum(["left", "inner"]).optional(),
+    cardinality: z.enum(["many_to_one", "one_to_one", "one_to_many", "many_to_many"]).optional(),
+    conditions: z
+      .array(
+        z.object({
+          side: z.enum(["LEFT", "RIGHT"]),
+          column: z.string().min(1),
+          op: z.enum(CONDITION_OPS),
+          values: z.array(z.string()).default([]),
+        }),
+      )
+      .max(20)
+      .optional(),
+    description: z.string().max(500).optional(),
+  }),
+  z.object({
+    op: z.literal("relation.toggle"),
+    relationId: z.string().min(1),
+    enabled: z.boolean(),
+  }),
+  z.object({
+    op: z.literal("relation.declare_lookup"),
+    relationId: z.string().min(1),
+    displayColumns: z.array(z.string().min(1)).min(1).max(20),
+  }),
+  z.object({
+    op: z.literal("relation.revoke_lookup"),
+    relationId: z.string().min(1),
+  }),
+  z.object({
+    op: z.literal("relation.delete"),
+    relationId: z.string().min(1),
+    confirm: z.string().min(1).describe("确认串：必须与 inspect 返回的 edge 完全一致"),
+  }),
 ]);
 
 export type RawProposalOp = z.infer<typeof proposalOpSchema>;
@@ -254,7 +315,7 @@ export type ProposalItem = {
   datasourceName?: string;
   columnName?: string;
   /** 通用实体标识：新资源（标签 / 口径）用它，旧卡片可忽略 */
-  entityType?: "domain" | "table" | "column" | "tag" | "definition";
+  entityType?: "domain" | "table" | "column" | "tag" | "definition" | "relation";
   entityId?: string;
   /** 展示用的短标签（优先于 tableName 渲染） */
   label?: string;
@@ -289,7 +350,7 @@ export type ProposalOp = {
    */
   target?: {
     targetId: string;
-    entityType?: "domain" | "datasource" | "tag" | "definition" | "table";
+    entityType?: "domain" | "datasource" | "tag" | "definition" | "table" | "relation";
     label?: string;
     before: Record<string, PatchValue>;
     after: Record<string, PatchValue>;
@@ -363,7 +424,7 @@ export type ProposalUserEdits = {
  * 也一起回滚掉。
  */
 export type ProposalSnapshot = {
-  entityType: "domain" | "object" | "field" | "datasource" | "tag" | "definition";
+  entityType: "domain" | "object" | "field" | "datasource" | "tag" | "definition" | "relation";
   entityId: string;
   /** 列名（库里的 snake_case），一条快照只记一列 */
   column: string;

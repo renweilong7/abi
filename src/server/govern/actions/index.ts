@@ -10,6 +10,7 @@ import { tableExpanders, tableItemAppliers, tableReverts, tableReaders } from ".
 import { columnExpanders, columnItemAppliers, columnReverts, columnReaders } from "./column";
 import { tagExpanders, tagTargetAppliers, tagReverts, tagReaders } from "./tag";
 import { definitionExpanders, definitionTargetAppliers, definitionReverts, definitionReaders } from "./definition";
+import { relationExpanders, relationTargetAppliers, relationReverts, relationReaders } from "./relation";
 
 const expanders = new Map<string, ExpandFn>();
 const targetAppliers = new Map<string, ApplyTargetFn>();
@@ -61,6 +62,12 @@ register({
   targetAppliers: definitionTargetAppliers,
   reverts: definitionReverts,
   readers: definitionReaders,
+});
+register({
+  expanders: relationExpanders,
+  targetAppliers: relationTargetAppliers,
+  reverts: relationReverts,
+  readers: relationReaders,
 });
 
 /** 返回 undefined：这个 op 还没迁到注册表（调用方走旧 switch） */

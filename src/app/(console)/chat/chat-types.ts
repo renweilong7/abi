@@ -406,6 +406,7 @@ export const TOOL_LABEL: Record<string, string> = {
   govern_column: "暂存字段配置",
   govern_tag: "暂存标签变更",
   govern_definition: "暂存业务口径",
+  govern_relation: "暂存关联关系",
   govern_submit: "提交治理提案",
   propose_governance: "生成治理提案（旧）",
 };

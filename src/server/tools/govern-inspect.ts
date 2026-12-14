@@ -18,7 +18,7 @@
  */
 import { z } from "zod";
 import { db } from "@/server/db";
-import { datasources, fields, nativeFields, objects } from "@/server/db/schema";
+import { datasources, fields, nativeFields, objects, semanticRelations } from "@/server/db/schema";
 import { and, eq, inArray, like, or } from "drizzle-orm";
 import { parseJson } from "@/lib/utils";
 import { can } from "@/server/auth";
@@ -28,11 +28,13 @@ import { domainByObject, loadFieldTags } from "@/server/govern/field-assets";
 import { loadDomainOverview } from "@/server/govern/domains";
 import { loadAllDefinitions, loadDefinition } from "@/server/govern/business-definitions";
 import { getDraftRowOfTurn, getProposalView } from "@/server/govern/proposals";
+import { loadRelationDocument, loadRelationDocuments, relationEdgeLabel } from "@/server/govern/relation-write";
+import { onCondition } from "@/server/govern/relation-conditions";
 import { ToolError, type ToolContext } from "./context";
 
 export const governInspectInput = z.object({
   view: z
-    .enum(["domains", "tables", "columns", "table_sample_meta", "tags", "definitions", "draft"])
+    .enum(["domains", "tables", "columns", "table_sample_meta", "tags", "definitions", "relations", "draft"])
     .describe(
       "domains=业务域全景 + 每个数据源下有哪些 schema（**定位范围歧义时先调它**）；" +
         "tables=按数据源/schema/域/表名找表（含已移出召回的）；" +
@@ -40,6 +42,7 @@ export const governInspectInput = z.object({
         "table_sample_meta=批量读表名+注释+重要列，用于归纳业务域边界；" +
         "tags=标签词表 + 使用数；" +
         "definitions=业务口径列表（传 definitionId 可读单条全文与绑定）；" +
+        "relations=关联关系（可按 objectIds 或 datasource 过滤，传 relationId 读单条）；" +
         "draft=本轮已暂存的变更与预览",
     ),
   datasource: z
@@ -58,6 +61,7 @@ export const governInspectInput = z.object({
     .describe("字段名精确匹配（大小写不敏感），如 [\"create_user\",\"create_time\"]"),
   columnEnabled: z.boolean().optional().describe("按字段启用状态过滤；**省略 = 不过滤**（默认能查到已停用列）"),
   definitionId: z.string().optional().describe("definitions 视图：传了就返回这一条的全文与全部输入绑定"),
+  relationId: z.string().optional().describe("relations 视图：传了就返回这一条关联的完整信息"),
   offset: z.number().int().min(0).optional().describe("分页偏移，默认 0"),
   limit: z.number().int().min(1).max(200).optional().describe("返回条数上限，默认 50，最大 200（table_sample_meta 最多 40）"),
 });
@@ -141,6 +145,8 @@ export async function governInspect(input: GovernInspectInput, ctx: ToolContext)
       return inspectTags(input);
     case "definitions":
       return inspectDefinitions(input);
+    case "relations":
+      return inspectRelations(input);
     case "draft":
       return inspectDraft(ctx);
   }
@@ -457,6 +463,67 @@ function importance(c: { isPk: number; semanticType: string; dataType: string })
   return 4;
 }
 
+/* ------------------------------------------------------------------ view: relations */
+
+async function inspectRelations(input: GovernInspectInput) {
+  const names = async (ids: string[]) => {
+    const uniq = [...new Set(ids.filter(Boolean))];
+    const rows = uniq.length ? await db.select({ id: objects.id, name: objects.name }).from(objects).where(inArray(objects.id, uniq)) : [];
+    return new Map(rows.map((r) => [r.id, r.name]));
+  };
+
+  const shape = (doc: Awaited<ReturnType<typeof loadRelationDocument>>, tableNames: Map<string, string>) => {
+    if (!doc) return null;
+    const leftName = tableNames.get(doc.leftTableId) ?? doc.leftTableId;
+    const rightName = tableNames.get(doc.rightTableId) ?? doc.rightTableId;
+    return {
+      id: doc.id,
+      edge: relationEdgeLabel(doc, leftName, rightName),
+      left: { tableId: doc.leftTableId, tableName: leftName, columns: doc.leftColumns },
+      right: { tableId: doc.rightTableId, tableName: rightName, columns: doc.rightColumns },
+      joinType: doc.joinType,
+      cardinality: doc.cardinality,
+      enabled: doc.enabled,
+      source: doc.source,
+      role: doc.role,
+      displayColumns: doc.displayColumns,
+      conditions: doc.conditions,
+      on: onCondition(leftName, doc.leftColumns, rightName, doc.rightColumns, doc.conditions, false),
+      description: doc.description,
+    };
+  };
+
+  if (input.relationId) {
+    const doc = await loadRelationDocument(input.relationId);
+    if (!doc) throw new ToolError(`关联关系不存在：${input.relationId}`, "not_found");
+    const tableNames = await names([doc.leftTableId, doc.rightTableId]);
+    return { relation: shape(doc, tableNames) };
+  }
+
+  const ds = input.datasource ? await resolveDatasource(input.datasource) : null;
+  if (input.datasource && !ds) throw new ToolError(`数据源不存在：${input.datasource}`, "not_found");
+
+  const tableIds = input.objectIds?.length ? input.objectIds : null;
+  const clauses = [];
+  if (tableIds) {
+    clauses.push(or(inArray(semanticRelations.leftTableId, tableIds), inArray(semanticRelations.rightTableId, tableIds))!);
+  }
+  if (ds) {
+    clauses.push(or(eq(semanticRelations.leftDatasourceId, ds.id), eq(semanticRelations.rightDatasourceId, ds.id))!);
+  }
+  const rows = await db
+    .select()
+    .from(semanticRelations)
+    .where(clauses.length ? and(...clauses) : undefined)
+    .limit(input.limit ?? 50);
+  const docs = await loadRelationDocuments(rows.map((r) => r.id));
+  const tableNames = await names(rows.flatMap((r) => [r.leftTableId, r.rightTableId]));
+  return {
+    total: rows.length,
+    relations: rows.map((r) => shape(docs.get(r.id) ?? null, tableNames)).filter(Boolean),
+  };
+}
+
 /* ------------------------------------------------------------------ view: tags / definitions / draft */
 
 /** 标签词表 + 使用数：改标签前先看影响面 */
@@ -572,6 +639,7 @@ export const governInspectToolDescription =
   "view 怎么选：「帮我完善某个业务域」→ 先 domains 再 table_sample_meta；" +
   "「把某库某些字段取消召回」→ 先 domains 确认范围，再 columns（传 columnNames）；" +
   "改标签 → tags；改业务口径 → definitions（传 definitionId 读全文与绑定）；" +
+  "改关联关系 → relations（按 objectIds 过滤，返回 edge / ON / 基数，delete 的 confirm 就是 edge）；" +
   "提交前自检 → draft。" +
   "需要表的 objectId / 列的 columnId 来做提案时，都用本工具取，**不要自己拼 id**；" +
   "业务口径的输入绑定要用 columns 视图里的 **fieldId**（完整 id），不是 columnId。" +

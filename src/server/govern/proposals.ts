@@ -28,8 +28,9 @@ import {
   fieldTags,
   governanceProposals,
   objects,
+  semanticRelations,
 } from "@/server/db/schema";
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, inArray, or } from "drizzle-orm";
 import { newId, nowSeconds, parseJson } from "@/lib/utils";
 import type { SessionUser } from "@/server/auth";
 import { can } from "@/server/auth";
@@ -60,6 +61,8 @@ import { loadColumnsOfObjects } from "@/server/fields/read";
 import { fieldIdOfColumn } from "@/server/fields/sync";
 import { loadTagUsage } from "./tags";
 import { loadDefinitionDocument, type DefinitionDocument } from "./business-definitions";
+import { loadRelationDocument, loadRelationDocuments, type RelationDocument } from "./relation-write";
+import { parseCols, sameEdge } from "./relation-cols";
 
 /* ------------------------------------------------------------------ 读 */
 
@@ -154,7 +157,7 @@ function hasAll(user: SessionUser, perms: Permission[]): boolean {
 }
 
 /** 删除类操作：只能管理员审批 / 提交 */
-const DESTRUCTIVE_OPS = new Set(["domain.delete", "tag.delete", "definition.delete"]);
+const DESTRUCTIVE_OPS = new Set(["domain.delete", "tag.delete", "definition.delete", "relation.delete"]);
 
 function hasDestructive(operations: ProposalOp[]): boolean {
   return operations.some((op) => DESTRUCTIVE_OPS.has(op.actionId ?? op.op));
@@ -634,6 +637,7 @@ async function collectApplyContext(
   const datasourceIds: string[] = [];
   const tagIds: string[] = [];
   const definitionIds: string[] = [];
+  const relationIds: string[] = [];
 
   for (const op of operations) {
     if (op.items.length === 0) {
@@ -644,6 +648,15 @@ async function collectApplyContext(
       if (op.op === "tag.update" || op.op === "tag.delete") tagIds.push(op.target!.targetId);
       if (op.op === "definition.update" || op.op === "definition.set_status" || op.op === "definition.delete") {
         definitionIds.push(op.target!.targetId);
+      }
+      if (
+        op.op === "relation.update" ||
+        op.op === "relation.toggle" ||
+        op.op === "relation.declare_lookup" ||
+        op.op === "relation.revoke_lookup" ||
+        op.op === "relation.delete"
+      ) {
+        relationIds.push(op.target!.targetId);
       }
       continue;
     }
@@ -681,6 +694,9 @@ async function collectApplyContext(
     definitionMap.set(id, doc);
   }
 
+  const relationMap = await loadRelationDocuments(relationIds);
+  for (const id of relationIds) if (!relationMap.has(id)) throw new GovernError(404, `关联关系已不存在：${id}`);
+
   /** 每张表有哪些列（timeDimension 校验用；一次取全，事务内不再读） */
   const columnNames = new Map<string, Set<string>>();
   const tablesNeedingColumns = operations
@@ -693,7 +709,17 @@ async function collectApplyContext(
     }
   }
   void overrides;
-  return { tables, fields: fieldRows, domains, datasources: dsMap, tags: tagMap, tagCount, definitions: definitionMap, columnNames };
+  return {
+    tables,
+    fields: fieldRows,
+    domains,
+    datasources: dsMap,
+    tags: tagMap,
+    tagCount,
+    definitions: definitionMap,
+    relations: relationMap,
+    columnNames,
+  };
 }
 
 /** 域级 / 数据源级操作（一行即全部，无明细）。只写不读（行已由 `collectApplyContext` 读好）。 */
@@ -879,6 +905,39 @@ async function collectRevertContext(snapshots: ProposalSnapshot[]): Promise<Reve
       const doc = JSON.parse(String(s.before ?? "{}")) as { key: string };
       const [dup] = await db.select({ id: businessDefinitions.id }).from(businessDefinitions).where(eq(businessDefinitions.key, doc.key)).limit(1);
       if (dup) throw new RevertConflictError([{ item: `definition:${doc.key}`, expected: null, current: "已存在同 key 的业务口径" }]);
+    }
+    if (s.entityType === "relation") {
+      const payload = JSON.parse(String(s.before ?? "{}")) as { doc: RelationDocument; soft: boolean };
+      if (payload.soft) {
+        const cur = await loadRelationDocument(payload.doc.id);
+        if (!cur) {
+          throw new RevertConflictError([{ item: `relation:${payload.doc.id}`, expected: "存在", current: "已被物理删除" }]);
+        }
+      } else {
+        const siblings = await db
+          .select()
+          .from(semanticRelations)
+          .where(
+            or(
+              and(eq(semanticRelations.leftTableId, payload.doc.leftTableId), eq(semanticRelations.rightTableId, payload.doc.rightTableId)),
+              and(eq(semanticRelations.leftTableId, payload.doc.rightTableId), eq(semanticRelations.rightTableId, payload.doc.leftTableId)),
+            ),
+          );
+        const dup = siblings.find((r) =>
+          sameEdge(
+            {
+              leftTableId: payload.doc.leftTableId,
+              leftCols: payload.doc.leftColumns,
+              rightTableId: payload.doc.rightTableId,
+              rightCols: payload.doc.rightColumns,
+            },
+            { leftTableId: r.leftTableId, leftCols: parseCols(r.leftColumn), rightTableId: r.rightTableId, rightCols: parseCols(r.rightColumn) },
+          ),
+        );
+        if (dup) {
+          throw new RevertConflictError([{ item: `relation:${payload.doc.id}`, expected: null, current: "已存在同边关联" }]);
+        }
+      }
     }
   }
   for (const s of snapshots) {
