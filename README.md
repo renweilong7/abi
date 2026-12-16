@@ -120,24 +120,24 @@ ABI 把「数据治理」和「智能问数」做成一个闭环。
 
 ## 界面预览
 
-问数过程：模型自主决定调哪些工具、按什么顺序调，每一步实时可见；结论卡片给出用了哪张表、哪个口径。
+导出：回答下方直接给下载卡，附行数口径与截断提示：
 
-![智能问数 · 会话与轨迹](docs/images/02-chat.png)
+![导出交付卡](docs/images/04-export.png)
 
 治理配置：关联关系、外键同步、业务粒度都在元数据配置里完成，成为问数时的上下文。
 
 ![数据治理 · 元数据配置](docs/images/05-governance.png)
 
 <details>
-<summary>更多：ask_user 追问、导出交付</summary>
+<summary>更多：ask_user 追问、问数过程</summary>
 
 当需求有歧义或口径有多种合理做法时，Agent 会停下来问，而不是自作主张：
 
 ![ask_user 追问](docs/images/03-ask.png)
 
-导出：回答下方直接给下载卡，附行数口径与截断提示：
+问数过程：模型自主决定调哪些工具、按什么顺序调，每一步实时可见；结论卡片给出用了哪张表、哪个口径。
 
-![导出交付卡](docs/images/04-export.png)
+![智能问数 · 会话与轨迹](docs/images/02-chat.png)
 
 </details>
 
