@@ -124,14 +124,4 @@ npm run test:agent   # 端到端 Agent 测试（需要可用的大模型）
 
 > 单元测试脚本数量以 `package.json` 的 `test` 字段为准（`scripts/test-*.ts`，其中 `test-agent-e2e.ts` 不在 `npm test` 里）。
 
-除单元测试外，`db/ecom/` 有一套**独立于平台测试库**的电商场景评测集（16 张表 + 视图 / 物化视图，含口径陷阱、扇出、脏数据、权限矩阵），用真实工具链路跑 L1 工具契约 / L2 充分性 / L3 端到端：
-
-```bash
-bash db/ecom/reset.sh              # 建被测业务库（PG）
-ABI_EVAL_SCHEMA=eval_ecom npx tsx db/ecom/eval/setup.ts  # 建评测专用平台 schema（PostgreSQL）
-npx tsx db/ecom/eval/run.ts        # L1 + L2，不需要模型
-```
-
-结果与「发现的问题」记录在 [`db/ecom/eval/README.md`](../db/ecom/eval/README.md) §三。
-
 ---

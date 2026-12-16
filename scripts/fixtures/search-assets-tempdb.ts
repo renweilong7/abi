@@ -1,10 +1,8 @@
 /**
  * search_assets 检索夹具（临时 SQLite 库）
  *
- * 为什么需要它：真实平台库的数据里**一条业务口径都没有**，
- * docs/business-definitions-design.md §3 的「口径自有分数 / 输入绑定 / 按输入表判定域 /
- * datasourceIds 硬过滤 / 越权整条不下发」整条路径无从验证。
- * 而 `db/ecom/eval` 需要 PG 业务库，链路太重。
+ * 为什么需要它：验证业务口径的检索、输入绑定、域过滤、datasourceIds 过滤和
+ * 越权不下发等路径，需要一个可控的数据集；依赖外部业务库链路太重。
  *
  * 所以这里把一份最小数据集写成脚本文本，由 `scripts/test-tools.ts` 落盘到临时目录，
  * 在**独立进程**里用 `ABI_DB_SCHEMA` 指向测试库的临时 schema 执行，然后删除。

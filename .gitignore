@@ -40,8 +40,7 @@ data/**/*.db-wal
 *.parquet
 *.xlsx
 *.csv
-# 例外：不是"数据"，而是脚本/测试夹具的数据（见 .agents/skills 与 db/ecom/eval）
-!db/**/*.csv
+# 例外：不是"数据"，而是脚本/测试夹具的数据（见 .agents/skills）
 !.agents/**/*.csv
 
 # ---- 交互原型（本地设计评审用，不入库） ----

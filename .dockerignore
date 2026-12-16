@@ -9,7 +9,6 @@ data
 !.env.example
 docs
 design-system
-db
 .agents
 .vscode
 governance-assets-audit.md
