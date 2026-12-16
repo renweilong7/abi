@@ -55,8 +55,6 @@ docs/*
 !docs/architecture.md
 !docs/images/
 !docs/images/**
-!docs/mcp-branch-roadmap.md
-!docs/metric-roadmap.md
 !docs/overview.md
 !docs/usage.md
 

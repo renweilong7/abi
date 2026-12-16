@@ -85,7 +85,7 @@ npm start             # 生产运行
 npm run admin:create -- --email you@example.com  # 创建管理员
 npm run db:workspace  # 初始化结果工作区（本地直跑可选）
 npm run db:reset      # ⚠ 清库重建，所有配置丢失
-ABI_TEST_DB_URL=postgres://postgres:<pw>@127.0.0.1:5432/abi_test npm test  # 25 组单元测试（DB 用例用独立 schema）
+ABI_TEST_DB_URL=postgres://postgres:<pw>@127.0.0.1:5432/abi_test npm test  # 27 组单元测试（DB 用例用独立 schema）
 npm run typecheck     # 类型检查
 npm run lint          # ESLint
 ```
@@ -228,12 +228,11 @@ ABI 目前处于**开发者预览**阶段，正在快速迭代，**后续版本�
 
 ## 继续往下读
 
-- **[docs/INDEX.md](docs/INDEX.md)** — 文档索引：每份文档是「现行说明 / roadmap / 历史稿」，读之前先看这个
+- **[docs/INDEX.md](docs/INDEX.md)** — 项目文档索引
 - **[docs/overview.md](docs/overview.md)** — 功能地图（治理 / 问数 / 权限各模块到底提供了什么）、安全设计、后续规划
 - **[docs/architecture.md](docs/architecture.md)** — 技术选型、目录结构、API 一览
 - **[docs/usage.md](docs/usage.md)** — 数据持久化、多步分析的结果工作区、导出、接入外部 Agent（MCP）、**验证与已知限制**
 - **[db/ecom/eval/README.md](db/ecom/eval/README.md)** — 电商场景评测集：拿真实工具链路量能力，含已知缺陷记录
-- Roadmap：[指标子系统](docs/metric-roadmap.md)、[MCP 迭代方案](docs/mcp-branch-roadmap.md)
 
 ## 许可证
 

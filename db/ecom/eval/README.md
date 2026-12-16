@@ -44,7 +44,7 @@ npx tsx db/ecom/eval/run-e2e.ts --only E01,E03 --base https://api.deepseek.com/v
 ### 业务口径（business_definitions）在测试集里怎么断言
 
 口径 = `{ key, name, definition(文本), aliases, keywords, tags, status, version, …, inputs[] }`，
-平台**不解析、不执行**它（见 `docs/business-definitions-design.md`）：
+平台**不解析、不执行**它：
 
 - `search_assets` 返回 **`businessDefinitions[]`**（不再有 `metrics[]`），每项带 `inputs[]`
   （`alias / fieldName / tableName / datasourceName / dataType`）。断言一律按 **`businessDefinitions[].name`**
@@ -137,7 +137,7 @@ L2 充分性      12 条用例： 4 条全绿， 8 条失败
 - 闸门：DDL / 多语句 / 系统库都被拦；CTE 套 DELETE 也被拦；显式口径不被二次过滤；中文别名自动修补。
 - 问数范围与闸门同口径：夹具里只有 fact_orders / fact_order_items / fact_returns 被纳入问数，所以带 `dim_channel` 等维表的 JOIN 会被闸门以「未授权的表」拒绝（T20c 因此改用 fact_orders 自身的维度列）。
 - 权限：analyst 看不到任何 `fact_*`；east 的非华东客户行数被行级规则压成 0；viewer 一张表看不到；没授权的用户 `list_datasources` 返回 0 个库。
-- 可发现性：`probe_column_values` 下线后，低基数列（`order_status`）的取样值仍能从 `get_table_detail` 的列 stats 拿到。
+- 可发现性：低基数列（`order_status`）的取样值可从 `get_table_detail` 的列 stats 拿到。
 
 ## 四、文件
 

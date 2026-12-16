@@ -32,14 +32,14 @@ src/
 ├── app/
 │   ├── (console)/            工作台页面（侧边导航见 components/layout/app-shell.tsx）
 │   │   ├── page.tsx          总览
-│   │   ├── chat/             智能问数（会话式：对话流 + 轨迹视图 + 资产面板）
+│   │   ├── chat/             智能问数 / 治理模式（会话式：对话流 + 轨迹视图 + 资产面板）
 │   │   ├── history/          问数记录
 │   │   ├── sources/          数据源与扫描（+ [id] 表列表）
 │   │   ├── metadata/         元数据配置（表详情 / 字段配置）
 │   │   │   └── recall/       检索召回调试（直接调 search_assets 工具本体）
 │   │   ├── tags/             标签管理（字段标签词表）
+│   │   ├── domains/          业务域管理（表级归属 + 数据源默认域）
 │   │   ├── metrics/          业务口径（business_definitions + 输入绑定）
-│   │   ├── quality/          数据质量
 │   │   ├── admin/            用户与角色 / 模型管理 / 系统设置 / 审计日志
 │   │   └── settings/tokens/  个人访问令牌
 │   ├── api/                  REST 接口（统一错误处理 + 权限校验）
@@ -51,7 +51,7 @@ src/
     ├── validation.ts         Zod 校验 + 权限清单
     ├── connectors/           数据源 Driver 抽象与连接池
     ├── db/                   Drizzle schema + DDL + 迁移
-    ├── govern/               扫描、画像与分类、质量执行、结构化条件、表级默认筛选、业务粒度、字段标签、业务口径
+    ├── govern/               扫描、画像与分类、结构化条件、表级默认筛选、业务粒度、字段标签、业务域、业务口径
     ├── fields/               字段实体：扫描同步与读取（只有原生字段；业务语义见 govern/business-definitions.ts）
     ├── policy/               数据范围与默认筛选的 SQL 改写、数据集授权
     ├── agent/                Agent 运行时（系统提示词、轮次登记、SSE 流、ask_user、trace 折叠）
@@ -60,15 +60,14 @@ src/
     ├── workspace/            结果工作区（PG 连接池、结果落盘与读页、GC）
     ├── export/               CSV 流式导出
     ├── sql/                  SQL 闸门、方言修复、库名限定、错误重试
-    ├── graph/                关联寻路引擎（多跳路由 / 桥接表 / fanout 检测）
     ├── search/               中文分词与词表匹配
     └── llm/                  OpenAI 兼容客户端
 scripts/
 ├── create-admin.ts           创建 / 重置平台管理员
 ├── mcp-stdio.ts              MCP stdio 传输（本地命令行集成）
-├── test-*.ts                 25 组单元测试（见 docs/usage.md §5）
+├── test-*.ts                 单元测试（见 docs/usage.md §5）
 design-system/abi/MASTER.md   设计系统（颜色、字体、组件规范）
-docs/                         设计文档（多步分析、字段实体、检索召回、MCP 工具、宽表 IR…）
+docs/                         README 引用的项目文档（INDEX / overview / architecture / usage）
 ```
 
 ---
@@ -84,14 +83,14 @@ docs/                         设计文档（多步分析、字段实体、检�
 | POST | `/api/scan` | 扫描元数据（可画像） |
 | GET/PATCH/PUT | `/api/catalog` · `/api/catalog/[id]` | 目录查询、表/字段治理信息维护（含表级默认筛选 `defaultFilter`、业务粒度键 `grain` 与补充说明 `grainNote`；筛选的字段须存在且启用，写入进审计） |
 | GET | `/api/recall` | 检索召回调试（直接调用 `search_assets` 工具本体） |
-| GET/POST | `/api/semantic` | 纳入问数召回、同义词 |
+| GET/POST | `/api/semantic` | 纳入问数召回开关 |
 | GET/POST | `/api/semantic/relations` | 表关联关系（新建/改基数/启停/删除/按命名推荐/同步源库外键） |
 | GET/POST/PATCH | `/api/field-assets` | 字段标签与别名 |
 | GET | `/api/fields` | 字段只读视图（按表读字段；字段治理属性走 `/api/field-assets`） |
 | GET/POST/PATCH/PUT/DELETE | `/api/business-definitions` | 业务口径：名称 / 定义文本 / 原生字段输入绑定 / 启停与状态 / 字段选择器 |
-| GET/POST/PATCH/DELETE | `/api/quality` | 质量规则与执行 |
-| GET | `/api/lookup` | 联想（表 / 列 / 指标） |
+| GET | `/api/lookup` | 联想（表 / 列） |
 | GET/POST/PATCH/DELETE | `/api/admin/users` | 用户 / 角色 / 授权 / 数据范围 |
+| GET/POST | `/api/domains` | 业务域：创建 / 更新 / 删除 / 给表归域 / 设置数据源默认域 |
 | GET/POST/PATCH/DELETE | `/api/admin/models` | 模型配置（含测试） |
 | GET/PUT | `/api/admin/settings` | 系统设置 |
 | GET/POST/DELETE | `/api/tokens` | 个人访问令牌（供 MCP 客户端使用） |

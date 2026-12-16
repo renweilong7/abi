@@ -36,7 +36,7 @@
 ```bash
 # 1) 一次性初始化（需要超级用户建库建角色）
 export ABI_WORKSPACE_ADMIN_URL=postgres://postgres:<pw>@127.0.0.1:5432/postgres
-npm run db:workspace        # 会生成两个低权限账号的密码并只打印一次
+npm run db:workspace        # 创建 writer / runner 两个低权限角色并打印连接串（若已设置 ABI_DB_PASSWORD 则复用）
 
 # 2) 填环境变量（ Docker Compose 会自动注入；非 Compose 部署改完需重启应用）
 #    ABI_WORKSPACE_URL=postgres://workspace_writer:<pw>@127.0.0.1:5432/mcp_workspace
@@ -44,7 +44,7 @@ npm run db:workspace        # 会生成两个低权限账号的密码并只打�
 ```
 
 
-隔离是怎么做的（详见 `docs/multi-step-analysis-landing.md`）：
+隔离是怎么做的：
 
 | 层 | 措施 |
 | --- | --- |
@@ -106,7 +106,7 @@ ABI_MCP_TOKEN=abi_pat_xxx npm run mcp:stdio
 ```bash
 # DB 用例需要一个测试用 PostgreSQL（每个脚本建自己的 schema，不会碰平台库 public）
 ABI_TEST_DB_URL=postgres://postgres:<pw>@127.0.0.1:5432/abi_test npm test
-# 25 组单元测试，覆盖：
+# 27 组单元测试，覆盖：
                 #   SQL 闸门 / AST / 行级过滤 / 列级遮蔽 / 授权匹配
                 #   检索词表与元数据搜索 · 业务口径召回 · 表级默认筛选改写与宽表下推
                 #   业务粒度 · 结果工作区 · 导出 · 会话与轮次持久化 · 个人令牌 · 设置
@@ -118,17 +118,17 @@ npm run test:agent   # 端到端 Agent 测试（需要可用的大模型）
 
 - 并发：未做多用户并发压测，也未验证同一数据源被多个会话同时问数时的表现；
 - 数据量：仅在千行量级的测试库上验证，未在百万行以上的真实表上验证执行耗时与内存；
-- 外部依赖：真实大模型的调用成功率、结构化答案解析的鲁棒性只有 `test:agent` 一条端到端用例；
-- 部署形态：平台元数据库已切到 PostgreSQL，Docker Compose 形态可用；但轮次/提问/提案的等待状态仍在进程内存里，**多实例横向扩容（需要 sticky routing 或外置状态）未验证**；
+- 外部依赖：真实大模型的调用成功率、模型输出的鲁棒性只有 `test:agent` 一条端到端用例；
+- 部署形态：平台元数据库使用 PostgreSQL，Docker Compose 部署可用；但轮次/提问/提案的等待状态仍在进程内存里，**多实例横向扩容（需要 sticky routing 或外置状态）未验证**；
 - 数据源：MySQL / PostgreSQL / ClickHouse 的连接与扫描由对应驱动实现，但上述测试以 SQLite 测试库为主。
 
 > 单元测试脚本数量以 `package.json` 的 `test` 字段为准（`scripts/test-*.ts`，其中 `test-agent-e2e.ts` 不在 `npm test` 里）。
 
-除单元测试外，`db/ecom/` 有一套**独立于平台测试库**的电商场景评测集（18 张表 + 视图，含口径陷阱、扇出、脏数据、权限矩阵），用真实工具链路跑 L1 工具契约 / L2 充分性 / L3 端到端：
+除单元测试外，`db/ecom/` 有一套**独立于平台测试库**的电商场景评测集（16 张表 + 视图 / 物化视图，含口径陷阱、扇出、脏数据、权限矩阵），用真实工具链路跑 L1 工具契约 / L2 充分性 / L3 端到端：
 
 ```bash
 bash db/ecom/reset.sh              # 建被测业务库（PG）
-npx tsx db/ecom/eval/setup.ts      # 建评测专用平台库 data/eval/ecom-ability.db
+ABI_EVAL_SCHEMA=eval_ecom npx tsx db/ecom/eval/setup.ts  # 建评测专用平台 schema（PostgreSQL）
 npx tsx db/ecom/eval/run.ts        # L1 + L2，不需要模型
 ```
 

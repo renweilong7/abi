@@ -105,7 +105,7 @@ docker exec -it postgres psql -U abi_ecom -d abi_ecom_test
 | **语义类型推断** | `*_date`/`paid_at`→时间、`numeric` 金额→度量、`*_id`→标识、`order_status`/`member_level`→维度、`is_deleted`/`is_active`/`is_credit`→布尔 |
 | **指标推荐** | `pay_amount`/`item_amount`/`refund_amount`/`discount_amount`/`stock_qty`/`quantity` 都能被 `suggestMetric` 命中 |
 | **物理外键→关联关系** | 复合主键表 `fact_inventory_snapshot(snapshot_date, product_id, warehouse_id)`；多条链回同一维表 |
-| **一对多方向与扇出** | 两张事实表 `fact_order_items` 与 `fact_traffic` 同时「多→一」接入 `dim_product`；`check_join_path` 在这条路径上应报 `fanout`。`fact_orders` 与 `fact_traffic` 也都接入 `dim_channel` |
+| **一对多方向与扇出** | 两张事实表 `fact_order_items` 与 `fact_traffic` 同时「多→一」接入 `dim_product`；`get_table_relations` 在这条路径上应报 `fanout`。`fact_orders` 与 `fact_traffic` 也都接入 `dim_channel` |
 | **表级默认筛选** | `fact_orders` 有 `is_deleted` 软删除列；`order_status` 含 `已取消/已退款` —— 不治理直接 `sum(pay_amount)` 会虚高 |
 | **行级权限（数据范围）** | 可按 `dim_customer.region_id` 或 `fact_orders.channel_id` 配范围，模拟「华东业务员只能看华东」 |
 | **列级脱敏/禁止** | 手机号、邮箱（mask）、身份证号（deny） |
@@ -118,7 +118,7 @@ docker exec -it postgres psql -U abi_ecom -d abi_ecom_test
 1. 「去年双 11 各渠道销售额」—— 必须排除 `is_deleted` 与 `已取消`，否则数字偏大。
 2. 「华东大区今年退货率」—— 退货率 = 退货订单数 / 已完成订单数，要跨 `fact_orders`/`fact_returns`/`dim_customer` 三张表。
 3. 「会员等级带来的客单价差异」—— 客单价是**比例指标**，`sum(pay_amount)/count(distinct order_id)` 口径要在指标中心固化。
-4. 「618 相比日常的转化率提升」—— 转化率涉及 `fact_traffic` → `fact_orders`，两张事实表 join 会扇出，正好验证 `check_join_path` 的告警。
+4. 「618 相比日常的转化率提升」—— 转化率涉及 `fact_traffic` → `fact_orders`，两张事实表 join 会扇出，正好验证 `get_table_relations` 的告警。
 5. 「哪些 SKU 库存低于安全库存」—— 库存快照需要取最新一期，注意负库存脏数据。
 
 ---
