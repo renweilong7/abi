@@ -18,7 +18,7 @@
  * 反选的键是 `itemId`（`opIndex:entityId`），不是数组下标 ——
  * 下标在剔除之后会整体错位，把「去掉第 3 行」变成「去掉新的第 3 行」。
  */
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   X,
@@ -34,6 +34,7 @@ import {
 import { cn } from "@/components/ui/cn";
 import { api } from "@/components/ui/toast";
 import type { ProposalDiff, ProposalItem, ProposalOp, ProposalValue, ProposalView } from "./chat-types";
+import { groupProposalOps, isBatchProposal, type ProposalOpGroup } from "./proposal-groups";
 
 type Props = {
   proposal: ProposalView;
@@ -52,14 +53,36 @@ export function GovernanceProposalCard({ proposal, onChange, onError }: Props) {
    *
    * 用「已排除集合」而不是「已选中集合」：用户最常见的操作是反选掉几行，
    * 若用已选中集合，每一次重新渲染都要把几十行重新填进去，漏一个就是静默少改一项。
+   *
+   * 冲突行在这里补进已排除集合。服务端只把「有冲突」标在 item 上、并不默认跳过；
+   * 之前卡片的边框写着「默认未勾选」，实际初始状态却是勾上的 —— 批量提案里这一步
+   * 会让用户在没注意的情况下把引用中的字段一起停用。
    */
-  const [excluded, setExcluded] = useState<Set<string>>(() => new Set(proposal.userEdits.excludedItemIds ?? []));
+  const [excluded, setExcluded] = useState<Set<string>>(() => {
+    const init = new Set(proposal.userEdits.excludedItemIds ?? []);
+    /**
+     * 只有还没审批的提案才补冲突项。已应用 / 已撤销的卡片必须尊重当时的
+     * `userEdits.excludedItemIds` —— 用户可能当时手动勾选了冲突项并应用，
+     * 再往 excluded 里塞冲突项会把这一行显示成「未选中」，与实际结果不符。
+     */
+    if (proposal.status === "pending" || proposal.status === "draft") {
+      for (const op of proposal.operations) {
+        for (const item of op.items) if (item.conflict) init.add(item.itemId);
+      }
+    }
+    return init;
+  });
   /** 卡内文本微调：`overrides[opIndex][field]` */
   const [overrides, setOverrides] = useState<Record<string, Record<string, ProposalValue>>>(() => proposal.userEdits.overrides ?? {});
   const [busy, setBusy] = useState<null | "apply" | "reject" | "revert" | "submit" | "discard">(null);
   const [draftTitle, setDraftTitle] = useState(proposal.title === "待提交的治理草稿" ? "" : proposal.title);
   const [draftSummary, setDraftSummary] = useState(proposal.summary);
   const [expanded, setExpanded] = useState<Record<number, boolean>>({});
+  /**
+   * 批量提案的分组展开状态。默认全部收起 —— 这正是「批量操作弹出一堆配置卡」的解药：
+   * 聊天里只留一张紧凑的提案卡，变更明细按组展开。
+   */
+  const [groupExpanded, setGroupExpanded] = useState<Record<string, boolean>>({});
   const [confirmRevert, setConfirmRevert] = useState(false);
   const [confirmConflict, setConfirmConflict] = useState(false);
 
@@ -71,6 +94,14 @@ export function GovernanceProposalCard({ proposal, onChange, onError }: Props) {
   const selectedItems = allItems.filter(({ item }) => !excluded.has(item.itemId));
   const selectedConflicts = selectedItems.filter(({ item }) => item.conflict);
   const hasDetailRows = allItems.length > 0;
+  /** 批量提案：操作很多或明细很多，用分组折叠展示，避免卡片铺满整个聊天 */
+  const batch = isBatchProposal(proposal.operations);
+  const groups = useMemo(() => groupProposalOps(proposal.operations), [proposal.operations]);
+  const allGroupsOpen = groups.length > 0 && groups.every((g) => groupExpanded[g.key]);
+  const allTargetOpsOpen =
+    groups.length > 0 &&
+    groups.every((g) => g.targetOps.every((op) => expanded[op.opIndex] ?? false));
+  const allOpen = batch && allGroupsOpen && allTargetOpsOpen;
 
   /**
    * 「确认应用」可点吗
@@ -85,6 +116,29 @@ export function GovernanceProposalCard({ proposal, onChange, onError }: Props) {
       const next = new Set(prev);
       if (next.has(itemId)) next.delete(itemId);
       else next.add(itemId);
+      return next;
+    });
+  };
+
+  /** 组级全选 / 清空：一次处理一组里的全部明细（批量治理里最常见的是「整组取消」） */
+  const toggleGroupItems = (group: ProposalOpGroup) => {
+    const ids = group.items.map(({ item }) => item.itemId);
+    const allSelected = ids.length > 0 && ids.every((id) => !excluded.has(id));
+    setExcluded((prev) => {
+      const next = new Set(prev);
+      for (const id of ids) {
+        if (allSelected) next.add(id);
+        else next.delete(id);
+      }
+      return next;
+    });
+  };
+
+  const setAllExpanded = (open: boolean) => {
+    setGroupExpanded(Object.fromEntries(groups.map((g) => [g.key, open])));
+    setExpanded((prev) => {
+      const next = { ...prev };
+      for (const g of groups) for (const op of g.targetOps) next[op.opIndex] = open;
       return next;
     });
   };
@@ -201,22 +255,45 @@ export function GovernanceProposalCard({ proposal, onChange, onError }: Props) {
         </ul>
       )}
 
-      {/* 操作明细 */}
-      <div className="mt-2.5 space-y-2.5">
-        {proposal.operations.map((op) => (
-          <OpSection
-            key={op.opIndex}
-            op={op}
-            pending={pending}
-            excluded={excluded}
-            overrides={overrides}
-            expanded={expanded[op.opIndex] ?? op.items.length <= 8}
-            onToggleExpand={() => setExpanded((prev) => ({ ...prev, [op.opIndex]: !(prev[op.opIndex] ?? op.items.length <= 8) }))}
-            onToggleItem={toggle}
-            onOverride={setOverride}
-          />
-        ))}
-      </div>
+      {/*
+        变更明细：
+          - 小提案（≤2 类操作且 ≤8 条明细）沿用逐项展开，常用场景不增加点击；
+          - 批量提案按操作类型分组，默认全部收起。聊天里只看到 1~3 个组头和计数，
+            点开某组才看到组内明细，彻底告别「20 张配置卡弹出来」。
+      */}
+      {batch ? (
+        <GroupedOperations
+          groups={groups}
+          pending={pending}
+          excluded={excluded}
+          overrides={overrides}
+          expanded={expanded}
+          groupExpanded={groupExpanded}
+          allOpen={allOpen}
+          onToggleAll={() => setAllExpanded(!allOpen)}
+          onToggleGroup={(key) => setGroupExpanded((prev) => ({ ...prev, [key]: !(prev[key] ?? false) }))}
+          onToggleOp={(opIndex) => setExpanded((prev) => ({ ...prev, [opIndex]: !(prev[opIndex] ?? false) }))}
+          onToggleItem={toggle}
+          onToggleGroupItems={toggleGroupItems}
+          onOverride={setOverride}
+        />
+      ) : (
+        <div className="mt-2.5 space-y-2.5">
+          {proposal.operations.map((op) => (
+            <OpSection
+              key={op.opIndex}
+              op={op}
+              pending={pending}
+              excluded={excluded}
+              overrides={overrides}
+              expanded={expanded[op.opIndex] ?? op.items.length <= 8}
+              onToggleExpand={() => setExpanded((prev) => ({ ...prev, [op.opIndex]: !(prev[op.opIndex] ?? op.items.length <= 8) }))}
+              onToggleItem={toggle}
+              onOverride={setOverride}
+            />
+          ))}
+        </div>
+      )}
 
       {proposal.errorMessage && (
         <p className="mt-2 rounded-lg bg-rose-50 px-2.5 py-1.5 text-[12px] leading-relaxed text-rose-800 ring-1 ring-rose-200">
@@ -431,40 +508,345 @@ function OpSection({
 
       {isDefinition && <DefinitionBlock op={op} />}
 
-      {/* 资源专用影响面（删除类）：note + 前 N 个受影响对象 */}
+      {/* 资源专用影响面（删除类 / 默认筛选 WHERE 等） */}
       {op.detail && (typeof op.detail.note === "string" || (op.detail.items?.length ?? 0) > 0) && (
-        <div className="border-t border-amber-100 bg-amber-50/60 px-2.5 py-2 text-[12px] leading-relaxed text-amber-900">
-          {typeof op.detail.note === "string" && op.detail.note && <p className="font-medium">{op.detail.note}</p>}
-          {(op.detail.items?.length ?? 0) > 0 && (
-            <ul className="mt-1 max-h-32 overflow-auto text-[11.5px] text-amber-800">
-              {(op.detail.items ?? []).map((x) => (
-                <li key={x} className="truncate font-mono">
-                  {x}
-                </li>
-              ))}
-            </ul>
-          )}
+        <div className="border-t border-amber-100 bg-amber-50/40 px-2.5 py-2">
+          <OpDetailNote op={op} />
         </div>
       )}
 
       {/* 批量明细：复选框 + 表名 + 字段名 + 冲突标签 + before → after */}
       {expanded && op.items.length > 0 && (
-        <div className="max-h-72 overflow-auto border-t border-slate-100">
-          <table className="w-full text-left text-[12px]">
-            <thead className="sticky top-0 bg-slate-50 text-[11px] uppercase tracking-wide text-slate-500">
-              <tr>
-                <th className="w-8 px-2 py-1.5" />
-                <th className="px-2 py-1.5 font-medium">对象</th>
-                <th className="px-2 py-1.5 font-medium">变更</th>
-              </tr>
-            </thead>
-            <tbody>
-              {op.items.map((item) => (
-                <ItemRow key={item.itemId} item={item} pending={pending} checked={!excluded.has(item.itemId)} onToggle={() => onToggleItem(item.itemId)} />
-              ))}
-            </tbody>
-          </table>
+        <ItemTable items={op.items} pending={pending} excluded={excluded} onToggle={onToggleItem} />
+      )}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ 批量展示 */
+
+type GroupedProps = {
+  groups: ProposalOpGroup[];
+  pending: boolean;
+  excluded: Set<string>;
+  overrides: Record<string, Record<string, ProposalValue>>;
+  expanded: Record<number, boolean>;
+  groupExpanded: Record<string, boolean>;
+  allOpen: boolean;
+  onToggleAll: () => void;
+  onToggleGroup: (key: string) => void;
+  onToggleOp: (opIndex: number) => void;
+  onToggleItem: (itemId: string) => void;
+  onToggleGroupItems: (group: ProposalOpGroup) => void;
+  onOverride: (opIndex: number, field: string, value: ProposalValue) => void;
+};
+
+/**
+ * 批量提案的「变更内容」区。
+ *
+ * 组头显示类型 + 项数 + 冲突数；组内才是原来的明细（明细行、目标级 diff）。
+ * 全部收起是默认态 —— 用户想核对时再展开，而不是一进来就被几十张配置卡淹没。
+ */
+function GroupedOperations({
+  groups,
+  pending,
+  excluded,
+  overrides,
+  expanded,
+  groupExpanded,
+  allOpen,
+  onToggleAll,
+  onToggleGroup,
+  onToggleOp,
+  onToggleItem,
+  onToggleGroupItems,
+  onOverride,
+}: GroupedProps) {
+  const total = groups.reduce((n, g) => n + g.changeCount, 0);
+  return (
+    <div className="mt-2.5 space-y-2">
+      <div className="flex items-center justify-between gap-2">
+        <p className="text-[11.5px] text-slate-500">
+          共 {groups.length} 类 · {total} 项变更
+        </p>
+        {groups.length > 1 && (
+          <button
+            type="button"
+            className="shrink-0 text-[11.5px] font-medium text-brand-700 hover:text-brand-800"
+            onClick={onToggleAll}
+          >
+            {allOpen ? "收起全部" : "展开全部"}
+          </button>
+        )}
+      </div>
+      {groups.map((group) => (
+        <GroupSection
+          key={group.key}
+          group={group}
+          open={groupExpanded[group.key] ?? false}
+          pending={pending}
+          excluded={excluded}
+          overrides={overrides}
+          expanded={expanded}
+          onToggleGroup={() => onToggleGroup(group.key)}
+          onToggleOp={onToggleOp}
+          onToggleItem={onToggleItem}
+          onToggleGroupItems={onToggleGroupItems}
+          onOverride={onOverride}
+        />
+      ))}
+    </div>
+  );
+}
+
+function GroupSection({
+  group,
+  open,
+  pending,
+  excluded,
+  overrides,
+  expanded,
+  onToggleGroup,
+  onToggleOp,
+  onToggleItem,
+  onToggleGroupItems,
+  onOverride,
+}: {
+  group: ProposalOpGroup;
+  open: boolean;
+  pending: boolean;
+  excluded: Set<string>;
+  overrides: Record<string, Record<string, ProposalValue>>;
+  expanded: Record<number, boolean>;
+  onToggleGroup: () => void;
+  onToggleOp: (opIndex: number) => void;
+  onToggleItem: (itemId: string) => void;
+  onToggleGroupItems: (group: ProposalOpGroup) => void;
+  onOverride: (opIndex: number, field: string, value: ProposalValue) => void;
+}) {
+  const hasItems = group.itemCount > 0;
+  const selectedCount = group.items.filter(({ item }) => !excluded.has(item.itemId)).length;
+
+  return (
+    <div className="overflow-hidden rounded-lg border border-slate-200 bg-white">
+      <div className="flex items-center gap-2 bg-slate-50/70 px-2.5 py-1.5">
+        <button
+          type="button"
+          onClick={onToggleGroup}
+          aria-expanded={open}
+          className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+        >
+          <ChevronRight
+            className={cn("h-3.5 w-3.5 shrink-0 text-slate-400 transition-transform", open && "rotate-90")}
+          />
+          <span className="truncate text-[12.5px] font-medium text-slate-800">{group.label}</span>
+          <span className="shrink-0 rounded bg-white px-1.5 py-0.5 text-[10.5px] text-slate-500 ring-1 ring-slate-200">
+            {group.changeCount} 项
+          </span>
+          {group.conflictCount > 0 && (
+            <span className="shrink-0 rounded bg-amber-50 px-1 py-0.5 text-[10.5px] font-medium text-amber-800 ring-1 ring-amber-200">
+              {group.conflictCount} 项冲突
+            </span>
+          )}
+        </button>
+        {hasItems && pending && (
+          <div className="flex shrink-0 items-center gap-1.5">
+            <GroupCheckbox
+              checked={selectedCount === group.itemCount}
+              indeterminate={selectedCount > 0 && selectedCount < group.itemCount}
+              onChange={() => onToggleGroupItems(group)}
+              label={`${group.label}：全选或清空本组 ${group.itemCount} 项`}
+            />
+            <span className="hidden text-[11px] text-slate-500 sm:inline">
+              已选 {selectedCount}/{group.itemCount}
+            </span>
+          </div>
+        )}
+        {hasItems && !pending && (
+          <span className="shrink-0 text-[11px] text-slate-500">已选 {selectedCount}/{group.itemCount}</span>
+        )}
+      </div>
+
+      {open && (
+        <div className="border-t border-slate-100">
+          {group.targetOps.map((op) => (
+            <TargetOpRow
+              key={op.opIndex}
+              op={op}
+              pending={pending}
+              overrides={overrides}
+              expanded={expanded[op.opIndex] ?? false}
+              onToggle={() => onToggleOp(op.opIndex)}
+              onOverride={onOverride}
+            />
+          ))}
+          {hasItems && (
+            <ItemTable items={group.items.map(({ item }) => item)} pending={pending} excluded={excluded} onToggle={onToggleItem} />
+          )}
         </div>
+      )}
+    </div>
+  );
+}
+
+/** 组头三态全选框（部分选中时显示 indeterminate） */
+function GroupCheckbox({
+  checked,
+  indeterminate,
+  onChange,
+  label,
+}: {
+  checked: boolean;
+  indeterminate: boolean;
+  onChange: () => void;
+  label: string;
+}) {
+  const ref = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (ref.current) ref.current.indeterminate = indeterminate;
+  }, [indeterminate]);
+  return (
+    <input
+      ref={ref}
+      type="checkbox"
+      checked={checked}
+      onChange={onChange}
+      aria-label={label}
+      className="h-3.5 w-3.5 rounded border-slate-300 text-brand-700 focus:ring-brand-500"
+    />
+  );
+}
+
+/**
+ * 组内的一条目标级操作（表粒度、默认筛选、域/口径属性等）。
+ *
+ * 默认只显示「对象 + 一行变更摘要」；点开才出现可编辑的 before/after。
+ * 这样 20 张表改业务粒度只是 20 行摘要，不是 20 套编辑表单。
+ */
+function TargetOpRow({
+  op,
+  pending,
+  overrides,
+  expanded,
+  onToggle,
+  onOverride,
+}: {
+  op: ProposalOp;
+  pending: boolean;
+  overrides: Record<string, Record<string, ProposalValue>>;
+  expanded: boolean;
+  onToggle: () => void;
+  onOverride: (opIndex: number, field: string, value: ProposalValue) => void;
+}) {
+  const target = op.target;
+  if (!target) return null;
+  const isDefinition = target.entityType === "definition";
+  const hidden = isDefinition ? new Set(["definition", "inputs"]) : new Set<string>();
+  const diffs = target.diffs.filter((d) => !hidden.has(d.field));
+  const brief = diffs
+    .slice(0, 2)
+    .map((d) => {
+      const label = FIELD_LABEL[d.field] ?? d.field;
+      return `${label} ${shorten(valueText(d.before) || "（空）", 24)} → ${shorten(valueText(d.after) || "（空）", 32)}`;
+    })
+    .join(" · ");
+  const hasDetail =
+    Boolean(op.detail) &&
+    (typeof op.detail?.note === "string" || (op.detail?.items?.length ?? 0) > 0);
+
+  return (
+    <div className="border-t border-slate-100 first:border-t-0">
+      <button
+        type="button"
+        onClick={onToggle}
+        aria-expanded={expanded}
+        className="flex w-full items-start gap-2 px-2.5 py-2 text-left transition-colors hover:bg-slate-50/70"
+      >
+        <ChevronRight
+          className={cn("mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400 transition-transform", expanded && "rotate-90")}
+        />
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-[12.5px] font-medium text-slate-800">{target.label || op.label}</span>
+          {!expanded && brief && <span className="mt-0.5 block truncate text-[11.5px] text-slate-500">{brief}</span>}
+          {!expanded && !brief && <span className="mt-0.5 block truncate text-[11.5px] text-slate-500">{op.label}</span>}
+        </span>
+      </button>
+      {expanded && (
+        <div className="space-y-1.5 border-t border-slate-100 px-2.5 py-2">
+          {diffs.map((d) => (
+            <DiffRow
+              key={d.field}
+              diff={d}
+              editable={pending && isEditableText(d.field)}
+              value={overrides[String(op.opIndex)]?.[d.field] ?? d.after}
+              onChange={(v) => onOverride(op.opIndex, d.field, v)}
+            />
+          ))}
+          {isDefinition && <DefinitionBlock op={op} />}
+          {hasDetail && <OpDetailNote op={op} />}
+          {diffs.length === 0 && !isDefinition && !hasDetail && (
+            <p className="text-[11.5px] text-slate-500">这一项没有可展示的字段差异。</p>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** 批量明细表（可复用：旧逐项卡片组与批量分组） */
+function ItemTable({
+  items,
+  pending,
+  excluded,
+  onToggle,
+}: {
+  items: ProposalItem[];
+  pending: boolean;
+  excluded: Set<string>;
+  onToggle: (itemId: string) => void;
+}) {
+  return (
+    <div className="max-h-72 overflow-auto border-t border-slate-100">
+      <table className="w-full text-left text-[12px]">
+        <thead className="sticky top-0 z-[1] bg-slate-50 text-[11px] uppercase tracking-wide text-slate-500">
+          <tr>
+            <th className="w-8 px-2 py-1.5" />
+            <th className="px-2 py-1.5 font-medium">对象</th>
+            <th className="px-2 py-1.5 font-medium">变更</th>
+          </tr>
+        </thead>
+        <tbody>
+          {items.map((item) => (
+            <ItemRow
+              key={item.itemId}
+              item={item}
+              pending={pending}
+              checked={!excluded.has(item.itemId)}
+              onToggle={() => onToggle(item.itemId)}
+            />
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+/** 资源专用影响面（删除类 / 默认筛选生成的 WHERE 等） */
+function OpDetailNote({ op }: { op: ProposalOp }) {
+  const note = typeof op.detail?.note === "string" ? op.detail.note : "";
+  const items = op.detail?.items ?? [];
+  if (!note && items.length === 0) return null;
+  return (
+    <div className="rounded bg-amber-50/60 px-2.5 py-2 text-[12px] leading-relaxed text-amber-900 ring-1 ring-amber-100">
+      {note && <p className="font-medium">{note}</p>}
+      {items.length > 0 && (
+        <ul className="mt-1 max-h-32 overflow-auto text-[11.5px] text-amber-800">
+          {items.map((x) => (
+            <li key={x} className="truncate font-mono">
+              {x}
+            </li>
+          ))}
+        </ul>
       )}
     </div>
   );
@@ -655,6 +1037,12 @@ const FIELD_LABEL: Record<string, string> = {
   grain: "业务粒度",
   grainNote: "粒度说明",
 };
+
+/** 把长文本压成一行摘要里能看懂的片段 */
+function shorten(text: string, max: number): string {
+  if (text.length <= max) return text;
+  return `${text.slice(0, Math.max(1, max - 1)).trimEnd()}…`;
+}
 
 /** 把字段值转成一句可读文本（布尔值翻成中文，避免出现 "true → false" 这种不人话的 diff） */
 function valueText(v: ProposalValue | undefined): string {

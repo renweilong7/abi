@@ -10,16 +10,11 @@
  *   - 权限严格继承用户（不放大）
  *   - 伪造令牌不能通过
  *
- * 用临时数据库，不碰 data/abi.db。
+ * 用测试库的独立 schema，不碰真实平台库（需要 ABI_TEST_DB_URL / ABI_DB_URL）。
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-
-const dir = mkdtempSync(join(tmpdir(), "abi-pat-"));
-process.env.ABI_DB_FILE = join(dir, "test.db");
-
+const { setupTestSchema, cleanupTestSchema } = await import("./test-db");
+const schema = await setupTestSchema("tokens");
 const { client } = await import("../src/server/db");
 const { ensureSchema } = await import("../src/server/db/ddl");
 const {
@@ -53,7 +48,7 @@ const USER = "u_pat_test";
 /** 建一个可用用户（verifyPersonalToken 会校验账号状态） */
 async function ensureUser(id: string, status = "active") {
   await client.execute({
-    sql: "INSERT OR REPLACE INTO users (id, email, name, password_hash, status, is_admin) VALUES (?,?,?,?,?,?)",
+    sql: "INSERT INTO users (id, email, name, password_hash, status, is_admin) VALUES (?,?,?,?,?,?) ON CONFLICT (id) DO UPDATE SET email=EXCLUDED.email, name=EXCLUDED.name, password_hash=EXCLUDED.password_hash, status=EXCLUDED.status, is_admin=EXCLUDED.is_admin",
     args: [id, `${id}@x.local`, id, "x", status, 0],
   });
 }
@@ -196,5 +191,5 @@ await test("tokenStatus 正确区分 active / expired / revoked", async () => {
 });
 
 console.log(`\n${failed === 0 ? "全部通过" : "存在失败"}：${passed} passed, ${failed} failed`);
-rmSync(dir, { recursive: true, force: true });
+await cleanupTestSchema(schema);
 if (failed > 0) process.exit(1);

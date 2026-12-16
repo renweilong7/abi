@@ -1,7 +1,7 @@
 /**
  * 结果工作区 · 一键初始化
  *
- * 管理员在「系统设置 → 结果工作区」只填 PostgreSQL 的地址和管理账号密码，
+ * 部署时只填 PostgreSQL 的地址和管理账号密码，
  * 系统自己完成：建库 → 建两个低权限角色 → 建 run_cache schema → 授权。
  *
  * ## 凭据边界（最重要）
@@ -129,9 +129,13 @@ function resolvePassword(given: string | undefined): { value: string; generated:
  * 做引号处理，参数仍然是绑定的，既安全又不用自己写 escaping。
  */
 async function ddl(client: Client, template: string, ...args: string[]): Promise<void> {
-  const placeholders = args.map((_, i) => `$${i + 2}`).join(", ");
+  /**
+   * 参数必须显式 `::text`：`format` 的后续参数是 VARIADIC "any"，
+   * PG 无法从调用上下文推断 `$2...` 的类型，会报「could not determine data type of parameter」。
+   */
+  const placeholders = args.map((_, i) => `$${i + 2}::text`).join(", ");
   const { rows } = await client.query<{ sql: string }>(
-    `SELECT format($1${placeholders ? `, ${placeholders}` : ""}) AS sql`,
+    `SELECT format($1::text${placeholders ? `, ${placeholders}` : ""}) AS sql`,
     [template, ...args],
   );
   await client.query(rows[0].sql);

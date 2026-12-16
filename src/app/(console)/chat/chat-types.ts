@@ -119,16 +119,12 @@ export type TaskEvidence = {
   datasources?: { id: string; name?: string }[];
 };
 
-export type TaskChart = {
-  type: "line" | "bar" | "pie" | "table" | "kpi";
-  xField?: string;
-  yFields?: string[];
-};
-
 export type TaskOutcome = {
+  /** 最终回答正文（Markdown）；旧数据没有它，回退 render 时合并 summary / explanation */
+  answer?: string;
   summary: string;
+  /** 旧协议字段：新回答不再使用，保留给历史数据回放 */
   explanation: string;
-  chart: TaskChart;
   /** 主结果集（最终答复所依据的那一次） */
   dataset?: TaskDataset;
   /** 本轮所有成功查询的结果集，按执行顺序（含 dataset 那一个） */

@@ -177,7 +177,7 @@ POST { action: "create" | "update" | "delete" | "assign" | "assign_bulk" | "set_
 
 ### 1.8 迁移
 
-- `CREATE TABLE domains` + 写入 8 个基线域（`DOMAIN_SEEDS`，说明为空，待补全）
+- `CREATE TABLE domains`（不预置基线域；业务域由治理人员按自己的业务创建）
 - `ALTER TABLE objects ADD COLUMN domain_id`
 - `ALTER TABLE datasources ADD COLUMN default_domain_id`
 - `DROP INDEX field_tags_domain_idx` + `ALTER TABLE field_tags DROP COLUMN domain`
@@ -331,5 +331,5 @@ search_assets(domains=["aftersales"],  query="退货率")
 | `search_assets` 支持 `domains[]` / `datasourceIds[]` | 第二阶段，见 §2.1 |
 | 系统提示词加入「按域拆子查询」的引导 | §2.2 |
 | 未归类兜底提示 | §2.4 |
-| 域说明的补全 | 8 个基线域目前 `description` 为空，需治理人员按业务填写 |
+| 域说明的补全 | 默认不预置业务域；治理人员按自己的业务创建域并填写说明 |
 | `normalizeError` 透传原始异常 | 与本设计无关，但仍在（会把 SQL 泄漏给模型） |

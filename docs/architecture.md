@@ -17,7 +17,7 @@ Next.js 16 (App Router) + React 19 + TypeScript
 │   ├── 治理     扫描 · 画像 · 字段实体 · 标签 · 质量执行器
 │   ├── Agent    Pi SDK 工具循环 · 会话/轮次 · SSE 流 · ask_user
 │   └── 执行     检索召回 → 工具调用 → SQL 闸门 → 权限改写 → 只读执行 → 落盘
-└── 存储         SQLite (libSQL) + Drizzle ORM；业务数据始终留在源库
+└── 存储         PostgreSQL（平台元数据库 + 独立结果工作区 database）+ Drizzle ORM；业务数据始终留在源库
 ```
 
 工具定义只在一处：`server/tools/` 里的 `ToolDef`。MCP（`server/mcp`）与内置 Agent（`server/agent/pi-tools.ts`）
@@ -40,7 +40,7 @@ src/
 │   │   ├── tags/             标签管理（字段标签词表）
 │   │   ├── metrics/          业务口径（business_definitions + 输入绑定）
 │   │   ├── quality/          数据质量
-│   │   ├── admin/            用户与角色 / 模型管理 / 审计与系统
+│   │   ├── admin/            用户与角色 / 模型管理 / 系统设置 / 审计日志
 │   │   └── settings/tokens/  个人访问令牌
 │   ├── api/                  REST 接口（统一错误处理 + 权限校验）
 │   └── login/
@@ -64,7 +64,7 @@ src/
     ├── search/               中文分词与词表匹配
     └── llm/                  OpenAI 兼容客户端
 scripts/
-├── seed.ts                   演示数据初始化
+├── create-admin.ts           创建 / 重置平台管理员
 ├── mcp-stdio.ts              MCP stdio 传输（本地命令行集成）
 ├── test-*.ts                 25 组单元测试（见 docs/usage.md §5）
 design-system/abi/MASTER.md   设计系统（颜色、字体、组件规范）
@@ -94,7 +94,6 @@ docs/                         设计文档（多步分析、字段实体、检�
 | GET/POST/PATCH/DELETE | `/api/admin/users` | 用户 / 角色 / 授权 / 数据范围 |
 | GET/POST/PATCH/DELETE | `/api/admin/models` | 模型配置（含测试） |
 | GET/PUT | `/api/admin/settings` | 系统设置 |
-| GET/PUT | `/api/admin/workspace` | 结果工作区连接串（加密存储 + 测试连接） |
 | GET/POST/DELETE | `/api/tokens` | 个人访问令牌（供 MCP 客户端使用） |
 | GET/POST/PATCH/DELETE | `/api/conversations` | 会话管理（含轮次回放） |
 | GET | `/api/conversations/assets` | 会话产出的结果资产（按轮次归属） |

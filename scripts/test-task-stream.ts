@@ -7,12 +7,12 @@
  *   - 事件折叠：辅助工具折进阶段、主工具独立成行、并行调用一一配对、重复 end 不重复派发
  *   - 阶段推进：每个阶段只播报一次，顺序与真实流程一致
  *   - 成果抽取：从工具返回里拿表格 / SQL / 改写 / 依据，**不信任模型复述的数字**
- *   - 图表决策：模型给的坐标要过真实列名校验；KPI 不带轴；推不出就退回表格
- *   - 答案解析：标准 JSON / 代码块 / 夹说明 / 纯文本
+ *   - 回答解析：Markdown 原样保留；旧 JSON 信封（含中文标点）能修成 Markdown；
+ *     被旧逻辑按 300 字切开的数据能还原成一份正文
  */
 import assert from "node:assert/strict";
 import { TaskFolder, readableAnswer, summarizeToolResult, toTaskExport } from "../src/server/agent/run-stream";
-import { parseAnswer, pickChart } from "../src/server/agent/task-runner";
+import { finalAnswerMarkdown, parseFinalAnswer, plainPreview } from "../src/lib/answer-text";
 import type { TaskStreamEvent } from "../src/server/agent/run-stream";
 
 let passed = 0;
@@ -456,73 +456,62 @@ test("toTaskExport · 缺 runId 时用地址兜底做身份", () => {
   assert.equal(e?.filename, "/api/query-runs/x/export.csv");
 });
 
-/* ================================================================== 答案解析 */
+/* ================================================================== 回答解析 */
 
-console.log("\n[答案解析]");
+console.log("\n[回答解析]");
 
-test("标准 JSON", async () => {
-  const a = parseAnswer(JSON.stringify({ summary: "共 193 行", explanation: "口径…" }));
-  assert.equal(a.summary, "共 193 行");
+test("Markdown 原样保留，不再切 300 字", () => {
+  const md = "## 本月退货率\n\n- 退货率 **3.2%**\n- 口径：按 SKU\n\n| 维度 | 值 |\n|---|---|\n| SKU | 12 |";
+  const a = parseFinalAnswer(md);
+  assert.equal(a.answer, md);
+  assert.equal(a.legacyEnvelope, false);
+  assert.ok(!a.summary.includes("**"), "列表摘要不应带 Markdown 标记");
+  assert.ok(a.summary.startsWith("本月退货率"), "摘要取正文第一段");
 });
 
-test("代码块包裹的 JSON", async () => {
-  const a = parseAnswer('```json\n{"summary":"s"}\n```');
-  assert.equal(a.summary, "s");
+test("旧的 JSON 信封（中文全角逗号分隔）仍可还原成 Markdown", () => {
+  const raw = '{"summary":"当前无法按 SKU 统计","explanation":"检索了 8 个关键词，均未命中。"，"chart":{"type":"table"}}';
+  const a = parseFinalAnswer(raw);
+  assert.equal(a.legacyEnvelope, true);
+  assert.equal(a.answer, "当前无法按 SKU 统计\n\n检索了 8 个关键词，均未命中。");
+  assert.ok(!a.answer.includes('"summary"'), "不能把 JSON 字段名当正文展示");
 });
 
-test("JSON 前后夹说明", async () => {
-  const a = parseAnswer('结论如下：\n{"summary":"共 2 行"}\n如需明细请告知');
-  assert.equal(a.summary, "共 2 行");
+test("代码块包裹的旧 JSON 信封", () => {
+  const a = parseFinalAnswer('```json\n{"summary":"s"}\n```');
+  assert.equal(a.answer, "s");
 });
 
-test("纯文本退化成总结，内容不丢", async () => {
-  const a = parseAnswer("本月没有符合条件的记录。");
-  assert.equal(a.summary, "本月没有符合条件的记录。");
+test("旧数据 300 字切口 + 其余部分能拼回完整 Markdown", () => {
+  const md =
+    "我目前在**资产治理模式**下，只有 3 个工具可用：\n\n| 工具 | 类型 |\n|---|---|\n| `govern_inspect` | 只读 |\n\n- 其余说明\n\n" +
+    "说明文字".repeat(80);
+  assert.ok(md.length > 300, "测试前提：原文长度要超过 300");
+  const cut = md.slice(0, 300);
+  const out = finalAnswerMarkdown({ summary: cut, explanation: md.slice(300) });
+  assert.equal(out, md);
 });
 
-/* ================================================================== 图表 */
-
-console.log("\n[图表决策]");
-
-test("模型给的坐标存在就照用", async () => {
-  const rows = [{ month: "2026-01", sales: 10 }];
-  assert.deepEqual(pickChart({ type: "line", xField: "month", yFields: ["sales"] }, rows), {
-    type: "line",
-    xField: "month",
-    yFields: ["sales"],
+test("旧的 300 字切口里若是 JSON 信封，也能修成正文", () => {
+  const explanation = "我检索了可用数据源，均未命中。".repeat(20);
+  const raw = JSON.stringify({
+    summary: "当前可问范围内没有相关数据",
+    explanation,
+    chart: { type: "table" },
+    warnings: ["可能尚未接入"],
   });
+  const broken = raw.replace('","chart"', '"，"chart"');
+  assert.ok(broken.length > 300, "测试前提：原文要超过 300 字才会被旧逻辑切开");
+  const out = finalAnswerMarkdown({ summary: broken.slice(0, 300), explanation: broken.slice(300) });
+  assert.equal(out, `当前可问范围内没有相关数据\n\n${explanation}`);
+  assert.ok(!out.includes('"explanation"'), "不应把 JSON 键名露出来");
 });
 
-test("模型的坐标不存在时按数据推断（列名校验）", async () => {
-  const rows = [{ 区域: "华东", 金额: 100 }, { 区域: "华北", 金额: 200 }];
-  const c = pickChart({ type: "bar", xField: "不存在的列", yFields: ["也不存在"] }, rows);
-  assert.equal(c.type, "bar");
-  assert.equal(c.xField, "区域");
-  assert.deepEqual(c.yFields, ["金额"]);
-});
-
-test("字符串度量也能识别（ClickHouse 返回字符串）", async () => {
-  const rows = [{ 时点: "00:15", 记录数: "2922" }];
-  const c = pickChart({ type: "bar" }, rows);
-  assert.equal(c.xField, "时点");
-  assert.deepEqual(c.yFields, ["记录数"]);
-});
-
-test("KPI 不带分类轴", async () => {
-  const rows = [{ min_date: "2021-01-01", date_cnt: 2922 }];
-  const c = pickChart({ type: "kpi", xField: "min_date", yFields: ["date_cnt"] }, rows);
-  assert.equal(c.type, "kpi");
-  assert.equal(c.xField, undefined, "KPI 不该有轴");
-  assert.deepEqual(c.yFields, ["date_cnt"]);
-});
-
-test("推不出度量就退回表格", async () => {
-  const rows = [{ a: "x" }];
-  assert.equal(pickChart({ type: "line" }, rows).type, "table");
-});
-
-test("没有行时一律表格", async () => {
-  assert.equal(pickChart({ type: "bar" }, []).type, "table");
+test("纯文本 Markdown 的摘要保留内容", () => {
+  const a = parseFinalAnswer("本月没有符合条件的记录。");
+  assert.equal(a.answer, "本月没有符合条件的记录。");
+  assert.equal(a.summary, "本月没有符合条件的记录。");
+  assert.equal(plainPreview("**加粗** 和 `code`", 40), "加粗 和 code");
 });
 
 /* ================================================================== 轨迹 */

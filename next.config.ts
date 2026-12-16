@@ -12,6 +12,9 @@ const allowedDevOrigins = [
 ];
 
 const nextConfig: NextConfig = {
+  // Docker 构建时（Dockerfile 设 ABI_BUILD_STANDALONE=1）产出 standalone；
+  // 本地 npm run build/start 保持普通产物，避免 next start 的 standalone 警告
+  output: process.env.ABI_BUILD_STANDALONE === "1" ? "standalone" : undefined,
   allowedDevOrigins,
   serverExternalPackages: [
     "@libsql/client",

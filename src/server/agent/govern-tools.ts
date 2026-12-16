@@ -11,7 +11,13 @@ import type { z } from "zod";
 import type { ToolContext } from "@/server/tools/context";
 import { ToolError } from "@/server/tools/context";
 import { can } from "@/server/auth";
-import { getProposalView, getDraftRowOfTurn, stageDraftOp, submitDraft } from "@/server/govern/proposals";
+import {
+  countSubmittedProposalsOfTurn,
+  getDraftRowOfTurn,
+  getProposalView,
+  stageDraftOp,
+  submitDraft,
+} from "@/server/govern/proposals";
 import {
   proposalOutcomeMessage,
   waitForProposal,
@@ -158,9 +164,11 @@ async function submitHandler(
     throw new ToolError("提交提案需要会话与轮次信息，当前上下文缺失", "internal");
   }
   const session = api.session;
-  if (session.proposalCount >= MAX_PROPOSALS_PER_RUN) {
+  /** 额度按轮算：查这一轮已提交的提案数（草稿不计；数据库是真相） */
+  const submitted = await countSubmittedProposalsOfTurn(ctx.conversationId, ctx.turnId);
+  if (submitted >= MAX_PROPOSALS_PER_RUN) {
     throw new ToolError(
-      `本次对话已经提交过 ${MAX_PROPOSALS_PER_RUN} 份提案，不能再提交了。请用一句话总结已经提交的内容，让用户在对话记录里审批。`,
+      `本轮已经提交过 ${MAX_PROPOSALS_PER_RUN} 份提案，不能再提交了。请用一句话总结已经提交的内容，让用户在对话记录里审批。`,
       "invalid_input",
     );
   }
@@ -187,7 +195,6 @@ async function submitHandler(
     };
   }
 
-  session.proposalCount += 1;
   api.emitProposal(draft.id);
 
   const outcome = await waitForProposal(session, draft.id, {});

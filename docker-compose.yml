@@ -1,0 +1,76 @@
+# ABI 生产部署：app + 一个 PostgreSQL 实例
+#
+# 一个 Postgres 实例里有两个独立 database：
+#   - abi           平台元数据库（用户、权限、治理资产、会话、审计、提案）
+#   - mcp_workspace 结果工作区（多步分析 / 结果翻页 / 导出），由 workspace-init 初始化
+#
+# 首次启动前在项目根目录准备 .env（至少要有 POSTGRES_PASSWORD、ABI_DB_PASSWORD、
+# ABI_SECRET）。workspace_writer / workspace_runner 共用 ABI_DB_PASSWORD。
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-abi_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请设置 POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-postgres}
+      ABI_DB_PASSWORD: ${ABI_DB_PASSWORD:?请设置 ABI_DB_PASSWORD}
+    volumes:
+      - abi-postgres:/var/lib/postgresql/data
+      # 首次初始化（空 volume）时创建 abi 角色与 abi 数据库
+      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    # 默认不把 5432 暴露到宿主机（app 走 compose 内网）。本地工具 / npm run dev 需要直连时取消注释：
+    # ports:
+    #   - "${POSTGRES_PORT:-5432}:5432"
+    restart: unless-stopped
+
+  # 一次性任务：在同一个 Postgres 实例里创建 mcp_workspace 库、writer/runner 角色与 RLS schema
+  workspace-init:
+    build: .
+    image: abi:local
+    command: ["./node_modules/.bin/tsx", "scripts/setup-workspace.ts", "--quiet"]
+    environment:
+      ABI_WORKSPACE_ADMIN_URL: postgres://${POSTGRES_USER:-abi_admin}:${POSTGRES_PASSWORD}@postgres:5432/postgres
+      ABI_WORKSPACE_DB: mcp_workspace
+      ABI_DB_PASSWORD: ${ABI_DB_PASSWORD:?请设置 ABI_DB_PASSWORD}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  app:
+    build: .
+    image: abi:local
+    environment:
+      NODE_ENV: production
+      ABI_SECRET: ${ABI_SECRET:?请设置 ABI_SECRET}
+      # 平台元数据库：与结果工作区分库
+      ABI_DB_URL: postgres://abi:${ABI_DB_PASSWORD}@postgres:5432/abi
+      # 结果工作区：两个低权限账号（与 workspace-init 创建的一致）
+      ABI_WORKSPACE_URL: postgres://workspace_writer:${ABI_DB_PASSWORD}@postgres:5432/mcp_workspace
+      ABI_WORKSPACE_RUNNER_URL: postgres://workspace_runner:${ABI_DB_PASSWORD}@postgres:5432/mcp_workspace
+      # 可选：不填就按平台默认值；模型也可以启动后在「模型管理」里配置
+      ABI_LLM_BASE_URL: ${ABI_LLM_BASE_URL:-}
+      ABI_LLM_API_KEY: ${ABI_LLM_API_KEY:-}
+      ABI_LLM_MODEL: ${ABI_LLM_MODEL:-}
+      ABI_LLM_MAX_TOKENS: ${ABI_LLM_MAX_TOKENS:-}
+      ABI_DB_POOL_MAX: ${ABI_DB_POOL_MAX:-10}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      workspace-init:
+        condition: service_completed_successfully
+    ports:
+      - "${APP_PORT:-3000}:3000"
+    volumes:
+      # 本地 SQLite 业务库文件
+      - abi-data:/app/data
+    restart: unless-stopped
+
+volumes:
+  abi-postgres:
+  abi-data:

@@ -2,20 +2,93 @@
 
 > **Governed Analytics Platform** — 把数据治理沉淀成智能问数的运行时上下文。
 
-## 项目状态
+## How · 5 分钟跑起来
 
-ABI 目前处于**开发者预览**阶段，正在快速迭代，**后续版本会伴随破坏兼容性的变更**。
-适合做**小范围试点或 PoC**；用于关键生产链路前，请自行在接近真实规模的数据量下做回归验证
-（[_docs/usage.md_](docs/usage.md) 列了当前**已验证**和**未验证**的范围）。
+**部署形态**：一个 Next 应用 + 一个 PostgreSQL。PostgreSQL 里放两个独立 database：
 
-## 参与方式
+- `abi`：平台元数据库（用户、权限、治理资产、会话、审计、提案）
+- `mcp_workspace`：结果工作区（多步分析、结果翻页、导出）
 
-**架构仍在收敛中**：工具契约、数据模型、问数链路都还没有定型。这个阶段**最需要的是 issue 而不是 PR**
-—— 改动核心链路的 PR 很可能因为设计调整而白做。
+### 方式一：Docker Compose（推荐）
 
-- 欢迎提 issue：口径错误、SQL 生成错误、权限绕过、缺失的治理能力、评测集漏掉的问题形态
-- 仍然欢迎 PR：文档纠错、评测集补充、新数据源驱动适配、明显的安全缺陷
-- 完整规则见 [CONTRIBUTING.md](CONTRIBUTING.md)
+**环境要求**：Docker + Docker Compose。
+
+```bash
+cp .env.example .env
+# 编辑 .env，至少填写：
+#   POSTGRES_PASSWORD / ABI_DB_PASSWORD / ABI_SECRET
+docker compose up -d --build
+# 创建管理员（省略 --password 会生成随机密码并只打印一次）：
+docker compose exec app npm run admin:create -- --email you@example.com
+```
+
+然后打开 `http://localhost:3000`。Compose 会自动创建两个 database、结果工作区的 writer/runner 角色与 RLS schema；平台库表结构由应用启动钩子自动建好。
+
+> 角色 `abi` 与数据库 `abi` 只在 Postgres 数据卷**首次初始化**时创建；之后修改 `.env` 里的 `ABI_DB_PASSWORD` 不会自动改已有角色密码，需要 `ALTER ROLE` 或删除数据卷重建（`docker compose down -v` 会清掉平台库与 `data/` 卷）。
+
+### 方式二：本地直跑
+
+**环境要求**：Node.js ≥ 20.9、npm、可访问的 PostgreSQL。命令均在仓库根目录执行。
+
+```bash
+export ABI_DB_URL=postgres://abi:<pw>@127.0.0.1:5432/abi
+export ABI_SECRET="$(openssl rand -base64 48)"
+npm install
+npm run admin:create -- --email you@example.com
+npm run dev            # http://localhost:3000
+```
+
+平台配置与治理数据在 PostgreSQL 的 `abi` 库；业务数据留在你自己的数据源。
+
+**结果工作区（可选）**：本地直跑不会自动创建 `mcp_workspace`，需要手动初始化一次。需要多步分析、翻页或导出时执行：
+
+```bash
+export ABI_WORKSPACE_ADMIN_URL=postgres://postgres:<pw>@127.0.0.1:5432/postgres
+npm run db:workspace
+# 脚本会创建 mcp_workspace、writer / runner 角色和 RLS schema，并打印两个连接串；
+# 把它们加入环境变量（或 .env，然后重启 npm run dev）：
+#   ABI_WORKSPACE_URL=postgres://workspace_writer:<pw>@127.0.0.1:5432/mcp_workspace
+#   ABI_WORKSPACE_RUNNER_URL=postgres://workspace_runner:<pw>@127.0.0.1:5432/mcp_workspace
+```
+
+未配置时单轮问答照常可用，但结果只落库不落盘，翻页、导出、`abi://` 引用中间结果都不可用。Docker Compose 会自动完成这一步，详见 [docs/usage.md](docs/usage.md) §2。
+
+> 另外，模型配置是**全局共享**的（没有按用户隔离），多人共用一个实例时请想清楚由谁配置 Key。
+
+### 配置大模型（问数必需）
+
+任选其一：登录管理员 → **模型管理 → 新增模型**（填 API Key，点「测试」）；或用环境变量：
+
+```bash
+export ABI_LLM_BASE_URL=https://api.deepseek.com/v1
+export ABI_LLM_API_KEY=sk-xxx
+export ABI_LLM_MODEL=deepseek-chat
+export ABI_SECRET='一段足够长的随机字符串'   # openssl rand -base64 48；生产环境未设置会启动失败
+```
+
+> 模型需要支持**工具调用（function calling）**：问数由 Agent 循环驱动，不是一次性生成 SQL。
+> 完整环境变量见 [`.env.example`](.env.example)。
+
+### 常用命令
+
+```bash
+# Docker Compose
+docker compose up -d              # 启动 app + postgres（首次会等待结果工作区初始化）
+docker compose up -d --build      # 改代码 / Dockerfile 后重建并启动
+docker compose logs -f app        # 查看应用日志
+docker compose down               # 停止并删除容器（数据卷保留）
+
+# 本地开发 / 运行
+npm run dev           # 开发模式
+npm run build         # 生产构建
+npm start             # 生产运行
+npm run admin:create -- --email you@example.com  # 创建管理员
+npm run db:workspace  # 初始化结果工作区（本地直跑可选）
+npm run db:reset      # ⚠ 清库重建，所有配置丢失
+ABI_TEST_DB_URL=postgres://postgres:<pw>@127.0.0.1:5432/abi_test npm test  # 25 组单元测试（DB 用例用独立 schema）
+npm run typecheck     # 类型检查
+npm run lint          # ESLint
+```
 
 ---
 
@@ -134,67 +207,22 @@ list_datasources        有哪些库
 - **数据治理负责人：这是最主要的受众**——项目的重心就在这里，治理资产的质量直接决定问数质量；
 - 安全与合规：关注行级 / 列级控制与日志是否可追溯。
 
-如果你是个人开发者想快速问自己的库，它也够用，但你可能更在意轻量而非治理——那可以先只看 What 和 How。
+如果你是个人开发者想快速问自己的库，它也够用，但你可能更在意轻量而非治理——那可以先只看 How 和 What。
 
-## How · 5 分钟跑起来
+## 项目状态
 
-**环境要求**：Node.js ≥ 20.9、npm。命令均在仓库根目录执行。
+ABI 目前处于**开发者预览**阶段，正在快速迭代，**后续版本会伴随破坏兼容性的变更**。
+适合做**小范围试点或 PoC**；用于关键生产链路前，请自行在接近真实规模的数据量下做回归验证
+（[_docs/usage.md_](docs/usage.md) 列了当前**已验证**和**未验证**的范围）。
 
-```bash
-npm install
-npm run db:seed        # 生成演示业务库 + 平台数据 + 演示账号
-npm run dev            # http://localhost:3000
-```
+## 参与方式
 
-本地运行**不需要先配任何环境变量**：开发环境有默认密钥，开箱即用。
+**架构仍在收敛中**：工具契约、数据模型、问数链路都还没有定型。这个阶段**最需要的是 issue 而不是 PR**
+—— 改动核心链路的 PR 很可能因为设计调整而白做。
 
-演示业务库是 SQLite 文件 `data/demo.db`（5 张表，约 1 万行），所有平台配置存在 `data/abi.db`。
-
-> **结果工作区（独立的 PG 库）默认没有配置**，这时单轮问答照常可用，但结果只落库不落盘：
-> 返回给模型的是前 20 行预览，**翻页、导出、`abi://` 引用中间结果都用不了**。
-> 需要多步分析或导出时，按 [docs/usage.md](docs/usage.md) §2 初始化。
->
-> 另外，模型配置是**全局共享**的（没有按用户隔离），多人共用一个实例时请想清楚由谁配置 Key。
-
-### 演示账号
-
-| 角色 | 账号 | 密码 | 能看到什么 |
-| --- | --- | --- | --- |
-| 超级管理员 | `admin@abi.local` | `admin123` | 全部权限，全量数据 |
-| 演示·全放行 + 数据分析师 | `analyst@abi.local` | `analyst123` | 全部功能权限；**不受数据范围限制**（不脱敏、不过滤）—— 推荐用它上手 |
-| 华东业务员 | `east@abi.local` | `east123` | 只能看到授权客户的订单（行级过滤）；`dim_customer` 敏感列遮蔽 |
-| 只读访客 | `viewer@abi.local` | `viewer123` | 无数据授权，目录为空 |
-
-> ⚠️ 这些账号只用于本地演示，密码是公开的。部署到任何他人可访问的环境前，
-> **必须删除演示账号或改密码，并设置 `ABI_SECRET`**。`analyst@` 默认带一个「整库放行」的
-> `demo_full_access` 角色方便上手，接入真实数据后请换回受控角色。
-
-### 配置大模型（问数必需）
-
-任选其一：登录管理员 → **模型管理 → 新增模型**（填 API Key，点「测试」）；或用环境变量：
-
-```bash
-export ABI_LLM_BASE_URL=https://api.deepseek.com/v1
-export ABI_LLM_API_KEY=sk-xxx
-export ABI_LLM_MODEL=deepseek-chat
-export ABI_SECRET='一段足够长的随机字符串'   # openssl rand -base64 48；生产环境未设置会启动失败
-```
-
-> 模型需要支持**工具调用（function calling）**：问数由 Agent 循环驱动，不是一次性生成 SQL。
-> 完整环境变量见 [`.env.example`](.env.example)。
-
-### 常用命令
-
-```bash
-npm run dev           # 开发模式
-npm run build         # 生产构建
-npm start             # 生产运行
-npm run db:seed       # 演示数据初始化（库已存在则不写入）
-npm run db:reset      # ⚠ 清库重建，所有配置丢失
-npm test              # 25 组单元测试
-npm run typecheck     # 类型检查
-npm run lint          # ESLint
-```
+- 欢迎提 issue：口径错误、SQL 生成错误、权限绕过、缺失的治理能力、评测集漏掉的问题形态
+- 仍然欢迎 PR：文档纠错、评测集补充、新数据源驱动适配、明显的安全缺陷
+- 完整规则见 [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ---
 

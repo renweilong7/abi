@@ -107,8 +107,8 @@ CREATE INDEX IF NOT EXISTS run_scope_idx     ON query_runs(user_id, scope_key);
 ### 2.2 独立库 `mcp_workspace`
 
 ```sql
--- 由 scripts/setup-workspace.ts 执行（幂等），密码从 ABI_WORKSPACE_WRITER_PASSWORD /
--- ABI_WORKSPACE_RUNNER_PASSWORD 读取，不写进仓库
+-- 由 scripts/setup-workspace.ts 执行（幂等），writer / runner 共用 ABI_DB_PASSWORD；
+-- 未设置时脚本生成随机密码并随连接串一起打印，不写进仓库
 CREATE ROLE workspace_writer WITH LOGIN PASSWORD $1;
 CREATE ROLE workspace_runner WITH LOGIN PASSWORD $2;
 -- 两者都不允许在 public 建对象（system schema 同理，Postgres 默认已禁）

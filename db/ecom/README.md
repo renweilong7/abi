@@ -5,7 +5,7 @@
 脏数据与统计陷阱都齐了。
 
 数据库：`abi_ecom_test`　主体：`abi_ecom`　Schema：`public`
-ABI 平台自己的元数据库仍然是 `data/abi.db`（SQLite），两者互不影响。
+ABI 平台自己的元数据库在 PostgreSQL（`ABI_DB_URL`）；评测业务库是另一套独立数据库，二者互不影响。
 
 ---
 

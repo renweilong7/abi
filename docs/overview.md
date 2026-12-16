@@ -98,9 +98,10 @@
 （当前在跑哪个工具、这一步的参数摘要、已用时长、最近几条轨迹），以及可展开的步骤时间线；
 「轨迹」视图给出模型每次调用与工具入参/返回原文，便于排查。
 
-**结果的解析与呈现**：模型最后一次回答按约定输出结构化 JSON（`summary` / `explanation` / `sql` / `chart` /
-`sources` / `warnings`），由 [`src/server/agent/task-runner.ts`](../src/server/agent/task-runner.ts) 的 `parseAnswer`
-解析成结论卡片；解析失败时退化成纯文本，结论不会丢。结果集以**工具的真实产物**为准（不信任模型复述的数字）。
+**结果的解析与呈现**：模型最后一次回答直接写 Markdown，聊天区按 Markdown 渲染（表格、代码块、列表、加粗等）；
+另外只保留一句话摘要作为会话列表的预览。旧数据里的 JSON 信封（`summary` / `explanation` / `chart` …）
+由 [`src/lib/answer-text.ts`](../src/lib/answer-text.ts) 兼容还原成 Markdown，不再把裸 JSON 印在聊天里。
+结果集、SQL、来源仍以**工具的真实产物**为准（不信任模型复述的数字）。
 
 **中间结果（多步分析）**：每次成功执行都会登记 `runId`（保留 24 小时）。下一步用 `datasourceId='workspace'`
 + `FROM abi://<runId>` 对中间结果二次计算；`isComplete=false` 的只存了前 1000 行，对它做聚合会被工具拒绝。
@@ -143,7 +144,7 @@
 | 口令 / 令牌 | scrypt 加盐哈希；Session 为 HMAC 签名 Cookie（HttpOnly / SameSite=Lax）；个人令牌可设有效期、可吊销，用户停用即失效 |
 
 > 首次部署请务必设置 `ABI_SECRET`。生产环境未设置时服务直接启动失败；开发环境使用默认密钥
-> （「审计与系统」页会标红提醒）。
+> （「系统设置」页会标红提醒）。
 
 ---
 
@@ -156,6 +157,6 @@
 - 检索：字段注释按词切分进词表、分数归一化（避免弱信息淹没强命中）、
   跨数据源兜底（当前库没有时提示其他可访问库的候选）
 - 问数：结果缓存与预聚合、洞察（自动归因 / 异常检测）、结构化答案的容错解析
-- 部署：把 SQLite 换成 PostgreSQL（仅需替换 Drizzle driver）+ Docker Compose 一键部署
+- 部署：Docker Compose 一键部署已就绪（PostgreSQL 平台库 + 独立结果工作区 database）；多实例横向扩容仍需处理进程内的轮次状态
 
 ---

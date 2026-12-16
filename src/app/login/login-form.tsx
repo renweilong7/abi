@@ -129,7 +129,7 @@ export function LoginForm({ next }: { next: string }) {
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   className="input input-icon"
-                  placeholder="admin@abi.local"
+                  placeholder="you@example.com"
                   aria-describedby={error ? "login-error" : undefined}
                 />
               </div>
@@ -164,36 +164,6 @@ export function LoginForm({ next }: { next: string }) {
               {loading ? "登录中…" : "登录"}
             </button>
           </form>
-
-          <div className="mt-8 rounded-xl border border-dashed border-slate-300 bg-white p-3.5">
-            <p className="text-[11.5px] font-medium text-slate-500">演示账号（初始化后可改密码）</p>
-            <div className="mt-2 grid grid-cols-1 gap-1.5 text-[12px]">
-              {[
-                ["管理员", "admin@abi.local", "admin123", "全部权限"],
-                ["数据分析师", "analyst@abi.local", "analyst123", "问数 + 治理编辑"],
-                ["华东业务", "east@abi.local", "east123", "问数（仅华东数据）"],
-                ["只读访客", "viewer@abi.local", "viewer123", "仅目录浏览"],
-              ].map(([role, mail, pwd, note]) => (
-                <button
-                  key={mail}
-                  type="button"
-                  onClick={() => {
-                    setEmail(mail);
-                    setPassword(pwd);
-                    setError(null);
-                  }}
-                  className="flex items-center justify-between gap-2 rounded-md px-1.5 py-1 text-left hover:bg-slate-50"
-                >
-                  <span className="flex min-w-0 items-center gap-1.5">
-                    <span className="w-[64px] shrink-0 text-slate-500">{role}</span>
-                    <span className="truncate font-mono text-[11.5px] text-slate-700">{mail}</span>
-                    <span className="shrink-0 font-mono text-[11px] text-slate-400">/ {pwd}</span>
-                  </span>
-                  <span className="shrink-0 text-[11px] text-slate-400">{note}</span>
-                </button>
-              ))}
-            </div>
-          </div>
         </div>
       </div>
     </div>

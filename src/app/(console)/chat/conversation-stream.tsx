@@ -24,12 +24,13 @@ import {
   Loader2,
   Table2,
   AlertTriangle,
-  BarChart3,
   Database,
   ListTree,
   HelpCircle,
 } from "lucide-react";
 import { cn } from "@/components/ui/cn";
+import { Markdown } from "@/components/ui/markdown";
+import { finalAnswerMarkdown } from "@/lib/answer-text";
 import { StepTimeline, formatMs } from "./step-timeline";
 import { LiveActivity } from "./live-activity";
 import { ExportCard } from "./export-card";
@@ -75,6 +76,7 @@ export function ConversationStream({
         const open = expanded[turn.turnId] ?? false;
         const hasProcess = turn.steps.length > 0;
         const summaryLine = processSummary(turn);
+        const answer = finalAnswerMarkdown(turn.outcome);
 
         return (
           <div key={turn.turnId} className="space-y-3">
@@ -147,19 +149,12 @@ export function ConversationStream({
                   </div>
                 )}
 
-                {/* 结论 */}
-                {(turn.outcome.summary || turn.outcome.explanation) && (
-                  <div className="space-y-2">
-                    {turn.outcome.summary && (
-                      <p className="text-[14.5px] font-semibold leading-relaxed text-slate-900">{turn.outcome.summary}</p>
-                    )}
-                    {turn.outcome.explanation && (
-                      <p className="whitespace-pre-wrap text-[13.5px] leading-relaxed text-slate-700">
-                        {turn.outcome.explanation}
-                      </p>
-                    )}
-                  </div>
-                )}
+                {/*
+                  结论：整段 Markdown 直接渲染。
+                  新数据在 outcome.answer；旧数据（summary/explanation、甚至被 300 字切开的 JSON）
+                  由 finalAnswerMarkdown 归一成一份可读正文，不再拆成两段 <p>。
+                */}
+                {answer && <Markdown>{answer}</Markdown>}
 
                 {/*
                   来源：**只在需要时显示**。
@@ -196,10 +191,8 @@ export function ConversationStream({
                 )}
 
                 {/* 已成形但还没结论时的流式正文 */}
-                {isLive && !turn.outcome.summary && turn.streamText && (
-                  <p className="whitespace-pre-wrap text-[13.5px] leading-relaxed text-slate-600">
-                    {trimJson(turn.streamText)}
-                  </p>
+                {isLive && !answer && turn.streamText && (
+                  <Markdown className="text-slate-600">{trimJson(turn.streamText)}</Markdown>
                 )}
 
                 {/* 失败 */}
@@ -349,7 +342,7 @@ export function EmptyState({ samples, onPick }: { samples: { q: string; tag: str
           <Database className="h-3 w-3" /> 自动代入数据权限
         </span>
         <span className="inline-flex items-center gap-1">
-          <BarChart3 className="h-3 w-3" /> 结果可出图
+          <CheckCircle2 className="h-3 w-3" /> 结论可复核
         </span>
         <span className="inline-flex items-center gap-1">
           <Table2 className="h-3 w-3" /> 过程可追溯

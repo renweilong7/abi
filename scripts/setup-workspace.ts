@@ -23,9 +23,8 @@
  *
  * ## 幂等
  *
- * 库 / 角色 / schema 已存在就复用。**已有角色且没有显式给密码时不重置密码**：
- * 重跑脚本不该把正在用的连接串弄坏；要轮换请带
- * `ABI_WORKSPACE_WRITER_PASSWORD` / `ABI_WORKSPACE_RUNNER_PASSWORD`。
+ * 库 / 角色 / schema 已存在就复用。writer / runner 两个角色默认共用 `ABI_DB_PASSWORD`；
+ * 未设置时生成本次随机密码并随连接串一起打印。
  */
 import { DEFAULT_WORKSPACE_DB, provisionWorkspace } from "../src/server/workspace/provision";
 
@@ -45,21 +44,17 @@ function adminUrl(): string {
   return base.replace(/\/[^/?]+(\?|$)/, "/postgres$1");
 }
 
-function envPassword(key: string): string | undefined {
-  const v = process.env[key];
-  return v && v.length >= 8 ? v : undefined;
-}
-
 async function main() {
   const checkOnly = process.argv.includes("--check");
-  const writerPassword = envPassword("ABI_WORKSPACE_WRITER_PASSWORD");
-  const runnerPassword = envPassword("ABI_WORKSPACE_RUNNER_PASSWORD");
+  const quiet = process.argv.includes("--quiet");
+  /** writer / runner 共用平台库密码；未显式设置时由 provisionWorkspace 生成随机密码 */
+  const shared = process.env.ABI_DB_PASSWORD;
+  const passwords = shared && shared.length >= 8 ? { writerPassword: shared, runnerPassword: shared } : {};
 
   const result = await provisionWorkspace({
     adminUrl: adminUrl(),
     database: DB,
-    writerPassword,
-    runnerPassword,
+    ...passwords,
     // CLI 语义：没显式给密码就不动已有角色的密码
     resetExistingPasswords: false,
     checkOnly,
@@ -71,24 +66,24 @@ async function main() {
     return;
   }
 
+  if (quiet) {
+    // 容器初始化用它：密码已经由部署环境注入，不再把连接串 / 密码打进 docker logs
+    console.log("\n结果工作区初始化完成。");
+    return;
+  }
+
   if (result.generated.writer || result.generated.runner) {
     console.log("\n" + "=".repeat(72));
-    console.log("⚠ 以下密码是本次**新生成**的，只在这一次打印，请立刻写入 .env：");
-    if (result.generated.writer) console.log(`  ABI_WORKSPACE_WRITER_PASSWORD=${result.writerPassword}`);
-    if (result.generated.runner) console.log(`  ABI_WORKSPACE_RUNNER_PASSWORD=${result.runnerPassword}`);
-    console.log("  （角色已存在时重跑不会重新生成；要显式轮换请设置上面两个变量再跑一次）");
+    console.log("⚠ 本次生成了新的 workspace 角色密码，已包含在下面的连接串里，请保存到 .env。");
     console.log("=".repeat(72));
   }
 
   if (result.writerUrl && result.runnerUrl) {
-    console.log("\n在 .env 里配置（也可以直接填到「系统设置 → 结果工作区」）：");
+    console.log("\n在 .env 里配置：");
     console.log(`  ABI_WORKSPACE_URL=${result.writerUrl}`);
     console.log(`  ABI_WORKSPACE_RUNNER_URL=${result.runnerUrl}`);
   } else {
-    console.log(
-      "\n角色已存在且密码未改动：继续使用现有连接串即可。\n" +
-        "要轮换密码，带 ABI_WORKSPACE_WRITER_PASSWORD / ABI_WORKSPACE_RUNNER_PASSWORD 重跑一次。",
-    );
+    console.log("\n角色已存在且密码未改动：继续使用现有连接串即可。");
   }
 
   console.log("\n完成。");

@@ -12,6 +12,7 @@ import { db } from "@/server/db";
 import { conversations, governanceProposals, modelConfigs, turns } from "@/server/db/schema";
 import { and, desc, eq, sql } from "drizzle-orm";
 import { nowSeconds } from "@/lib/utils";
+import { finalAnswerMarkdown } from "@/lib/answer-text";
 import type { TaskEvidence, TaskInput, TaskOutcome, TaskPhase, TaskScope, TaskStep, TaskStatus, TraceItem } from "./run-stream";
 
 /** 会话模式：智能问数 / 资产治理（见 docs/ai-governance-design.md §2 决策 1） */
@@ -309,11 +310,20 @@ export async function loadConversationHistory(
 ): Promise<{ question: string; answer: string; sql?: string; tables?: string[] }[]> {
   const rows = await listTurns(conversationId, userId);
   return rows
-    .filter((t) => t.status !== "running" && (t.summary || t.explanation))
+    .filter((t) => t.status !== "running" && (t.outcome?.answer || t.summary || t.explanation))
     .slice(-limit)
     .map((t) => ({
       question: t.question,
-      answer: [t.summary, t.explanation].filter(Boolean).join("\n").slice(0, 2000),
+      /**
+       * 新数据直接取 Markdown 正文；旧数据回退 summary / explanation。
+       * 不能只用 `summary` + `explanation` 拼：新回答的 explanation 是空的，
+       * 而旧数据里可能还夹着被 300 字切开的 JSON 信封。
+       */
+      answer: finalAnswerMarkdown({
+        answer: t.outcome?.answer,
+        summary: t.summary,
+        explanation: t.explanation,
+      }).slice(0, 2000),
       sql: t.outcome?.query?.executedSql,
       tables: t.outcome?.evidence?.tables?.map((x) => x.name),
     }));

@@ -88,7 +88,7 @@ export async function registerRunRow(row: RunRow): Promise<void> {
     durationMs: row.durationMs,
     contextUsed: JSON.stringify(row.contextUsed ?? {}),
     errorMessage: row.errorMessage.slice(0, 2000),
-    createdAt: Date.now() / 1000,
+    createdAt: Math.floor(Date.now() / 1000),
     sourceRunIds: JSON.stringify(row.sourceRunIds ?? []),
     sourceTables: JSON.stringify(row.sourceTables ?? []),
     label: row.label ?? "",

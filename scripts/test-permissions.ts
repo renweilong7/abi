@@ -11,8 +11,8 @@
  * 新增的 `data:export` / `settings:write` 又没有一个角色拿到。
  */
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { ALL_PERMISSIONS, PERMISSIONS } from "../src/server/validation";
+import { BUILTIN_ROLES } from "../src/server/builtin-roles";
 
 let passed = 0;
 let failed = 0;
@@ -29,29 +29,9 @@ function test(name: string, fn: () => void) {
 
 const valid = new Set<string>(ALL_PERMISSIONS);
 
-/** 去掉行注释与块注释：只看真正会被执行的代码 */
-function stripComments(src: string): string {
-  return src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
-}
-
-/** 从 seed.ts 源码里抽出各角色的权限数组（它是唯一的内置角色定义处） */
-function seedRolePermissions(): Record<string, string[]> {
-  const src = readFileSync(new URL("./seed.ts", import.meta.url), "utf8");
-  const block = /const perm = \{([\s\S]*?)\n  \};/.exec(src);
-  assert.ok(block, "没找到 seed.ts 里的 perm 定义");
-  const out: Record<string, string[]> = {};
-  for (const m of block[1].matchAll(/(\w+):\s*(\[[\s\S]*?\]|"[^"]*"|Object\.keys\(PERMISSIONS\))/g)) {
-    const [, key, raw] = m;
-    // admin 用 "*" 表示全量，不是合法权限键，不参与逐键校验
-    if (raw.trim() === '"*"') continue;
-    if (raw.startsWith("Object.keys")) {
-      out[key] = [...ALL_PERMISSIONS];
-      continue;
-    }
-    out[key] = [...raw.matchAll(/"([^"]+)"/g)].map((x) => x[1]);
-  }
-  return out;
-}
+const roles: Record<string, string[]> = Object.fromEntries(
+  BUILTIN_ROLES.map((r) => [r.key, r.permissions] as [string, string[]]),
+);
 
 console.log("\n[权限清单]");
 
@@ -66,11 +46,10 @@ test("每个权限都有中文说明（管理页要展示）", () => {
   }
 });
 
-console.log("\n[seed 内置角色]");
+console.log("\n[内置角色]");
 
-test("seed 里出现的权限键全部是当前有效的", () => {
-  const roles = seedRolePermissions();
-  assert.ok(Object.keys(roles).length >= 4, `只解析到 ${Object.keys(roles).length} 个角色`);
+test("内置角色权限键全部是当前有效的", () => {
+  assert.ok(Object.keys(roles).length >= 4, `只定义了 ${Object.keys(roles).length} 个角色`);
   for (const [role, perms] of Object.entries(roles)) {
     const stale = perms.filter((p) => !valid.has(p));
     assert.equal(stale.length, 0, `角色 ${role} 含已下线的权限：${stale.join(", ")}`);
@@ -78,22 +57,21 @@ test("seed 里出现的权限键全部是当前有效的", () => {
 });
 
 test("每个内置角色至少有一个权限", () => {
-  for (const [role, perms] of Object.entries(seedRolePermissions())) {
+  for (const [role, perms] of Object.entries(roles)) {
     assert.ok(perms.length > 0, `角色 ${role} 是空的`);
   }
 });
 
-test("「演示·全放行」覆盖全部权限（开源版开箱即用）", () => {
-  const demo = seedRolePermissions().demo;
-  assert.ok(demo, "seed 里没有 demo 角色");
-  const missing = ALL_PERMISSIONS.filter((p) => !demo.includes(p));
-  assert.equal(missing.length, 0, `demo 角色缺少：${missing.join(", ")}`);
+test("管理员角色覆盖全部权限", () => {
+  const admin = roles.admin;
+  assert.ok(admin, "缺少 admin 角色");
+  const missing = ALL_PERMISSIONS.filter((p) => !admin.includes(p));
+  assert.equal(missing.length, 0, `admin 角色缺少：${missing.join(", ")}`);
 });
 
 test("受限角色不给管理类权限（最小权限不被破坏）", () => {
-  const roles = seedRolePermissions();
   const adminOnly = ["user:write", "model:write", "settings:write"];
-  for (const role of ["biz", "viewer"]) {
+  for (const role of ["biz_user", "viewer"]) {
     for (const p of adminOnly) {
       assert.ok(!roles[role]?.includes(p), `${role} 不应拥有 ${p}`);
     }
@@ -103,19 +81,7 @@ test("受限角色不给管理类权限（最小权限不被破坏）", () => {
 
 test("导出是独立权限，且不默认给只读访客", () => {
   assert.ok(valid.has("data:export"), "data:export 不在清单里");
-  assert.ok(!seedRolePermissions().viewer.includes("data:export"), "只读访客不应能导出");
-});
-
-console.log("\n[seed 不再手抄权限清单]");
-
-test("seed.ts 代码中没有残留的 glossary 权限键（注释里提及历史不算）", () => {
-  const src = stripComments(readFileSync(new URL("./seed.ts", import.meta.url), "utf8"));
-  assert.ok(!/glossary:(read|write)/.test(src), "seed.ts 仍引用已下线的 glossary:* 权限");
-});
-
-test("seed.ts 的权限来源是 validation.ts 的 PERMISSIONS", () => {
-  const src = readFileSync(new URL("./seed.ts", import.meta.url), "utf8");
-  assert.ok(src.includes("PERMISSIONS"), "seed.ts 应从 validation.ts 导入 PERMISSIONS");
+  assert.ok(!roles.viewer.includes("data:export"), "只读访客不应能导出");
 });
 
 console.log(`\n通过 ${passed} / ${passed + failed}`);

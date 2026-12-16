@@ -4,7 +4,7 @@
  *   npx tsx db/ecom/eval/run-e2e.ts --only E01,E03
  *   npx tsx db/ecom/eval/run-e2e.ts --model deepseek-chat --base https://api.deepseek.com/v1 --key sk-xxx
  *
- * 前提：ABI 的「模型管理」里已配置模型（data/eval/ecom-ability.db 里有一行 model_configs 且 status=ok），
+ * 前提：ABI 的「模型管理」里已配置模型（ABI_EVAL_SCHEMA 对应的平台库里有一行 model_configs 且 status=ok），
  *       或用 --key/--model/--base 直接传。没配置时脚本会自己造一行。
  *
  * 做法：被测用户（默认 admin）→ 用工具定义生成 function-calling → 多轮工具调用 loop（最多 8 轮）
@@ -13,7 +13,7 @@
  *
  * 说明：这是**评测脚本**，与 ABI 自身的 Agent 运行时无关；换模型即换基线，便于横向比较。
  */
-process.env.ABI_DB_FILE = process.env.ABI_DB_FILE ?? "data/eval/ecom-ability.db";
+process.env.ABI_DB_SCHEMA = process.env.ABI_EVAL_SCHEMA ?? "eval_ecom";
 
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -34,7 +34,7 @@ const { decrypt } = await import("../../../src/server/crypto");
 
 /* ---------------------------------------------------------------- 模型 */
 
-const rows = await db.select().from(modelConfigs).all();
+const rows = await db.select().from(modelConfigs);
 const picked = rows.find((r) => r.isDefault === 1) ?? rows[0];
 const baseUrl = (argOf("--base") ?? picked?.baseUrl ?? "").replace(/\/$/, "");
 const apiKey = argOf("--key") ?? (picked?.apiKey ? decrypt(picked.apiKey) : "");
@@ -44,12 +44,12 @@ if (!baseUrl || !apiKey || !model) {
   process.exit(2);
 }
 
-const [ds] = (await db.select().from(datasources).all()).filter((d) => d.type === "postgresql");
-const allUsers = await db.select().from(users).all();
+const [ds] = (await db.select().from(datasources)).filter((d) => d.type === "postgresql");
+const allUsers = await db.select().from(users);
 
 async function ctxOf(email: string) {
   const u = allUsers.find((x) => x.email === email)!;
-  const roleIds = (await db.select().from(userRoles).where(eq(userRoles.userId, u.id)).all()).map((r) => r.roleId);
+  const roleIds = (await db.select().from(userRoles).where(eq(userRoles.userId, u.id))).map((r) => r.roleId);
   return buildToolContext(
     { id: u.id, email: u.email, name: u.name, isAdmin: u.isAdmin === 1, roleIds, permissions: [] },
     { origin: "eval", enableAudit: false },

@@ -31,7 +31,7 @@ async function main() {
   const [admin] = await db.select().from(users).where(eq(users.isAdmin, 1)).limit(1);
   const [sample] = ds ? await db.select().from(objects).where(eq(objects.datasourceId, ds.id)).limit(1) : [];
   if (!ds || !admin || !sample) {
-    console.log("跳过：库里没有可用的数据源 / 管理员 / 表（先执行 npm run setup 与扫描）");
+    console.log("跳过：库里没有可用的数据源 / 管理员 / 表（先执行 npm run admin:create 与扫描）");
     return;
   }
 
@@ -61,7 +61,6 @@ async function main() {
       user,
       message: c.question,
       scope: { datasourceId: ds.id, datasourceName: ds.name },
-      structuredOutput: false,
       onEvent: (e) => {
         if (e.type === "tool_start") trace.push(e.tool);
         if (e.type === "error") trace.push(`ERROR:${e.message.slice(0, 80)}`);

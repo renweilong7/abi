@@ -7,23 +7,25 @@
 
 ## 1. 数据持久化
 
-所有配置（数据源、权限、目录、字段标签、指标、质量规则、会话与问数记录）都持久化在 `data/abi.db`（SQLite），
-**重启服务不会丢失**。注意区分：
+所有配置（用户、权限、治理资产、会话与问数记录等）都持久化在 **PostgreSQL** 的平台元数据库（连接串 `ABI_DB_URL`，Docker Compose 里是 `abi` 库），**重启服务不会丢失**。
+它与结果工作区（`mcp_workspace`）可以是同一个 Postgres 实例上的两个独立 database。
+
+注意区分：
 
 | 命令 | 行为 |
 | --- | --- |
-| `npm run dev` / `npm start` / 重启 | 读取已有 `data/abi.db`，**不动数据** |
-| `npm run setup`（或 `db:seed`） | 库不存在才初始化；**库已存在则只补建缺失的表结构，不写演示数据、不清空** |
-| `npm run db:reset` | **清库重建**，所有配置丢失 —— 仅在需要恢复演示环境时使用 |
+| `npm run dev` / `npm start` / 重启 | 读取已有 PostgreSQL 平台库，**不动数据**；启动钩子执行幂等结构检查与基线迁移 |
+| `npm run admin:create -- --email ...` | 创建或重置平台管理员；会先确保 schema 与内置角色就绪 |
+| `npm run db:reset` | **清空平台库并重建空库结构**，所有配置丢失；之后需重新执行 `admin:create` |
 
-> `data/` 已在 `.gitignore` 中排除，因此备份时请单独拷贝 `data/abi.db`（目录约定见 [`data/README.md`](../data/README.md)）。
-> 生产环境建议把 `data/` 挂载到持久卷，或改用 PostgreSQL / Turso（设置 `ABI_DB_URL`）。
+> 备份平台数据用 `pg_dump` 导出 `ABI_DB_URL` 对应的数据库。`data/` 只放本地 SQLite 数据源文件。
+> Docker Compose 把 `data/` 放在命名卷 `abi-data` 里，PostgreSQL 数据放在命名卷 `abi-postgres` 里；`docker compose down -v` 会同时清掉两者。
 
 ---
 
 ## 2. 结果工作区（多步分析需要，可选）
 
-`execute_sql` 每次成功执行都会把结果物化成一张 PG 表，放在**独立库** `mcp_workspace` 里（保留 24 小时）：
+`execute_sql` 每次成功执行都会把结果物化成一张 PG 表，放在**独立库** `mcp_workspace` 里（与平台库同实例、不同 database；Docker Compose 会自动初始化；保留 24 小时）：
 
 - 中间结果有了稳定的 `runId`，下一步用 `datasourceId='workspace'` + `FROM abi://<runId>` 二次计算，
   数据不经过模型上下文；
@@ -36,18 +38,11 @@
 export ABI_WORKSPACE_ADMIN_URL=postgres://postgres:<pw>@127.0.0.1:5432/postgres
 npm run db:workspace        # 会生成两个低权限账号的密码并只打印一次
 
-# 2) 二选一填连接串：
-
-#    A. 前端配置（推荐）：管理员登录 → 系统设置 → 结果工作区
-#       填 writer / runner 两个连接串，点「测试连接」验证后保存，**立即生效、无需重启**。
-#       连接串加密存在平台库里，页面上只显示脱敏形态。
-
-#    B. 环境变量（适合容器化部署 / 配置注入）：
-#       ABI_WORKSPACE_URL=postgres://workspace_writer:<pw>@127.0.0.1:5432/mcp_workspace
-#       ABI_WORKSPACE_RUNNER_URL=postgres://workspace_runner:<pw>@127.0.0.1:5432/mcp_workspace
+# 2) 填环境变量（ Docker Compose 会自动注入；非 Compose 部署改完需重启应用）
+#    ABI_WORKSPACE_URL=postgres://workspace_writer:<pw>@127.0.0.1:5432/mcp_workspace
+#    ABI_WORKSPACE_RUNNER_URL=postgres://workspace_runner:<pw>@127.0.0.1:5432/mcp_workspace
 ```
 
-> 两者同时存在时**以界面配置为准**，环境变量作为兜底（清空界面配置即回落到环境变量）。
 
 隔离是怎么做的（详见 `docs/multi-step-analysis-landing.md`）：
 
@@ -109,7 +104,9 @@ ABI_MCP_TOKEN=abi_pat_xxx npm run mcp:stdio
 ## 5. 验证与已知限制
 
 ```bash
-npm test        # 25 组单元测试，覆盖：
+# DB 用例需要一个测试用 PostgreSQL（每个脚本建自己的 schema，不会碰平台库 public）
+ABI_TEST_DB_URL=postgres://postgres:<pw>@127.0.0.1:5432/abi_test npm test
+# 25 组单元测试，覆盖：
                 #   SQL 闸门 / AST / 行级过滤 / 列级遮蔽 / 授权匹配
                 #   检索词表与元数据搜索 · 业务口径召回 · 表级默认筛选改写与宽表下推
                 #   业务粒度 · 结果工作区 · 导出 · 会话与轮次持久化 · 个人令牌 · 设置
@@ -117,21 +114,17 @@ npm test        # 25 组单元测试，覆盖：
 npm run test:agent   # 端到端 Agent 测试（需要可用的大模型）
 ```
 
-演示环境可直接对比不同角色的同一问题：
-以 `admin@abi.local` 与 `east@abi.local` 分别问「按大区统计销售额」，可看到后者 SQL 中多出
-`AND o.customer_id IN (...)` 且数值更小；问「客户的邮箱和电话」则两边的结果列均为 `******`。
-
 **当前测试没有覆盖的范围**（上线前需自行补验）：
 
 - 并发：未做多用户并发压测，也未验证同一数据源被多个会话同时问数时的表现；
-- 数据量：仅在千行量级的演示库上验证，未在百万行以上的真实表上验证执行耗时与内存；
+- 数据量：仅在千行量级的测试库上验证，未在百万行以上的真实表上验证执行耗时与内存；
 - 外部依赖：真实大模型的调用成功率、结构化答案解析的鲁棒性只有 `test:agent` 一条端到端用例；
-- 部署形态：SQLite 元数据库在单实例下验证通过，**多实例共享同一元数据库、或把 `data/` 放在网络盘上均未验证**；
-- 数据源：MySQL / PostgreSQL / ClickHouse 的连接与扫描由对应驱动实现，但上述测试以 SQLite 演示库为主。
+- 部署形态：平台元数据库已切到 PostgreSQL，Docker Compose 形态可用；但轮次/提问/提案的等待状态仍在进程内存里，**多实例横向扩容（需要 sticky routing 或外置状态）未验证**；
+- 数据源：MySQL / PostgreSQL / ClickHouse 的连接与扫描由对应驱动实现，但上述测试以 SQLite 测试库为主。
 
 > 单元测试脚本数量以 `package.json` 的 `test` 字段为准（`scripts/test-*.ts`，其中 `test-agent-e2e.ts` 不在 `npm test` 里）。
 
-除单元测试外，`db/ecom/` 有一套**独立于演示库**的电商场景评测集（18 张表 + 视图，含口径陷阱、扇出、脏数据、权限矩阵），用真实工具链路跑 L1 工具契约 / L2 充分性 / L3 端到端：
+除单元测试外，`db/ecom/` 有一套**独立于平台测试库**的电商场景评测集（18 张表 + 视图，含口径陷阱、扇出、脏数据、权限矩阵），用真实工具链路跑 L1 工具契约 / L2 充分性 / L3 端到端：
 
 ```bash
 bash db/ecom/reset.sh              # 建被测业务库（PG）

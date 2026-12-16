@@ -30,7 +30,7 @@ import {
   objects,
   semanticRelations,
 } from "@/server/db/schema";
-import { and, desc, eq, inArray, or } from "drizzle-orm";
+import { and, desc, eq, inArray, ne, or } from "drizzle-orm";
 import { newId, nowSeconds, parseJson } from "@/lib/utils";
 import type { SessionUser } from "@/server/auth";
 import { can } from "@/server/auth";
@@ -338,6 +338,27 @@ export async function createProposal(params: {
 export type DraftStageResult =
   | { status: "staged"; draftId: string; preview: ProposalPreview; appended: boolean }
   | { status: "noop"; preview: ProposalPreview; message: string };
+
+/**
+ * 本轮（turnId）已经提交过几份提案。
+ *
+ * 额度按**轮**算：用户新问一轮 → 新 turnId → 自动从 0 开始，不需要谁去重置内存。
+ * 以数据库为真相也意味着进程重启 / 跨进程续跑不会把同一轮已用的额度丢掉。
+ * 草稿不算（只有真正进入审批的提案才占额度）。
+ */
+export async function countSubmittedProposalsOfTurn(conversationId: string, turnId: string): Promise<number> {
+  const rows = await db
+    .select({ id: governanceProposals.id })
+    .from(governanceProposals)
+    .where(
+      and(
+        eq(governanceProposals.conversationId, conversationId),
+        eq(governanceProposals.turnId, turnId),
+        ne(governanceProposals.status, "draft"),
+      ),
+    );
+  return rows.length;
+}
 
 /** 当前轮次是否已有一份草稿 */
 export async function getDraftRowOfTurn(

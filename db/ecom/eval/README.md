@@ -12,8 +12,8 @@
 # 1. 准备业务库（约 20 秒）
 bash db/ecom/reset.sh
 
-# 2. 准备「评测专用的」平台库（data/eval/ecom-ability.db，不影响 data/abi.db）
-npx tsx db/ecom/eval/setup.ts
+# 2. 准备「评测专用的」平台 schema（默认 eval_ecom；同一 PostgreSQL 实例里的独立 schema，不影响平台 public）
+ABI_EVAL_SCHEMA=eval_ecom npx tsx db/ecom/eval/setup.ts
 
 # 3. 体检：确认治理配置真的生效（默认筛选/脱敏/行级/权限）
 npx tsx db/ecom/eval/check-env.ts
@@ -28,8 +28,8 @@ npx tsx db/ecom/eval/run.ts --json            # 机器可读，便于 CI/对比
 npx tsx db/ecom/eval/run-e2e.ts --only E01,E03 --base https://api.deepseek.com/v1 --key sk-xxx --model deepseek-chat
 ```
 
-> `setup.ts` 每次都会重建 `data/eval/ecom-ability.db`（有护栏：只允许落在 `data/eval/` 下），
-> 所以你正在用的 ABI（`data/abi.db`）不会被污染。
+> `setup.ts` 每次都会重建 `ABI_EVAL_SCHEMA` 指定的 schema（默认 `eval_ecom`，且拒绝使用 `public`），
+> 所以你正在用的 ABI 平台库（`ABI_DB_URL` 下的 `public`）不会被污染。
 
 ---
 

@@ -16,6 +16,7 @@ import {
   Cpu,
   History,
   Settings2,
+  ScrollText,
   KeyRound,
   LogOut,
   X,
@@ -61,7 +62,10 @@ const NAV: NavGroup[] = [
     items: [
       { href: "/admin/users", label: "用户与角色", icon: Users, perm: "user:read" },
       { href: "/admin/models", label: "模型管理", icon: Cpu, perm: "model:write" },
-      { href: "/admin/settings", label: "审计与系统", icon: Settings2, perm: "audit:read" },
+      // 运行参数（检索 / 结果工作区）与审计日志拆成两个入口：
+      // 前者要的是 settings:write，后者要的是 audit:read，不再互相卡权限
+      { href: "/admin/settings", label: "系统设置", icon: Settings2, perm: "settings:write" },
+      { href: "/admin/audit", label: "审计日志", icon: ScrollText, perm: "audit:read" },
       // 个人设置：与「系统管理」区分开 —— 这是每个用户自己的凭证，不需要管理员权限
       { href: "/settings/tokens", label: "访问令牌", icon: KeyRound },
     ],

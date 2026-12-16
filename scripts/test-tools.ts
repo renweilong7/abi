@@ -20,6 +20,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TEMP_DB_SCRIPT } from "./fixtures/browse-catalog-tempdb";
 import { SEARCH_FIXTURE_SCRIPT } from "./fixtures/search-assets-tempdb";
+import { dropSchema, resetSchema } from "./test-db";
 import { client, db } from "../src/server/db";
 import { datasources, fieldTags, objects, userRoles, users } from "../src/server/db/schema";
 import { loadAllColumns } from "../src/server/fields/read";
@@ -531,8 +532,10 @@ if (!hasRealData) {
    * 下面三条断言把这个「唯一来源」钉住。
    */
   await test("业务域唯一来源：objects 表已没有 domain 列（防止有人再加回来）", async () => {
-    const info = await client.execute("PRAGMA table_info(objects)");
-    const has = (info.rows as unknown as { name: string }[]).some((r) => String(r.name) === "domain");
+    const info = await client.execute(
+      "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'objects'",
+    );
+    const has = (info.rows as unknown as { column_name: string }[]).some((r) => String(r.column_name) === "domain");
     assert.equal(has, false, "objects.domain 又被加回来了：表级业务域必须只由列标签推导");
   });
 
@@ -617,20 +620,21 @@ console.log("\n[browse_catalog：临时库里的业务域与部分授权]");
 
 /**
  * 真实库里常常没有派生字段、也没有打过标签的列，这几条路径无法覆盖。
- * 这里在临时 SQLite 里造一份最小数据集，由**独立进程**消费
- * （`ABI_DB_FILE` 指向临时文件，结束后删除），不碰 data/abi.db：
+ * 这里在测试库的临时 schema 里造一份最小数据集，由**独立进程**消费
+ * （`ABI_DB_SCHEMA` 指向临时 schema，结束后删除），不碰真实平台库：
  *   - 业务域由**列标签**推导（objects.domain 只作历史值，停用标签不产生域）
  *   - 业务口径不再是浏览对象（它没有归属表），assetType=metric 必须被拒绝
  *   - 部分授权时，不可见的表只给数量，不出现表名
  */
 const tempDir = mkdtempSync(join(tmpdir(), "abi-browse-"));
+const browseSchema = await resetSchema("tools_browse");
 // .cts：CommonJS，便于用 require(绝对路径) 加载项目的 TS 模块（由 tsx 注册）
 const tempScript = join(tempDir, "browse-catalog-tempdb.cts");
 writeFileSync(tempScript, TEMP_DB_SCRIPT(join(import.meta.dirname, "..")));
 try {
   const out = execFileSync(process.execPath, [join(import.meta.dirname, "../node_modules/tsx/dist/cli.mjs"), tempScript], {
     stdio: "pipe",
-    env: { ...process.env, ABI_DB_FILE: join(tempDir, "abi.db") },
+    env: { ...process.env, ABI_DB_SCHEMA: browseSchema },
     cwd: join(import.meta.dirname, ".."),
     encoding: "utf8",
   });
@@ -644,6 +648,7 @@ try {
     `  ✗ 临时库：业务域由列标签推导 / 口径不可浏览 / 部分授权只给数量\n    ${String(err.stderr ?? "").trim() || err.message || ""}`.slice(0, 2000),
   );
 } finally {
+  await dropSchema(browseSchema);
   rmSync(tempDir, { recursive: true, force: true });
 }
 
@@ -653,18 +658,19 @@ try {
 console.log("\n[search_assets：临时库里的业务口径、域与数据源范围]");
 
 /**
- * 真实 data/abi.db 里**没有任何业务口径**，§3 的口径召回路径无从验证。
+ * 真实平台库里**没有任何业务口径**，§3 的口径召回路径无从验证。
  * 这里用 `scripts/fixtures/search-assets-tempdb.ts` 在独立进程里造一个临时 SQLite：
  * 域（含继承域 / 停用域 / 未归类）、按输入表判域、跨数据源口径、失效绑定、部分授权。
  * 断言写在夹具脚本内部（它需要真实执行 search_assets 的完整链路）。
  */
 const fixtureDir = mkdtempSync(join(tmpdir(), "abi-search-"));
+const searchSchema = await resetSchema("tools_search");
 const fixtureScript = join(fixtureDir, "search-assets-tempdb.cts");
 writeFileSync(fixtureScript, SEARCH_FIXTURE_SCRIPT(join(import.meta.dirname, "..")));
 try {
   const out = execFileSync(process.execPath, [join(import.meta.dirname, "../node_modules/tsx/dist/cli.mjs"), fixtureScript], {
     stdio: "pipe",
-    env: { ...process.env, ABI_DB_FILE: join(fixtureDir, "abi.db") },
+    env: { ...process.env, ABI_DB_SCHEMA: searchSchema },
     cwd: join(import.meta.dirname, ".."),
     encoding: "utf8",
   });
@@ -678,6 +684,7 @@ try {
     `  ✗ 临时库：口径自有分数 / 输入绑定 / 按输入表判域 / datasourceIds 硬过滤 / 失效绑定 / 越权不外泄\n    ${String(err.stderr ?? "").trim() || err.message || ""}`.slice(0, 3000),
   );
 } finally {
+  await dropSchema(searchSchema);
   rmSync(fixtureDir, { recursive: true, force: true });
 }
 

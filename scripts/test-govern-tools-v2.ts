@@ -11,13 +11,8 @@
  *   - 权限：metric:write 只能暂存口径，看不到表 / 字段工具
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-
-const dir = mkdtempSync(join(tmpdir(), "abi-govtools-"));
-process.env.ABI_DB_FILE = join(dir, "test.db");
-
+const { setupTestSchema, cleanupTestSchema } = await import("./test-db");
+const schema = await setupTestSchema("govern_tools_v2");
 const { client } = await import("../src/server/db");
 const { ensureSchema } = await import("../src/server/db/ddl");
 const { migrate } = await import("../src/server/db/migrate");
@@ -150,7 +145,7 @@ const ctx = {
 } as never;
 
 function apiFor() {
-  return { session: { closed: false, proposalCount: 0 }, emitProposal: () => {} };
+  return { session: { closed: false }, emitProposal: () => {} };
 }
 
 async function fingerprint(): Promise<string> {
@@ -769,5 +764,5 @@ await test("discardDraft 只删 draft，不碰资产表", async () => {
 
 console.log(`\n${failed === 0 ? "全部通过" : "存在失败"}：${passed} passed, ${failed} failed`);
 
-rmSync(dir, { recursive: true, force: true });
+await cleanupTestSchema(schema);
 process.exit(failed === 0 ? 0 : 1);

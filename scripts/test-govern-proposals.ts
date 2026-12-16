@@ -15,21 +15,16 @@
  *   5. **审计一致**：apply / revert 的审计能通过 `via=ai_proposal proposalId=` /
  *      `via=ai_revert` 回溯到具体提案
  *
- * 全程在临时 SQLite 里跑（`ABI_DB_FILE`），不碰 data/abi.db。
+ * 全程在测试库的独立 schema 里跑（需要 ABI_TEST_DB_URL / ABI_DB_URL），不碰真实平台库。
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-
-const dir = mkdtempSync(join(tmpdir(), "abi-gov-"));
-process.env.ABI_DB_FILE = join(dir, "test.db");
-
+const { setupTestSchema, cleanupTestSchema } = await import("./test-db");
+const schema = await setupTestSchema("govern_proposals");
 const { client } = await import("../src/server/db");
 const { ensureSchema } = await import("../src/server/db/ddl");
 const { migrate } = await import("../src/server/db/migrate");
 const { ALL_TOOLS } = await import("../src/server/tools/registry");
-const { expandProposal, createProposal, applyProposal, rejectProposal, revertProposal, getProposalView, RevertConflictError } =
+const { expandProposal, createProposal, applyProposal, rejectProposal, revertProposal, getProposalView, countSubmittedProposalsOfTurn, RevertConflictError } =
   await import("../src/server/govern/proposals");
 const { GovernError } = await import("../src/server/govern/audit-meta");
 const { treeReferencesColumn } = await import("../src/server/govern/conflicts");
@@ -73,7 +68,7 @@ await ins("INSERT INTO datasources (id,name,type,status) VALUES (?,?,?,?)", ["ds
 
 /** 两个域：公有数据（空说明，待完善）与财务结算（有默认域） */
 await ins("INSERT INTO domains (id,key,name,description,core_entities,enabled,sort_order,created_at,updated_at) VALUES (?,?,?,?,?,1,0,0,0)", [
-  // key 用测试专属前缀：migrate() 会写入 DOMAIN_SEEDS 基线（含 finance），别撞车
+  // key 用测试专属前缀，避免和已有业务域撞车
   "dom_pub", "t_public_data", "公有数据", "", "[]",
 ]);
 await ins("INSERT INTO domains (id,key,name,description,core_entities,enabled,sort_order,created_at,updated_at) VALUES (?,?,?,?,?,1,1,0,0)", [
@@ -546,8 +541,32 @@ await test("条件树引用检测覆盖嵌套分组与大小写", () => {
   assert.equal(treeReferencesColumn("", "status"), false);
 });
 
+/* ------------------------------------------------------------------ 7. 提案额度 */
+
+console.log("\n[提案额度：按轮计数，不跨轮累计]");
+
+await test("同一轮只统计已提交的提案（草稿不算），新一轮的计数为 0", async () => {
+  const conv = "conv_quota";
+  const turn = "turn_quota_1";
+  for (const [id, status] of [
+    ["prop_q1", "pending"],
+    ["prop_q2", "rejected"],
+    ["prop_q3", "applied"],
+    ["prop_q_draft", "draft"],
+  ]) {
+    await ins(
+      `INSERT INTO governance_proposals
+         (id, conversation_id, turn_id, user_id, title, status, operations_json, preview_json)
+       VALUES (?, ?, ?, ?, ?, ?, '[]', '{}')`,
+      [id, conv, turn, "u_admin", id, status],
+    );
+  }
+  assert.equal(await countSubmittedProposalsOfTurn(conv, turn), 3, "3 份已提交 + 1 份草稿 → 只算 3");
+  assert.equal(await countSubmittedProposalsOfTurn(conv, "turn_quota_2"), 0, "新一轮（新 turnId）重新从 0 计数");
+});
+
 /* ------------------------------------------------------------------ 收尾 */
 
-rmSync(dir, { recursive: true, force: true });
+await cleanupTestSchema(schema);
 console.log(`\n${failed === 0 ? "全部通过" : "存在失败"}：${passed} passed, ${failed} failed, 0 skipped`);
 process.exit(failed === 0 ? 0 : 1);

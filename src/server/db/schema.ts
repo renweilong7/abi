@@ -1,5 +1,5 @@
 /**
- * ABI 平台元数据库（SQLite / libSQL）
+ * ABI 平台元数据库（PostgreSQL）
  *
  * 系统自身的数据存放于此，业务数据仍保存在被纳管的各类数据源里。
  * 表结构即平台的核心领域模型：
@@ -10,15 +10,15 @@
  *   语义层      semantic_relations（同义词已并入表/字段的别名；semantic_tables 已并入 objects.enabled）
  *   智能问数    model_configs / conversations / turns / query_runs
  */
-import { sqliteTable, text, integer, real, index, uniqueIndex } from "drizzle-orm/sqlite-core";
+import { pgTable, text, integer, doublePrecision, index, uniqueIndex } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 
-const now = sql`(unixepoch())`;
+const now = sql`(floor(extract(epoch from now())))::integer`;
 const id = () => text("id").primaryKey();
 
 /* ------------------------------------------------------------------ 组织与权限 */
 
-export const users = sqliteTable("users", {
+export const users = pgTable("users", {
   id: id(),
   email: text("email").notNull().unique(),
   name: text("name").notNull(),
@@ -28,7 +28,7 @@ export const users = sqliteTable("users", {
   createdAt: integer("created_at").notNull().default(now),
 });
 
-export const roles = sqliteTable("roles", {
+export const roles = pgTable("roles", {
   id: id(),
   key: text("key").notNull().unique(), // system 角色保留 key
   name: text("name").notNull(),
@@ -38,7 +38,7 @@ export const roles = sqliteTable("roles", {
   createdAt: integer("created_at").notNull().default(now),
 });
 
-export const userRoles = sqliteTable(
+export const userRoles = pgTable(
   "user_roles",
   {
     userId: text("user_id").notNull(),
@@ -52,7 +52,7 @@ export const userRoles = sqliteTable(
  * 行级：按 datasource 上的字段注入 WHERE（例如 org = '华东'）
  * 列级：对敏感类字段做遮蔽（mask）或直接禁止（deny）
  */
-export const scopes = sqliteTable("scopes", {
+export const scopes = pgTable("scopes", {
   id: id(),
   name: text("name").notNull(),
   description: text("description").notNull().default(""),
@@ -62,7 +62,7 @@ export const scopes = sqliteTable("scopes", {
 });
 
 /** 数据集授权：用户/角色 能问哪些 datasource 的哪些 table（table 为 * 表示整库） */
-export const datasourceGrants = sqliteTable(
+export const datasourceGrants = pgTable(
   "datasource_grants",
   {
     id: id(),
@@ -78,7 +78,7 @@ export const datasourceGrants = sqliteTable(
 
 /* ------------------------------------------------------------------ 数据接入 */
 
-export const datasources = sqliteTable("datasources", {
+export const datasources = pgTable("datasources", {
   id: id(),
   name: text("name").notNull(),
   type: text("type").notNull(), // clickhouse | mysql | postgresql | sqlite
@@ -107,7 +107,7 @@ export const datasources = sqliteTable("datasources", {
   createdAt: integer("created_at").notNull().default(now),
 });
 
-export const scanRuns = sqliteTable(
+export const scanRuns = pgTable(
   "scan_runs",
   {
     id: id(),
@@ -129,7 +129,7 @@ export const scanRuns = sqliteTable(
 
 /* ------------------------------------------------------------------ 数据目录 */
 
-export const objects = sqliteTable(
+export const objects = pgTable(
   "objects",
   {
     id: id(),
@@ -153,8 +153,8 @@ export const objects = sqliteTable(
     aliases: text("aliases").notNull().default("[]"),
     /** 表关键词：检索线索，**不保义**（与字段关键词同一定义），JSON string[] */
     keywords: text("keywords").notNull().default("[]"),
-    rowCount: real("row_count"),
-    sizeBytes: real("size_bytes"),
+    rowCount: doublePrecision("row_count"),
+    sizeBytes: doublePrecision("size_bytes"),
     /**
      * 业务域**不在这里**（历史上有过 objects.domain，已删除）。
      *
@@ -257,7 +257,7 @@ export const objects = sqliteTable(
  * 现在：字段只描述**物理列**，语义资产是独立的 `business_definitions`（见上）。
  * `kind` 列作为历史残留保留（恒为 `native`），读取侧一律按原生字段处理。
  */
-export const fields = sqliteTable(
+export const fields = pgTable(
   "fields",
   {
     id: id(),
@@ -296,7 +296,7 @@ export const fields = sqliteTable(
 );
 
 /** 原生字段：数据库里真实存在的列 */
-export const nativeFields = sqliteTable(
+export const nativeFields = pgTable(
   "native_fields",
   {
     fieldId: text("field_id").primaryKey(),
@@ -333,7 +333,7 @@ export const nativeFields = sqliteTable(
  *   - 不保存公式 AST / 可执行 SQL / 输出格式 / 自动展开规则；
  *   - 不配置固定输出粒度，粒度由模型按问题与字段治理信息判断。
  */
-export const businessDefinitions = sqliteTable(
+export const businessDefinitions = pgTable(
   "business_definitions",
   {
     id: id(),
@@ -396,7 +396,7 @@ export const businessDefinitions = sqliteTable(
  * 悬空绑定的口径不能作为可执行依据下发（见 search-assets.ts 的输入解析），
  * 并且**不要**尝试「按同名字段自动改绑」：那会把业务口径悄悄指向另一列。
  */
-export const businessDefinitionInputs = sqliteTable(
+export const businessDefinitionInputs = pgTable(
   "business_definition_inputs",
   {
     id: text("id").primaryKey(),
@@ -448,7 +448,7 @@ export const businessDefinitionInputs = sqliteTable(
  * source = foreign_key 时表示由扫描从源库物理外键同步而来，人工可以禁用；
  * source = manual 时由人工在表详情里创建。
  */
-export const semanticRelations = sqliteTable(
+export const semanticRelations = pgTable(
   "semantic_relations",
   {
     id: id(),
@@ -526,7 +526,7 @@ export const semanticRelations = sqliteTable(
  * 两者正交。历史上「域」是藏在 `field_tags.domain` 里的——但那让域无法承载
  * 描述与边界，且 8/9 的标签 domain 就等于自己的名字，纯冗余。
  */
-export const domains = sqliteTable("domains", {
+export const domains = pgTable("domains", {
   id: id(),
   /** 稳定标识：建好后不改，供 Agent 与 API 引用（如 aftersales） */
   key: text("key").notNull().unique(),
@@ -561,7 +561,7 @@ export const domains = sqliteTable("domains", {
  *
  * 列标签只能人工维护：不从表级继承、不做回填、不自动生成。
  */
-export const fieldTags = sqliteTable(
+export const fieldTags = pgTable(
   "field_tags",
   {
     id: id(),
@@ -578,34 +578,16 @@ export const fieldTags = sqliteTable(
   // 违反「一个概念一个家」。域已独立成 domains 表，表归属由 objects.domainId 表达。
 );
 
-/**
- * 域的基线：新建库时写入，让「域」这个概念开箱就有几个可用的起点。
- *
- * 注意这里只是**空壳**：description 与 coreEntities 都是空的，需要治理人员按
- * 自己的业务补全。空 description 的域对模型几乎没有价值（它只能看到一个名字），
- * 所以界面上应当把「没写说明的域」显式标出来。
- */
-export const DOMAIN_SEEDS: { key: string; name: string; description: string }[] = [
-  { key: "trade", name: "销售交易", description: "订单、成交、售后等交易类数据" },
-  { key: "customer", name: "客户主数据", description: "客户、会员、用户身份类数据" },
-  { key: "product", name: "商品主数据", description: "商品、SKU、类目类数据" },
-  { key: "finance", name: "财务结算", description: "支付、发票、结算类数据" },
-  { key: "supply", name: "供应链", description: "库存、仓储、物流类数据" },
-  { key: "hr", name: "人力资源", description: "员工、组织、人事类数据" },
-  { key: "behavior", name: "行为分析", description: "访问、埋点、事件类数据" },
-  { key: "marketing", name: "营销运营", description: "活动、优惠券、投放类数据" },
-];
-
 /* ------------------------------------------------------------------ 智能问数 */
 
-export const modelConfigs = sqliteTable("model_configs", {
+export const modelConfigs = pgTable("model_configs", {
   id: id(),
   name: text("name").notNull(),
   provider: text("provider").notNull().default("openai-compatible"),
   baseUrl: text("base_url").notNull().default("https://api.deepseek.com/v1"),
   model: text("model").notNull().default("deepseek-chat"),
   apiKey: text("api_key").notNull().default(""), // 加密存储
-  temperature: real("temperature").notNull().default(0),
+  temperature: doublePrecision("temperature").notNull().default(0),
   maxTokens: integer("max_tokens").notNull().default(2048),
   isDefault: integer("is_default").notNull().default(0),
   status: text("status").notNull().default("unknown"), // ok | error | unknown
@@ -614,7 +596,7 @@ export const modelConfigs = sqliteTable("model_configs", {
   createdAt: integer("created_at").notNull().default(now),
 });
 
-export const conversations = sqliteTable(
+export const conversations = pgTable(
   "conversations",
   {
     id: id(),
@@ -660,7 +642,7 @@ export const conversations = sqliteTable(
 
 
 /** 每一次问数的运行记录，用于审计、回放和“热门问题” */
-export const queryRuns = sqliteTable(
+export const queryRuns = pgTable(
   "query_runs",
   {
     id: id(),
@@ -739,7 +721,7 @@ export const queryRuns = sqliteTable(
   (t) => [index("run_user_idx").on(t.userId, t.createdAt)],
 );
 
-export const auditLogs = sqliteTable(
+export const auditLogs = pgTable(
   "audit_logs",
   {
     id: id(),
@@ -783,7 +765,7 @@ export type ColumnRule = {
  *   - 权限严格继承用户（`user_id`），不额外授权 —— 不存在「token 权限 > 用户权限」
  *   - 可吊销（保留记录供审计）、可设有效期
  */
-export const personalTokens = sqliteTable(
+export const personalTokens = pgTable(
   "personal_tokens",
   {
     id: id(),
@@ -818,7 +800,7 @@ export const personalTokens = sqliteTable(
  *
  * 关系：`conversation_id` → conversations.id（同一用户的会话才能写入，由服务层校验）。
  */
-export const turns = sqliteTable(
+export const turns = pgTable(
   "turns",
   {
     id: id(),
@@ -891,7 +873,7 @@ export const turns = sqliteTable(
  *
  * **提案 ≠ 执行**：模型只能写 `pending`，任何资产表在用户点「确认应用」前零改动。
  */
-export const governanceProposals = sqliteTable(
+export const governanceProposals = pgTable(
   "governance_proposals",
   {
     id: id(), // prop_xxx
@@ -948,7 +930,7 @@ export type GovernanceProposalRow = typeof governanceProposals.$inferSelect;
  * 用于「运行期可调、无需改代码」的开关与阈值，例如检索 TopN。
  * 读路径带进程内缓存，写路径负责失效。
  */
-export const appSettings = sqliteTable("app_settings", {
+export const appSettings = pgTable("app_settings", {
   key: text("key").primaryKey(),
   /** JSON 值 */
   value: text("value").notNull(),

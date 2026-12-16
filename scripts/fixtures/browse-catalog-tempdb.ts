@@ -5,8 +5,8 @@
  * 「业务域由列标签推导」「指标按涉及的表归属」「部分授权只给数量」三条路径就无从验证。
  *
  * 这里把一份最小数据集写成**脚本文本**：由 `test-tools.ts` 落盘到临时目录，
- * 在**独立进程**里用 `ABI_DB_FILE` 指向临时 SQLite 执行，然后删除。
- * 这样既不碰 `data/abi.db`，也不会与真实库在同一个进程里抢连接。
+ * 在**独立进程**里用 `ABI_DB_SCHEMA` 指向测试库的临时 schema 执行，然后删除。
+ * 这样既不碰真实平台库，也不会与主测试进程抢表。
  *
  * 数据（全部为虚构）：
  *   数据源 ds_trade（sales 库）/ ds_hr（hr 库）
@@ -178,9 +178,12 @@ async function main() {
   eq(unc.items.map((i) => i.name).sort(), ["legacy_sales"], "(未分类) 过滤应精确命中未指定域的表");
 
   /* ---- 1b) 域是表级单值：objects.domain_id 指向 domains.id ---- */
-  const info = await client.execute("PRAGMA table_info(objects)");
-  if (info.rows.some((r) => String(r.name) === "domain")) fail("objects 表不该再有 domain 列（旧的多值字符串）");
-  if (!info.rows.some((r) => String(r.name) === "domain_id")) fail("objects 应有 domain_id 列");
+  const info = await client.execute(
+    "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'objects'",
+  );
+  const hasCol = (name) => info.rows.some((r) => String(r.column_name) === name);
+  if (hasCol("domain")) fail("objects 表不该再有 domain 列（旧的多值字符串）");
+  if (!hasCol("domain_id")) fail("objects 应有 domain_id 列");
 
   /* ---- 2) 业务口径不再是浏览对象（§3：口径只按关键词检索，没有归属表） ---- */
   const viaMetric = await runTool(getToolDef("browse_catalog"), { assetType: "metric" }, adminCtx);

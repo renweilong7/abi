@@ -9,18 +9,18 @@
  *
  * 失败策略：**不再静默吞掉**。schema 与代码不一致时继续运行，只会把问题推迟成
  * 运行时的 "no such column"，那比启动期报错难排查得多。
- * 唯一的例外是「库还没初始化」——那是 npm run db:seed 的正常前置状态。
+ * 唯一的例外是「数据库尚未就绪」——保留给首次启动或连接暂不可用的场景。
  */
 export async function register() {
   if (process.env.NEXT_RUNTIME !== "nodejs") return;
   try {
-    const { client } = await import("./server/db");
+    const { pool } = await import("./server/db");
     const { ensureSchema } = await import("./server/db/ddl");
     const { migrate, cleanMachineTranslatedNames, verifySchema } = await import("./server/db/migrate");
     const { recoverOrphanTurns } = await import("./server/agent/turns");
 
     // 首次启动库文件可能还不存在：先把表建出来，否则 migrate 的补列无从下手
-    await ensureSchema((sql) => client.execute(sql));
+    await ensureSchema((sql) => pool.query(sql));
     const applied = await migrate();
     const missing = await verifySchema();
     const cleaned = await cleanMachineTranslatedNames(false);
@@ -61,13 +61,13 @@ export async function register() {
       // 不抛错（避免整个应用起不来），但必须在终端里显眼
       console.error(
         `[abi] ⚠️ 数据库结构与代码不一致，缺列：${missing.join(", ")}\n` +
-          `     相关页面会出现 "no such column"。请重启服务或执行 npm run db:seed 以重新迁移。`,
+          `     相关页面会因缺列直接报错。请重启服务以重新执行迁移。`,
       );
     }
   } catch (e) {
     const msg = (e as Error).message ?? String(e);
-    if (/no such table/i.test(msg)) {
-      // 空库/尚未 seed：交给 npm run db:seed 创建，属正常情况
+    if (/no such table|relation .* does not exist/i.test(msg)) {
+      // 数据库尚未就绪：交给启动钩子下一次执行，属正常情况
       console.log(`[abi] 启动迁移跳过（数据库未初始化）: ${msg}`);
       return;
     }

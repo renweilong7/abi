@@ -19,7 +19,8 @@ const { deriveWaitingStatus, upsertProposal } = await import(
   "../src/app/(console)/chat/use-conversation-stream"
 );
 const { awaitingLabel } = await import("../src/app/(console)/chat/conversation-stream");
-import type { ProposalView, TurnItem, TurnQuestion } from "../src/app/(console)/chat/chat-types";
+const { groupProposalOps, isBatchProposal } = await import("../src/app/(console)/chat/proposal-groups");
+import type { ProposalOp, ProposalView, TurnItem, TurnQuestion } from "../src/app/(console)/chat/chat-types";
 
 let passed = 0;
 let failed = 0;
@@ -177,6 +178,115 @@ await test("同一轮多份提案：upsert 只覆盖同 id 的那一份，不丢
   assert.equal(t.proposals?.find((p) => p.id === "prop_a")?.status, "applied");
   assert.equal(t.proposals?.find((p) => p.id === "prop_b")?.status, "pending");
   assert.equal(t.status, "waiting", "prop_b 仍 pending，轮次仍应 waiting");
+});
+
+console.log("\n[批量提案分组：一堆配置卡不能直接铺在聊天里]");
+
+function op(patch: Partial<ProposalOp> & Pick<ProposalOp, "opIndex" | "op" | "label">): ProposalOp {
+  return { items: [], skippedAlreadyMatched: 0, ...patch };
+}
+
+function item(id: string, conflict = false) {
+  return {
+    itemId: id,
+    tableName: "t_order",
+    diffs: [],
+    ...(conflict ? { conflict: { level: "warn" as const, reasons: ["被引用"] } } : {}),
+  };
+}
+
+await test("20 个同类型目标级操作归成 1 组（不是 20 张卡）", () => {
+  const ops = Array.from({ length: 20 }, (_, i) =>
+    op({
+      opIndex: i,
+      op: "table.set_grain",
+      label: `配置业务粒度 t_${i}`,
+      target: {
+        targetId: `obj_${i}`,
+        entityType: "table",
+        label: `t_${i}`,
+        before: { grain: "" },
+        after: { grain: "id" },
+        diffs: [{ field: "grain", before: "", after: "id" }],
+      },
+    }),
+  );
+  assert.equal(isBatchProposal(ops), true);
+  const groups = groupProposalOps(ops);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0]!.label, "业务粒度");
+  assert.equal(groups[0]!.targetOps.length, 20);
+  assert.equal(groups[0]!.changeCount, 20);
+});
+
+await test("同类型的多批明细合并成一组并按 itemId 区分", () => {
+  const ops = [
+    op({
+      opIndex: 0,
+      op: "column.batch_patch",
+      label: "6 个字段取消召回",
+      items: Array.from({ length: 6 }, (_, i) => item(`0:${i}`)),
+    }),
+    op({
+      opIndex: 1,
+      op: "column.batch_patch",
+      label: "3 个字段取消召回",
+      items: Array.from({ length: 3 }, (_, i) => item(`1:${i}`)),
+    }),
+  ];
+  assert.equal(isBatchProposal(ops), true, "9 条明细属于批量");
+  const groups = groupProposalOps(ops);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0]!.itemCount, 9);
+  assert.equal(groups[0]!.items[0]!.item.itemId, "0:0");
+  assert.equal(groups[0]!.ops.length, 2);
+});
+
+await test("冲突明细排在组内最前，并正确计数", () => {
+  const ops = [
+    op({
+      opIndex: 0,
+      op: "column.batch_patch",
+      label: "字段配置",
+      items: [item("0:ok"), item("0:conflict", true), item("0:ok2")],
+    }),
+  ];
+  const groups = groupProposalOps(ops);
+  assert.equal(groups[0]!.conflictCount, 1);
+  assert.equal(groups[0]!.items[0]!.item.itemId, "0:conflict");
+});
+
+await test("不同类型分开成组；小提案不走批量折叠", () => {
+  const domainOp = op({
+    opIndex: 0,
+    op: "domain.update",
+    label: "完善业务域「销售」",
+    target: {
+      targetId: "dom_1",
+      entityType: "domain",
+      label: "销售",
+      before: { description: "旧" },
+      after: { description: "新" },
+      diffs: [{ field: "description", before: "旧", after: "新" }],
+    },
+  });
+  const grainOp = op({
+    opIndex: 1,
+    op: "table.set_grain",
+    label: "配置业务粒度 t_order",
+    target: {
+      targetId: "obj_1",
+      entityType: "table",
+      label: "t_order",
+      before: { grain: "" },
+      after: { grain: "id" },
+      diffs: [{ field: "grain", before: "", after: "id" }],
+    },
+  });
+  assert.equal(isBatchProposal([domainOp, grainOp]), false);
+  const groups = groupProposalOps([domainOp, grainOp]);
+  assert.equal(groups.length, 2);
+  assert.equal(groups[1]!.label, "业务粒度");
 });
 
 console.log(`\n${failed === 0 ? "全部通过" : "存在失败"}：${passed} passed, ${failed} failed, 0 skipped`);

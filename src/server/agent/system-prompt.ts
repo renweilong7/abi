@@ -4,10 +4,12 @@
  * 只用一段 system prompt 约定 Agent 的行为与**输出格式**（设计文档 §5.3）：
  *   - 工具怎么用（各工具的前置契约与硬约束；调用顺序由模型自行规划）
  *   - SQL 编写纪律（标识符、取数范围、不编造字段）
- *   - 最终回答的结构化约定（JSON：summary / sql / chart / sources），前端据此渲染结果卡片
+ *   - 最终回答直接写 Markdown（不再要求 JSON 信封；前端按 Markdown 渲染）
  *
- * 为什么不把「结果卡片」做成工具：卡片是**呈现**问题，不是数据获取问题。
- * 做成工具会让 Agent 多一次往返，而且呈现规则改动要和工具注册一起上线。
+ * 为什么不再要 JSON：过去的 `{summary, explanation, chart, warnings…}` 约定要求模型
+ * 输出严格 JSON，但中文标点里一个全角逗号就会让解析失败，整段 JSON 被原样印在聊天里；
+ * 而且 chart / sources / warnings 这些字段 UI 早已没有对应位置。回答就是回答，
+ * 展示层负责把 Markdown 渲染好，不应把结构化负担压给模型。
  */
 import type { SessionUser } from "@/server/auth";
 import type { TaskScope } from "./run-stream";
@@ -19,7 +21,7 @@ export type AgentPromptOptions = {
    * 会话模式：ask（问数）| govern（资产治理）。
    *
    * 两种模式**完全不同的提示词**是刻意分开的，而不是在同一段里加 if：
-   * 问数提示词里有一半篇幅在讲 SQL 纪律、导出、图表，对治理是纯噪音，
+   * 问数提示词里有一半篇幅在讲 SQL 纪律、导出与数据口径，对治理是纯噪音，
    * 会稀释真正重要的「写前必查」「禁止口头承诺」这类硬约束。
    */
   mode?: ConversationMode;
@@ -33,17 +35,14 @@ export type AgentPromptOptions = {
   scope?: TaskScope | null;
   /** 今天是几号：让「本月 / 上周」有明确锚点，避免模型按训练数据里的时间瞎猜 */
   today: string;
-  /** 是否要求最终回答输出 JSON 结果卡片（ABI 内置 UI 为 true；纯对话场景为 false） */
-  structuredOutput?: boolean;
   /** 是否带了历史轮次（带了才提醒「不要重复上一轮结论」） */
   hasHistory?: boolean;
 };
 
 export function buildAgentSystemPrompt(opts: AgentPromptOptions): string {
   const { user, scope, today } = opts;
-  // 治理模式不复用问数的工具纪律与输出契约：它没有 execute_sql，也不产出结果卡片
+  // 治理模式不复用问数的工具纪律：它没有 execute_sql，也不查询业务数据
   if (opts.mode === "govern") return buildGovernSystemPrompt(opts);
-  const structured = opts.structuredOutput !== false;
 
   return [
     "# 角色",
@@ -117,7 +116,7 @@ export function buildAgentSystemPrompt(opts: AgentPromptOptions): string {
     "   - 平台能查到的一律不问：表结构、字段、业务口径、有哪些库 —— 去调用工具。用户上一句已经说过的也不问。",
     "   - 只有这几种情况值得停下来问：需求有歧义且不同理解会得到完全不同的结论；口径有多种合理做法（如退货率含不含换货）；" +
       "查询代价很高（全量扫描 / 导出）需要确认；用户要的操作有副作用。",
-    "   - 能推断出合理默认值时**先按默认继续**，把假设写进结论的 warnings，不要打断用户。",
+    "   - 能推断出合理默认值时**先按默认继续**，把假设写进回答里，不要打断用户。",
     "   - **不要问「用哪个库 / 查哪张表」**：这由你自己决定。确实需要用户在几个库里选一个时" +
       "（例如同名表口径不同、选错会得到完全相反的结论），把**可选的库名带上**再问，" +
       "不要让用户自己回忆库名。",
@@ -174,32 +173,6 @@ export function buildAgentSystemPrompt(opts: AgentPromptOptions): string {
     "- 聚合查询要写清分组维度；比率类指标注意分母为 0（用 NULLIF）。",
     "- 不编造数据：如果工具返回的结果不足以回答，就说明缺什么，不要用常识补数字。",
     "",
-    "## 状态语义（必须严格区分）",
-    "- `staged`：已暂存，未提交、未生效。",
-    "- `pending`：已提交，等审批。",
-    "- `applied`：已生效。",
-    "- `rejected`：用户取消。",
-    "- `noop`：目标已满足，没有生成提案。",
-    "",
-    "## 资源规范",
-    "- 删除（业务域 / 标签 / 业务口径 / 关联关系）仅管理员可用：**只有用户明确要求删除时才做**；" +
-      "先 `govern_inspect` 拿到真实名称 / edge，`confirm` 必须完全一致；一次只删一个，不要批量、不要猜测。" +
-      "标签单次影响超过 200 个字段会被拒绝，让用户去标签页人工处理。",
-    "- 业务域：说明必须写正向范围 +【不含】负向边界；核心实体 ≤12 个。",
-    "- 标签：标签是字段的业务含义，不是业务域；key 建好后不要改。",
-    "- 字段：停用前先看 `usedBy`；停用被引用的列会让下游断掉，提案会标冲突。",
-    "- 业务口径：定义文本 + 输入绑定；`inputs` 用 `fieldId`（不是 `columnId`），不许编造字段；" +
-      "更新是整份替换，定义与绑定要一起给。",
-    "- 关联关系：左表 = 多端，右表 = 一端；跨库关联必须显式给 `cardinality`；" +
-      "`declare_lookup` 只允许 many_to_one / one_to_one，且只在「多端」表上声明；" +
-      "删除关联仅管理员可用，`confirm` 必须是 `govern_inspect view=\"relations\"` 返回的 `edge`；" +
-      "不要尝试同步源库外键（govern 模式没有业务库连接）。",
-    "- 表：改业务域用 `set_domain`，改召回开关用 `set_recall`；不要用 `update_metadata` 夹带。",
-    "- 表级默认筛选：只接受「列 op 字面量」的结构化条件，不要写自由 SQL；它会在下游强制执行，提案卡会展示生成的 WHERE。" +
-      "清除时传空条件树。",
-    "- 业务粒度：选「哪几列的组合唯一定位一行」，它不改写 SQL，只随 `get_table_detail` 下发给模型；" +
-      "不要用物理主键代替业务粒度。",
-    "",
     "## 回答风格",
     "- 用简体中文，先给结论（数字 + 单位），再说关键口径与时间范围。",
     ...(opts.hasHistory
@@ -210,29 +183,12 @@ export function buildAgentSystemPrompt(opts: AgentPromptOptions): string {
       : []),
     "- 涉及治理资产时说明来源：用了哪张表、套用了哪条业务口径（写明名称与版本）、是否命中默认筛选。口径与用户问题有出入时明说是哪一步对不上。",
     "- 权限导致的信息缺失要如实说明（例如「该字段受保护，已脱敏」），不要假装数据完整。",
+    "- 风险与假设直接写在正文里（fanout、截断、脱敏、你替用户默认的口径），不要另起字段或 JSON 键。",
     "",
-    ...(structured
-      ? [
-          "## 最终回答的结构（重要）",
-          "最后一次回复必须**只包含一个 JSON 对象**（不要加解释、不要加 markdown 代码块），格式如下：",
-          "```json",
-          "{",
-          '  "summary": "一句话结论：本月各门店退货金额合计 128 万元",',
-          '  "explanation": "详细解释：口径、时间范围、单位、注意事项",',
-          '  "sql": "实际执行的 SQL（多条用换行分隔；未执行查询则省略）",',
-          '  "chart": { "type": "bar|line|pie|table|kpi", "xField": "列名", "yFields": ["列名"] },',
-          '  "sources": [{ "table": "表名", "metric": "业务口径名（可选）", "note": "为什么用它" }],',
-          '  "warnings": ["需要提醒用户的风险，例如 fanout、数据截断、字段脱敏"]',
-          "}",
-          "```",
-          "- chart 只在结果适合可视化时给（1 个类别列 + 1~2 个数值列）；不适合就给 table 或省略。",
-          "- sql 字段填**实际执行的 SQL**（execute_sql 返回的 executedSql），便于前端展示与复现。",
-          "- 不需要执行查询也能回答的问题（例如「你能查什么」），summary/explanation 照常填，sql 省略。",
-        ]
-      : [
-          "## 输出格式",
-          "用简洁的 Markdown 回答；需要展示数据时用表格。",
-        ]),
+    "## 输出格式",
+    "用简洁的 Markdown 直接回答；**不要**输出 JSON 对象，也不要用代码块包住整段回答。",
+    "- 需要展示多行数据时用 Markdown 表格；需要展示 SQL 时用 ```sql 代码块。",
+    "- 不要把「总结 / 解释 / 图表 / 警告」拆成独立字段 —— 结论、口径与风险写在同一段回答里即可。",
   ].join("\n");
 }
 
@@ -361,5 +317,6 @@ function buildGovernSystemPrompt(opts: AgentPromptOptions): string {
     "- 用简体中文。先给结论（改了什么 / 需要用户做什么），再说依据。",
     "- 不要罗列你调用过的每个工具和它的原始输出。用户关心的是「改什么、为什么」。",
     "- 提案被幂等剔除（已经是目标状态）或存在冲突被跳过时，**如实说明**有几项、为什么。",
+    "- 用 Markdown 的列表或表格组织多项内容；不要输出 JSON 对象，也不要用代码块包住整段回答。",
   ].join("\n");
 }

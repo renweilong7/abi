@@ -14,14 +14,14 @@
  * 如果工具直接返回、让用户在别的接口点，模型这一轮就永远不知道有没有真的执行，
  * 只能含糊地说「已提交，请去点确认」——那句含糊的话正是 §8.1 第 4 条要禁止的「口头承诺」。
  *
- * 进度上界：一次 run 最多提交 3 份提案（与 ask_user 的 MAX_ASKS_PER_RUN 同理，
- * 防止模型用「反复提交」代替把一件事说清楚）。
+ * 进度上界：一轮（turn）最多提交 3 份提案（与 ask_user 的 MAX_ASKS_PER_RUN 同理，
+ * 防止模型用「反复提交」代替把一件事说清楚）。额度按 turnId 查库计数，不跨轮累计。
  */
 import { z } from "zod";
 import { can } from "@/server/auth";
 import { ToolError, type ToolContext } from "@/server/tools/context";
 import { proposeGovernanceInput, type ProposeGovernanceResult } from "@/server/govern/proposal-types";
-import { createProposal, getProposalView } from "@/server/govern/proposals";
+import { countSubmittedProposalsOfTurn, createProposal, getProposalView } from "@/server/govern/proposals";
 import {
   closeProposalSession,
   proposalOutcomeMessage,
@@ -32,7 +32,7 @@ import {
 } from "@/server/govern/proposal-broker";
 import { MAX_OPS, MAX_BATCH_SIZE } from "@/server/govern/proposal-types";
 
-/** 一次 run 里最多提交几份提案 */
+/** 一轮（一次用户提问）里最多提交几份提案 */
 export const MAX_PROPOSALS_PER_RUN = 3;
 
 /**
@@ -60,13 +60,6 @@ export const proposeGovernanceHandler = async (
     throw new ToolError("提案通道不可用：当前不在治理会话中", "unsupported" as never);
   }
   const { session } = api;
-  if (session.proposalCount >= MAX_PROPOSALS_PER_RUN) {
-    throw new ToolError(
-      `本次对话已经提交过 ${MAX_PROPOSALS_PER_RUN} 份提案，不能再提交了。请用一句话总结已经提交的内容，让用户在对话记录里审批。`,
-      "invalid_input",
-    );
-  }
-
   const parsed = proposeGovernanceInput.safeParse(raw ?? {});
   if (!parsed.success) {
     const first = parsed.error.issues[0];
@@ -76,6 +69,18 @@ export const proposeGovernanceHandler = async (
   const input = parsed.data;
   if (!ctx.conversationId || !ctx.turnId) {
     throw new ToolError("提案需要会话与轮次信息，当前上下文缺失", "internal");
+  }
+
+  /**
+   * 额度按轮计算：查**这一轮**已经提交过几份（数据库是真相，跨进程续跑也不会丢）。
+   * 超过上限就收手，让用户先审已经生成的卡片。
+   */
+  const submitted = await countSubmittedProposalsOfTurn(ctx.conversationId, ctx.turnId);
+  if (submitted >= MAX_PROPOSALS_PER_RUN) {
+    throw new ToolError(
+      `本轮已经提交过 ${MAX_PROPOSALS_PER_RUN} 份提案，不能再提交了。请用一句话总结已经提交的内容，让用户在对话记录里审批。`,
+      "invalid_input",
+    );
   }
 
   /**
@@ -106,7 +111,6 @@ export const proposeGovernanceHandler = async (
     throw new ToolError(msg, "invalid_input");
   }
 
-  session.proposalCount += 1;
   api.emitProposal(created.row.id);
 
   const outcome = await waitForProposal(session, created.row.id, {});

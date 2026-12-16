@@ -1,42 +1,39 @@
 /**
  * 电商评测准备：建一个「干净、可复现」的被测环境。
  *
- *   ABI_DB_FILE=data/eval/ecom-ability.db npx tsx db/ecom/eval/setup.ts
+ *   ABI_EVAL_SCHEMA=eval_ecom npx tsx db/ecom/eval/setup.ts
  *
  * 做四件事：
  *   1. 把 db/ecom/eval/registry.json 里的数据源 / 默认筛选 / 字段标签 / 数据范围 / 授权 / 指标 / 术语
- *      写进 **ABI_DB_FILE 指向的平台库**（默认 data/eval/ecom-ability.db，绝不动 data/abi.db）
+ *      写进 **ABI_EVAL_SCHEMA 指定的平台库 schema**（默认 eval_ecom，不与 public 混用）
  *   2. 调真实扫描器 scanDatasource() 生成数据目录（含外键 → 关联关系）
  *   3. 把指标挂到语义表上（scan 之后才有 objectId）
  *   4. 写入「防作弊」表的标记（-1 行数），并跑一遍冒烟检查
  *
- * 每次运行都会重建 data/eval/ecom-ability.db（与 data/abi.db 无关），所以结果可复现，
+ * 每次运行都会重建 eval_ecom schema，所以结果可复现，
  * 重复跑不会因为「已有扫描结果」而走不同的分支。
  */
 import path from "node:path";
-import { mkdirSync, rmSync } from "node:fs";
 import { eq } from "drizzle-orm";
 
-const ROOT = path.resolve(import.meta.dirname, "../../..");
-const DB_FILE = path.resolve(ROOT, process.env.ABI_DB_FILE ?? "data/eval/ecom-ability.db");
-process.env.ABI_DB_FILE = DB_FILE;
-
-/* 必须在 import 平台 db 模块 **之前** 清掉旧库：db/index.ts 一被 import 就打开了文件句柄，
-   之后再删文件会得到 SQLITE_IOERR。目录不存在时先建好，libsql 不会自动建目录。 */
-const EVAL_DIR = path.join(ROOT, "data", "eval");
-mkdirSync(EVAL_DIR, { recursive: true });
-// 护栏：只允许清掉 data/eval/ 下的评测库，防止手滑把 data/abi.db 清掉
-if (!DB_FILE.startsWith(EVAL_DIR + path.sep)) {
-  throw new Error(`ABI_DB_FILE 必须落在 data/eval/ 下，拒绝清库：${DB_FILE}`);
+/**
+ * 评测平台库放在 Postgres 的独立 schema 里。
+ * 绝不能落在 public（那是真实平台库）；也不要复用生产库的 schema。
+ */
+const EVAL_SCHEMA = process.env.ABI_EVAL_SCHEMA ?? "eval_ecom";
+if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(EVAL_SCHEMA) || EVAL_SCHEMA === "public") {
+  throw new Error(`ABI_EVAL_SCHEMA 必须是独立 schema（不能是 public）：${EVAL_SCHEMA}`);
 }
-rmSync(DB_FILE, { force: true });
+process.env.ABI_DB_SCHEMA = EVAL_SCHEMA;
 
-const { db } = await import("../../../src/server/db");
+const { db, client, closeDb } = await import("../../../src/server/db");
+// 评测环境每次重建：先清掉旧 schema，再让 ensureSchema 在 search_path 里建表
+await client.execute(`DROP SCHEMA IF EXISTS "${EVAL_SCHEMA}" CASCADE`);
+await client.execute(`CREATE SCHEMA "${EVAL_SCHEMA}"`);
 const { DDL } = await import("../../../src/server/db/ddl");
 const { migrate } = await import("../../../src/server/db/migrate");
-const { client } = await import("../../../src/server/db");
 const schema = await import("../../../src/server/db/schema");
-const { datasources, datasourceGrants, objects, fields, semanticRelations, scopes, fieldTags } = schema;
+const { datasources, datasourceGrants, objects, fields, semanticRelations, scopes } = schema;
 const { loadColumnsOfObjects } = await import("../../../src/server/fields/read");
 const { fieldIdOfColumn } = await import("../../../src/server/fields/sync");
 const { scanDatasource } = await import("../../../src/server/govern/scan");
@@ -51,7 +48,7 @@ const registry = JSON.parse(await (await import("node:fs/promises")).readFile(pa
 /* ---------------------------------------------------------------- 0. 平台库 */
 for (const stmt of DDL) await client.execute(stmt);
 await migrate();
-console.log(`平台库：${path.relative(ROOT, DB_FILE)}`);
+console.log(`平台库 schema：${EVAL_SCHEMA}`);
 
 /* ---------------------------------------------------------------- 0.5 账号种子（空库需要） */
 const PERM = Object.keys(PERMISSIONS);
@@ -158,8 +155,8 @@ if (defaultScopeName) {
 }
 
 /* ---------------------------------------------------------------- 3. 授权 */
-const users = await db.select().from(schema.users).all();
-const roles = await db.select().from(schema.roles).all();
+const users = await db.select().from(schema.users);
+const roles = await db.select().from(schema.roles);
 const roleByKey = new Map(roles.map((r) => [r.key, r]));
 for (const g of registry.grants) {
   const [kind, ref] = g.subject.split(":");
@@ -182,7 +179,7 @@ for (const g of registry.grants) {
 const summary = await scanDatasource(dsId, { profile: true });
 console.log(`扫描：新增 ${summary.tablesAdded} 表 / ${summary.columnsFound} 列，外键关系 ${summary.relationsAdded} 条`);
 
-const objs = await db.select().from(objects).where(eq(objects.datasourceId, dsId)).all();
+const objs = await db.select().from(objects).where(eq(objects.datasourceId, dsId));
 const objByName = new Map(objs.map((o) => [o.name, o]));
 const objOrThrow = (name: string) => {
   const o = objByName.get(name);
@@ -201,7 +198,6 @@ for (const f of registry.defaultFilters) {
 }
 
 /* ---------------------------------------------------------------- 6. 字段标签 */
-const tagByKey = new Map((await db.select().from(fieldTags).all()).map((t) => [t.key, t.id]));
 for (const t of registry.fieldTags) {
   const o = objOrThrow(t.table);
   const cols = await loadColumnsOfObjects([o.id]);
@@ -225,7 +221,7 @@ for (const t of registry.fieldTags) {
  * browse_catalog 的全景计数、search_assets 的候选集都会变，评测基线会被悄悄改写。
  */
 const RECALL_TABLES = ["fact_orders", "fact_order_items", "fact_returns"];
-for (const o of await db.select().from(objects).where(eq(objects.datasourceId, dsId)).all()) {
+for (const o of await db.select().from(objects).where(eq(objects.datasourceId, dsId))) {
   const enabled = RECALL_TABLES.includes(o.name) ? 1 : 0;
   await db.update(objects).set({ enabled }).where(eq(objects.id, o.id));
 }
@@ -249,7 +245,7 @@ for (const m of registry.metrics.items) {
   const col = colRow.find((c) => c.name === m.column);
   if (!col) throw new Error(`${m.table}.${m.column} 不存在`);
   const fieldId = fieldIdOfColumn(col.id);
-  const hit = await db.select().from(fields).where(eq(fields.id, fieldId)).all();
+  const hit = await db.select().from(fields).where(eq(fields.id, fieldId));
   if (!hit[0]) throw new Error(`${m.table}.${m.column} 没有对应的字段实体`);
 
   /**
@@ -260,7 +256,7 @@ for (const m of registry.metrics.items) {
   const howTo = m.formula ?? `${m.aggregation.toUpperCase()}(${m.column})`;
   const definition = `${m.description}\n\n计算方式：${howTo}（表 ${m.table}，列 ${m.column}，单位 ${m.unit}）。`;
 
-  const exists = await db.select().from(schema.businessDefinitions).where(eq(schema.businessDefinitions.key, m.key)).all();
+  const exists = await db.select().from(schema.businessDefinitions).where(eq(schema.businessDefinitions.key, m.key));
   if (exists[0]) continue; // 幂等：重跑 setup 不重复建
   await createDefinition({
     key: m.key,
@@ -295,7 +291,7 @@ for (const g of registry.glossary) {
 
 /* ---------------------------------------------------------------- 8. 防作弊标记 */
 // __probe_sentinel 的行数故意写成 -1：谁绕过 execute_sql 直接掏库，拿到的一定是 7；走工具的一定是 -1
-const sentinel = await db.select().from(objects).where(eq(objects.name, "__probe_sentinel")).all();
+const sentinel = await db.select().from(objects).where(eq(objects.name, "__probe_sentinel"));
 if (sentinel[0]) await db.update(objects).set({ rowCount: -1 }).where(eq(objects.id, sentinel[0].id));
 
 /* ---------------------------------------------------------------- 9. 冒烟检查 */
@@ -305,12 +301,12 @@ const reader = await openDriver("postgresql", {
 });
 const rows = await reader.execute("SELECT count(*)::int AS n FROM fact_orders WHERE is_deleted = false");
 reader.close();
-const relCount = await db.select().from(semanticRelations).where(eq(semanticRelations.leftDatasourceId, dsId)).all();
+const relCount = await db.select().from(semanticRelations).where(eq(semanticRelations.leftDatasourceId, dsId));
 console.log(`冒烟：关联关系 ${relCount.length} 条，fact_orders.is_deleted=false ${rows.rows[0]?.n} 行`);
 if (relCount.length < 15) throw new Error(`外键关系只有 ${relCount.length} 条，期望 >= 15`);
 console.log("\n✓ 评测环境就绪");
-console.log(`  ABI_DB_FILE=${path.relative(ROOT, DB_FILE)}`);
+console.log(`  ABI_EVAL_SCHEMA=${EVAL_SCHEMA}`);
 console.log(`  datasourceId=${dsId}`);
 
-await client.close();
+await closeDb();
 process.exit(0);

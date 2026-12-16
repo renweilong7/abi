@@ -4,7 +4,7 @@
  * 三条池，**彼此不共享**（设计文档 §2.2）：
  *   - `writerPool`：建表 / 写入 / DROP / GC。用 `workspace_writer`。
  *   - `runnerPool`：执行模型 SQL 与读页。用 `workspace_runner`（只读 + RLS）。
- *   - 没有第三条：`resolveRunAccess` 查的是**元数据库**（SQLite），不在这里。
+ *   - 没有第三条：`resolveRunAccess` 查的是**平台元数据库**（PostgreSQL），不在这里。
  *
  * ## 为什么每个事务都要重设 SET LOCAL
  *
@@ -34,10 +34,9 @@ type Pools = { writer: Pool; runner: Pool | null; signature: string };
 const globalForWs = globalThis as unknown as { __abiWorkspace?: Pools };
 
 /**
- * 解析当前生效的连接串：**数据库配置优先，环境变量兜底**。
+ * 解析当前生效的连接串：只来自环境变量。
  *
- * 每次取池都会读一次配置（config.ts 里不缓存），但只有**签名变化**时才重建池 ——
- * 管理页保存后下一条查询就用新配置，不用重启。
+ * 每次取池都会读一次环境变量，只有**签名变化**时才重建池（配置变更后重启应用即可）。
  */
 type Resolved = { writer: string; runner: string | null; signature: string };
 
@@ -100,16 +99,16 @@ async function current(): Promise<Pools | null> {
  */
 export async function writerEnabled(): Promise<WorkspaceStatus> {
   const p = await current();
-  if (!p) return { enabled: false, reason: "结果工作区未配置（系统设置里填连接串，或设 ABI_WORKSPACE_URL）" };
+  if (!p) return { enabled: false, reason: "结果工作区未配置（请设置 ABI_WORKSPACE_URL）" };
   return { enabled: true };
 }
 
 /** 当前工作区是否可用（用于工具层决定「落盘 / 降级」） */
 export async function workspaceStatus(): Promise<WorkspaceStatus> {
   const p = await current();
-  if (!p) return { enabled: false, reason: "结果工作区未配置（系统设置里填连接串，或设 ABI_WORKSPACE_URL）" };
+  if (!p) return { enabled: false, reason: "结果工作区未配置（请设置 ABI_WORKSPACE_URL）" };
   if (!p.runner) {
-    return { enabled: false, reason: "缺少模型 SQL 的只读账号（系统设置里填 runner 连接串）" };
+    return { enabled: false, reason: "缺少模型 SQL 的只读账号（请设置 ABI_WORKSPACE_RUNNER_URL）" };
   }
   return { enabled: true };
 }
@@ -139,7 +138,7 @@ export async function withWriter<T>(opts: TxOptions, fn: (c: PoolClient) => Prom
  */
 export async function withRunner<T>(opts: TxOptions, fn: (c: PoolClient) => Promise<T>): Promise<T> {
   const pools = await current();
-  if (!pools?.runner) throw new Error("结果工作区未配置 runner 账号（系统设置或 ABI_WORKSPACE_RUNNER_URL）");
+  if (!pools?.runner) throw new Error("结果工作区未配置 runner 账号（请设置 ABI_WORKSPACE_RUNNER_URL）");
   return inTx(pools.runner, { ...opts, readOnly: true }, fn);
 }
 

@@ -87,7 +87,7 @@ async function ensureSettingsTable(): Promise<void> {
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL DEFAULT '{}',
       updated_by TEXT NOT NULL DEFAULT '',
-      updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+      updated_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER)
     )`,
   );
 }

@@ -9,17 +9,11 @@
  *   - 追问能读到同会话的历史（上下文延续的前提）
  *   - 会话归属校验：别人的会话一律当不存在
  *
- * 用临时数据库，不碰 data/abi.db。
+ * 用测试库的独立 schema，不碰真实平台库（需要 ABI_TEST_DB_URL / ABI_DB_URL）。
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-
-// 必须在 import db 之前设好文件路径
-const dir = mkdtempSync(join(tmpdir(), "abi-conv-"));
-process.env.ABI_DB_FILE = join(dir, "test.db");
-
+const { setupTestSchema, cleanupTestSchema } = await import("./test-db");
+const schema = await setupTestSchema("conversations");
 const { client } = await import("../src/server/db");
 const { ensureSchema } = await import("../src/server/db/ddl");
 const {
@@ -65,7 +59,6 @@ const input = (question: string, scope?: { datasourceId?: string; domain?: strin
 const outcome = (summary: string) => ({
   summary,
   explanation: "说明",
-  chart: { type: "table" as const },
   warnings: [],
 });
 
@@ -264,5 +257,5 @@ await test("轮次数与最近摘要反映最后一轮", async () => {
 });
 
 console.log(`\n${failed === 0 ? "全部通过" : "存在失败"}：${passed} passed, ${failed} failed`);
-rmSync(dir, { recursive: true, force: true });
+await cleanupTestSchema(schema);
 if (failed > 0) process.exit(1);

@@ -1,8 +1,8 @@
 /** * 评测环境体检：确认治理配置真的生效了（每条都是后面用例的前提）。
  *
- *   npx tsx db/ecom/eval/check-env.ts
+ *   npx tsx db/ecom/eval/check-env.ts（需先跑 setup.ts，平台库用 ABI_EVAL_SCHEMA）
  */
-process.env.ABI_DB_FILE = process.env.ABI_DB_FILE ?? "data/eval/ecom-ability.db";
+process.env.ABI_DB_SCHEMA = process.env.ABI_EVAL_SCHEMA ?? "eval_ecom";
 export {};
 
 const { db } = await import("../../../src/server/db");
@@ -18,17 +18,17 @@ const check = (ok: boolean, label: string, detail = "") => {
   if (!ok) bad++;
 };
 
-const sources = (await db.select().from(datasources).all()).filter((d) => d.type === "postgresql");
+const sources = (await db.select().from(datasources)).filter((d) => d.type === "postgresql");
 check(sources.length === 1, "平台库里只有一个 PG 数据源", sources.map((s) => s.name).join(","));
 const ds = sources[0];
 
 const { list } = await loadDefaultFilters(ds.id, "postgres");
 check(list.length === 2, "表级默认筛选已配置", list.map((f) => `${f.name} => ${f.sql}`).join(" | "));
 
-const allUsers = await db.select().from(users).all();
+const allUsers = await db.select().from(users);
 const ctxOf = async (email: string) => {
   const u = allUsers.find((x) => x.email === email)!;
-  const roleIds = (await db.select().from(userRoles).where(eq(userRoles.userId, u.id)).all()).map((r) => r.roleId);
+  const roleIds = (await db.select().from(userRoles).where(eq(userRoles.userId, u.id))).map((r) => r.roleId);
   return buildToolContext({ id: u.id, email: u.email, name: u.name, isAdmin: u.isAdmin === 1, roleIds, permissions: [] }, { origin: "eval", enableAudit: false });
 };
 const browse = async (email: string) => {

@@ -1,14 +1,14 @@
 /**
  * search_assets 检索夹具（临时 SQLite 库）
  *
- * 为什么需要它：真实 `data/abi.db` 里**一条业务口径都没有**，
+ * 为什么需要它：真实平台库的数据里**一条业务口径都没有**，
  * docs/business-definitions-design.md §3 的「口径自有分数 / 输入绑定 / 按输入表判定域 /
  * datasourceIds 硬过滤 / 越权整条不下发」整条路径无从验证。
  * 而 `db/ecom/eval` 需要 PG 业务库，链路太重。
  *
  * 所以这里把一份最小数据集写成脚本文本，由 `scripts/test-tools.ts` 落盘到临时目录，
- * 在**独立进程**里用 `ABI_DB_FILE` 指向临时 SQLite 执行，然后删除。
- * 不碰 `data/abi.db`，也不与真实库抢连接。
+ * 在**独立进程**里用 `ABI_DB_SCHEMA` 指向测试库的临时 schema 执行，然后删除。
+ * 不碰真实平台库，也不与主测试进程抢表。
  *
  * 数据（全部虚构）：
  *   数据源  ds_trade（交易库）/ ds_vpp（储能库）

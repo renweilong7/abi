@@ -48,7 +48,7 @@ const PERM_GROUPS: { title: string; keys: string[] }[] = [
   { title: "数据问数", keys: ["ask:use", "data:export", "audit:read"] },
   { title: "数据资产", keys: ["catalog:read", "catalog:write", "source:read", "source:write", "scan:run", "semantic:read", "semantic:write"] },
   { title: "数据治理", keys: ["metric:read", "metric:write", "quality:read", "quality:write"] },
-  { title: "系统管理", keys: ["user:read", "user:write", "model:write"] },
+  { title: "系统管理", keys: ["user:read", "user:write", "model:write", "settings:write"] },
 ];
 
 export function AccessPage({

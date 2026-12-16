@@ -1,6 +1,9 @@
 /**
  * DDL —— 由 schema.ts 手工映射，保持与 drizzle schema 一一对应。
- * 使用 IF NOT EXISTS，可重复执行；seed 时用来初始化空库。
+ * 使用 IF NOT EXISTS，可重复执行；启动钩子与初始化脚本用它初始化空库。
+ *
+ * 平台库已切到 PostgreSQL；时间戳仍是 INTEGER 秒（与 schema.ts 的 integer 列一一对应），
+ * 默认值用 `FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER` 而不是 SQLite 的 unixepoch()。
  */
 export const DDL: string[] = [
   `CREATE TABLE IF NOT EXISTS users (
@@ -10,7 +13,7 @@ export const DDL: string[] = [
     password_hash TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'active',
     is_admin INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    created_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER)
   )`,
   `CREATE TABLE IF NOT EXISTS roles (
     id TEXT PRIMARY KEY,
@@ -19,7 +22,7 @@ export const DDL: string[] = [
     description TEXT NOT NULL DEFAULT '',
     permissions TEXT NOT NULL DEFAULT '[]',
     is_system INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    created_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER)
   )`,
   `CREATE TABLE IF NOT EXISTS user_roles (
     user_id TEXT NOT NULL,
@@ -32,7 +35,7 @@ export const DDL: string[] = [
     description TEXT NOT NULL DEFAULT '',
     row_rules TEXT NOT NULL DEFAULT '[]',
     column_rules TEXT NOT NULL DEFAULT '[]',
-    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    created_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER)
   )`,
   `CREATE TABLE IF NOT EXISTS datasource_grants (
     id TEXT PRIMARY KEY,
@@ -57,7 +60,7 @@ export const DDL: string[] = [
     default_scope_id TEXT,
     default_domain_id TEXT NOT NULL DEFAULT '',
     created_by TEXT,
-    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    created_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER)
   )`,
   `CREATE TABLE IF NOT EXISTS scan_runs (
     id TEXT PRIMARY KEY,
@@ -71,7 +74,7 @@ export const DDL: string[] = [
     profiled_tables INTEGER NOT NULL DEFAULT 0,
     message TEXT NOT NULL DEFAULT '',
     log TEXT NOT NULL DEFAULT '[]',
-    started_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    started_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER),
     finished_at INTEGER
   )`,
   `CREATE INDEX IF NOT EXISTS scan_ds_idx ON scan_runs(datasource_id)`,
@@ -86,12 +89,12 @@ export const DDL: string[] = [
     description TEXT NOT NULL DEFAULT '',
     aliases TEXT NOT NULL DEFAULT '[]',
     keywords TEXT NOT NULL DEFAULT '[]',
-    row_count REAL,
-    size_bytes REAL,
+    row_count DOUBLE PRECISION,
+    size_bytes DOUBLE PRECISION,
     owner TEXT NOT NULL DEFAULT '',
     certified INTEGER NOT NULL DEFAULT 0,
     popularity INTEGER NOT NULL DEFAULT 0,
-    last_synced_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    last_synced_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER),
     synced_comment TEXT NOT NULL DEFAULT '',
     time_dimension TEXT NOT NULL DEFAULT '',
     default_filter TEXT NOT NULL DEFAULT '[]',
@@ -120,7 +123,7 @@ export const DDL: string[] = [
     aliases TEXT NOT NULL DEFAULT '[]',
     keywords TEXT NOT NULL DEFAULT '[]',
     tags TEXT NOT NULL DEFAULT '[]',
-    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    created_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER)
   )`,
   // 原生字段在同表内 key 唯一；派生字段不归属表，不参与该约束
   `CREATE UNIQUE INDEX IF NOT EXISTS fields_uq ON fields(object_id, key) WHERE object_id IS NOT NULL`,
@@ -154,7 +157,7 @@ export const DDL: string[] = [
     effective_from INTEGER NOT NULL DEFAULT 0,
     owner TEXT NOT NULL DEFAULT '',
     review_needed INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    created_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER)
   )`,
   `CREATE INDEX IF NOT EXISTS business_definitions_enabled_idx ON business_definitions(enabled)`,
   `CREATE TABLE IF NOT EXISTS business_definition_inputs (
@@ -184,8 +187,8 @@ export const DDL: string[] = [
     display_columns TEXT NOT NULL DEFAULT '[]',
     description TEXT NOT NULL DEFAULT '',
     created_by TEXT NOT NULL DEFAULT '',
-    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
-    updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+    created_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER),
+    updated_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER)
   )`,
   `CREATE INDEX IF NOT EXISTS rel_left_idx ON semantic_relations(left_table_id)`,
   `CREATE INDEX IF NOT EXISTS rel_right_idx ON semantic_relations(right_table_id)`,
@@ -201,8 +204,8 @@ export const DDL: string[] = [
     core_entities TEXT NOT NULL DEFAULT '[]',
     enabled INTEGER NOT NULL DEFAULT 1,
     sort_order INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
-    updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+    created_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER),
+    updated_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER)
   )`,
   `CREATE TABLE IF NOT EXISTS field_tags (
     id TEXT PRIMARY KEY,
@@ -211,7 +214,7 @@ export const DDL: string[] = [
     description TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1,
     sort_order INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    created_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER)
   )`,
   `CREATE TABLE IF NOT EXISTS model_configs (
     id TEXT PRIMARY KEY,
@@ -220,13 +223,13 @@ export const DDL: string[] = [
     base_url TEXT NOT NULL DEFAULT '',
     model TEXT NOT NULL DEFAULT '',
     api_key TEXT NOT NULL DEFAULT '',
-    temperature REAL NOT NULL DEFAULT 0,
+    temperature DOUBLE PRECISION NOT NULL DEFAULT 0,
     max_tokens INTEGER NOT NULL DEFAULT 2048,
     is_default INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'unknown',
     status_message TEXT NOT NULL DEFAULT '',
     last_tested_at INTEGER,
-    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    created_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER)
   )`,
   `CREATE TABLE IF NOT EXISTS conversations (
     id TEXT PRIMARY KEY,
@@ -238,8 +241,8 @@ export const DDL: string[] = [
     context TEXT NOT NULL DEFAULT '{}',
     clarify_checkpoint TEXT NOT NULL DEFAULT '',
     pinned INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
-    updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+    created_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER),
+    updated_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER)
   )`,
   `CREATE INDEX IF NOT EXISTS conv_user_idx ON conversations(user_id, updated_at)`,
   `CREATE TABLE IF NOT EXISTS query_runs (
@@ -256,7 +259,7 @@ export const DDL: string[] = [
     tokens INTEGER NOT NULL DEFAULT 0,
     context_used TEXT NOT NULL DEFAULT '{}',
     error_message TEXT NOT NULL DEFAULT '',
-    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    created_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER),
     -- 多步分析：结果表台账（见 docs/multi-step-analysis-landing.md §2.1）
     source_run_ids TEXT NOT NULL DEFAULT '[]',
     source_tables TEXT NOT NULL DEFAULT '[]',
@@ -267,11 +270,17 @@ export const DDL: string[] = [
     error_code TEXT NOT NULL DEFAULT '',
     cache_active INTEGER NOT NULL DEFAULT 0,
     expires_at INTEGER NOT NULL DEFAULT 0,
-    scope_key TEXT NOT NULL DEFAULT ''
+    scope_key TEXT NOT NULL DEFAULT '',
+    -- 产出这条结果的轮次 / 导出 SQL 与可导出标记
+    turn_id TEXT NOT NULL DEFAULT '',
+    export_sql TEXT NOT NULL DEFAULT '',
+    export_ready INTEGER NOT NULL DEFAULT 0
   )`,
   `CREATE INDEX IF NOT EXISTS run_user_idx ON query_runs(user_id, created_at)`,
   `CREATE INDEX IF NOT EXISTS run_user_list_idx ON query_runs(user_id, datasource_id, created_at DESC)`,
   `CREATE INDEX IF NOT EXISTS run_gc_idx ON query_runs(expires_at) WHERE cache_active = 1`,
+  // 资产面板按轮次取「这一句提问跑过哪些查询」
+  `CREATE INDEX IF NOT EXISTS run_turn_idx ON query_runs(turn_id) WHERE turn_id != ''`,
   `CREATE TABLE IF NOT EXISTS audit_logs (
     id TEXT PRIMARY KEY,
     user_id TEXT,
@@ -281,7 +290,7 @@ export const DDL: string[] = [
     target_id TEXT NOT NULL DEFAULT '',
     detail TEXT NOT NULL DEFAULT '',
     ip TEXT NOT NULL DEFAULT '',
-    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    created_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER)
   )`,
   `CREATE INDEX IF NOT EXISTS audit_time_idx ON audit_logs(created_at)`,
   `CREATE TABLE IF NOT EXISTS turns (
@@ -304,7 +313,7 @@ export const DDL: string[] = [
     agent_messages TEXT NOT NULL DEFAULT '[]',
     error TEXT NOT NULL DEFAULT '',
     duration_ms INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    created_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER)
   )`,
   `CREATE INDEX IF NOT EXISTS turns_conv_idx ON turns(conversation_id, seq)`,
   `CREATE INDEX IF NOT EXISTS turns_user_idx ON turns(user_id, created_at)`,
@@ -323,7 +332,7 @@ export const DDL: string[] = [
     before_snapshot_json TEXT NOT NULL DEFAULT '[]',
     user_edits_json TEXT NOT NULL DEFAULT '{}',
     error_message TEXT NOT NULL DEFAULT '',
-    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    created_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER),
     resolved_at INTEGER,
     reverted_at INTEGER
   )`,
@@ -337,7 +346,7 @@ export const DDL: string[] = [
     token_hash TEXT NOT NULL UNIQUE,
     last4 TEXT NOT NULL DEFAULT '',
     note TEXT NOT NULL DEFAULT '',
-    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    created_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER),
     last_used_at INTEGER,
     expires_at INTEGER,
     revoked_at INTEGER
@@ -347,7 +356,7 @@ export const DDL: string[] = [
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL DEFAULT '{}',
     updated_by TEXT NOT NULL DEFAULT '',
-    updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+    updated_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER)
   )`,
 ];
 

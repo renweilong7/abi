@@ -308,7 +308,7 @@ export const proposeGovernanceInput = z.object({
 ### 8.1 治理模式专用 System Prompt（`src/server/agent/system-prompt.ts`）
 
 将 `buildAgentSystemPrompt` 按 `mode: "ask" | "govern"` 分支，`govern` 模式下：
-1. **不输出 SQL 与 Chart 约束**：移除 `execute_sql` / `export_data` / `abi://` 与 `chart` 格式要求；最终回答可用简洁 Markdown 或 `{ summary, explanation, warnings }`（不强求 SQL）。
+1. **不输出 SQL 与 Chart 约束**：移除 `execute_sql` / `export_data` / `abi://` 与 `chart` 格式要求；最终回答用简洁 Markdown（不强求 SQL，也不要求 JSON 信封）。
 2. **写前必查纪律**：任何修改前必须先用 `govern_inspect` 摸清当前状态（库名 vs Schema 名、现有域描述、已有字段状态）。
 3. **语义撰写规范**（内嵌在 prompt 中，确保模型生成的质量对齐平台规范）：
    * 业务域 `description`（≤500 字）须明确写出**正向范围 + `【不含】` 负向边界**（参考 [domain-client.tsx](file:///Users/renyi/code/abi/src/app/%28console%29/domains/domain-client.tsx#L150)）；

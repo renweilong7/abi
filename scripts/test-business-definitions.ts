@@ -6,28 +6,20 @@
  * 覆盖 docs/business-definitions-design.md 中**不依赖真实业务数据**的部分：
  *   - 校验：名称 / 定义必填、绑定只许原生字段、变量名唯一、key 不重复、标签须在词表内（阶段 B）
  *   - 失效与「不可作为可执行依据」的判定：字段删掉后绑定 stale，不静默改绑（§4 / §7 场景 9）
- *   - 迁移：旧派生指标 → 业务口径，原始公式 JSON 必须保留、无法确定绑定的标记待复核（§5）
  *   - 检索路径的**端到端**部分（召回 / 权限过滤 / 跨库绑定）在 `scripts/fixtures/search-assets-tempdb.ts`，
  *     由 `scripts/test-tools.ts` 在临时库里跑——这里不重复造一份数据。
  *
- * 全程在临时 SQLite 里跑（`ABI_DB_FILE`），不碰 data/abi.db。
+ * 全程在测试库的独立 schema 里跑（需要 ABI_TEST_DB_URL / ABI_DB_URL），不碰真实平台库。
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-
-const dir = mkdtempSync(join(tmpdir(), "abi-bd-"));
-process.env.ABI_DB_FILE = join(dir, "test.db");
-
+const { setupTestSchema, cleanupTestSchema } = await import("./test-db");
+const schema = await setupTestSchema("business_definitions");
 const { client } = await import("../src/server/db");
 const { ensureSchema } = await import("../src/server/db/ddl");
-const { migrate } = await import("../src/server/db/migrate");
 const {
   createDefinition,
   updateDefinition,
   patchDefinition,
-  loadAllDefinitions,
   loadDefinition,
   loadRecallableDefinitions,
   deleteDefinition,
@@ -257,85 +249,7 @@ await test("删除口径后其绑定一并清理", async () => {
   assert.ok(Number(after) < Number(before), "子表绑定必须跟着删");
 });
 
-console.log("\n[迁移：旧派生指标 → 业务口径（§5）]");
-
-/**
- * 造一组旧派生指标，然后跑 migrate()。
- *
- * `fields` 上直接写 `kind='derived'` 的行模拟老库的派生字段；`derived_fields` 是它们
- * 的公式存储。迁移后表应被删除，内容落进 `business_definitions`。
- */
-/**
- * 新库的 DDL 里已经**没有** `derived_fields` 了（这正是下线目标），所以这里手工重建老库的那张表，
- * 用于验证迁移函数本身。迁移之后它应当被 `dropDerivedFieldsTable()` 删掉。
- */
-await ins(`CREATE TABLE derived_fields (
-  field_id TEXT PRIMARY KEY,
-  inputs TEXT NOT NULL DEFAULT '[]',
-  formula TEXT NOT NULL DEFAULT '{}',
-  description TEXT NOT NULL DEFAULT '',
-  format_override TEXT NOT NULL DEFAULT '',
-  unit TEXT NOT NULL DEFAULT '',
-  code TEXT NOT NULL DEFAULT '',
-  folder TEXT NOT NULL DEFAULT '',
-  owner TEXT NOT NULL DEFAULT '',
-  status TEXT NOT NULL DEFAULT 'draft'
-)`);
-await ins("INSERT INTO derived_fields (field_id,inputs,formula,description,code,status,owner) VALUES (?,?,?,?,?,?,?)", [
-  "fld_m_gmv",
-  JSON.stringify([{ alias: "v", fieldId: "fld_amt" }]),
-  JSON.stringify({ op: "agg", fn: "sum", arg: { op: "ref", alias: "v" } }),
-  "已付款订单的实付金额合计",
-  "gmv",
-  "certified",
-  "analyst",
-]);
-await ins("INSERT INTO derived_fields (field_id,inputs,formula,description,code,status,owner) VALUES (?,?,?,?,?,?,?)", [
-  "fld_m_nested",
-  JSON.stringify([{ alias: "p", fieldId: "fld_m_gmv" }]),
-  JSON.stringify({ op: "agg", fn: "avg", arg: { op: "ref", alias: "p" } }),
-  "",
-  "nested",
-  "draft",
-  "",
-]);
-for (const [id, key, name] of [["fld_m_gmv", "gmv", "销售额"], ["fld_m_nested", "nested", "嵌套指标"]] as const) {
-  await ins("INSERT INTO fields (id,object_id,key,kind,display_name,enabled) VALUES (?,NULL,?,'derived',?,1)", [id, key, name]);
-}
-
-await test("migrate() 把派生指标迁成业务口径，并删除 derived_fields", async () => {
-  await migrate();
-  const tables = await client.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='derived_fields'");
-  assert.equal(tables.rows.length, 0, "derived_fields 应已删除");
-
-  const all = await loadAllDefinitions();
-  const gmv = all.find((d) => d.name === "销售额");
-  assert.ok(gmv, "应迁出一条叫「销售额」的口径");
-  assert.equal(gmv.status, "certified");
-  assert.equal(gmv.owner, "analyst");
-  assert.deepEqual(gmv.inputs.map((i) => i.fieldId), ["fld_amt"], "原生绑定原样迁移");
-  assert.match(gmv.definition, /已付款订单的实付金额合计/, "人工说明必须保留");
-  assert.match(gmv.definition, /SUM\(v\)/, "公式渲染成表达式文本供人复核");
-  assert.match(gmv.definition, /"op": ?"agg"/, "**原始公式 JSON 必须保留**（业务语义的唯一原始载体）");
-  assert.equal(isExecutable(gmv), true);
-});
-
-await test("输入指向另一个派生字段（旧父子指标）时不编造映射，标记待复核", async () => {
-  const nested = (await loadAllDefinitions()).find((d) => d.name === "嵌套指标");
-  assert.ok(nested);
-  assert.deepEqual(nested.inputs, [], "无法确定原生绑定 → 宁可为空，也不猜");
-  assert.equal(nested.reviewNeeded, true);
-  assert.equal(isExecutable(nested), false);
-  assert.match(nested.definition, /待复核/);
-});
-
-await test("迁移可重复执行：第二次不再新增口径", async () => {
-  const before = (await loadAllDefinitions()).length;
-  await migrate();
-  assert.equal((await loadAllDefinitions()).length, before);
-});
-
 console.log(`\n${failed === 0 ? "全部通过" : "存在失败"}：${passed} passed, ${failed} failed`);
 
-rmSync(dir, { recursive: true, force: true });
+await cleanupTestSchema(schema);
 if (failed > 0) process.exit(1);

@@ -48,7 +48,7 @@ export const DATASOURCE_META: Record<DatasourceType, { label: string; defaultPor
     label: "SQLite",
     defaultPort: 0,
     scheme: "file",
-    note: "填写数据库文件路径，适合本地演示与单机业务库",
+    note: "填写数据库文件路径，适合本地开发与单机业务库",
   },
 };
 

@@ -14,6 +14,7 @@
  */
 import { RESULT_TTL_SECONDS, resolveRunMeta } from "@/server/tools/result-runs";
 import { readPage } from "@/server/workspace/store";
+import { detectAnswerEnvelope, plainPreview } from "@/lib/answer-text";
 
 /** 结果集首屏行数：前端「加载更多」从 rows.length 接着翻 */
 const FIRST_PAGE_ROWS = 100;
@@ -219,11 +220,17 @@ export type TaskEvidence = {
 
 /** 完整成果 */
 export type TaskOutcome = {
-  /** 一句话结论 */
+  /**
+   * 最终回答正文（Markdown）。
+   *
+   * 新数据用它：聊天里直接按 Markdown 渲染。旧数据没有这个字段，回退到
+   * `summary` / `explanation`（见 `src/lib/answer-text.ts` 的 finalAnswerMarkdown）。
+   */
+  answer?: string;
+  /** 一句话结论（会话列表 / 历史摘要用；不是展示给聊天正文的完整回答） */
   summary: string;
-  /** 展开后的解释：口径、时间范围、单位、注意事项 */
+  /** 旧协议字段：展开后的解释。新回答不再单独拆出，保留给历史数据回放 */
   explanation: string;
-  chart: { type: "line" | "bar" | "pie" | "table" | "kpi"; xField?: string; yFields?: string[] };
   /** 主结果集（模型最终答复所依据的那一次；旧口径 = 最后一次 execute_sql） */
   dataset?: TaskDataset;
   /** 本轮**所有**成功查询的结果集（含 dataset 那一个）。dataset 只有一份时不必展示清单 */
@@ -1242,27 +1249,15 @@ function parseOrText(text: string): unknown {
 }
 
 /**
- * 把模型的最终回答转成可读摘要。
+ * 把模型的最终回答转成轨迹列表里的一行可读摘要。
  *
- * Agent 按 system prompt 约定输出 JSON（`{"summary": "...", "explanation": ...}`），
- * 直接截断会把 `{"summary": "..."` 这种半个结构印在轨迹列表里，用户读不懂。
- * 这里优先取 summary 字段，取不到再退回纯文本。
+ * 最终回答现在是 Markdown；如果历史模型仍输出旧的 JSON 信封，先取出 summary，
+ * 否则把 Markdown 去标记后截断。直接截断 JSON 会把 `{"summary": "..."` 印在轨迹里。
  */
 export function readableAnswer(text: string): string {
   const raw = (text ?? "").trim();
   if (!raw) return "（无文本输出）";
-  const fence = raw.match(/```(?:json)?\s*([\s\S]*?)```/);
-  const candidate = fence ? fence[1] : raw;
-  const start = candidate.indexOf("{");
-  const end = candidate.lastIndexOf("}");
-  if (start >= 0 && end > start) {
-    try {
-      const parsed = JSON.parse(candidate.slice(start, end + 1)) as { summary?: unknown; explanation?: unknown };
-      const s = typeof parsed.summary === "string" ? parsed.summary : typeof parsed.explanation === "string" ? parsed.explanation : "";
-      if (s) return truncate(s, 120);
-    } catch {
-      /* 落到纯文本 */
-    }
-  }
-  return truncate(raw, 120);
+  const env = detectAnswerEnvelope(raw);
+  if (env) return truncate(env.summary || env.explanation, 120);
+  return truncate(plainPreview(raw, 120) || raw, 120);
 }

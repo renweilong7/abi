@@ -9,6 +9,7 @@
  * 产物直接落 `turns` 表（见 `agent/turns.ts` 的 `finishTurn`），供会话回放使用。
  */
 import { runAgent } from "./sdk";
+import { parseFinalAnswer } from "@/lib/answer-text";
 import {
   TaskFolder,
   isStandalone,
@@ -117,8 +118,6 @@ export async function runTask(params: RunTaskParams): Promise<RunTaskResult> {
       scope: params.input.scope ?? null,
       mode: params.input.mode ?? "ask",
       history: params.history,
-      // 治理模式不产出 SQL / 图表结果卡片：它的成果是提案，不是结构化数据
-      structuredOutput: params.input.mode !== "govern",
       captureFullTrace: true,
       ...(params.resumeMessages ? { resumeMessages: params.resumeMessages } : {}),
       signal: abortSignal,
@@ -179,7 +178,7 @@ export async function runTask(params: RunTaskParams): Promise<RunTaskResult> {
       status: "error",
       error: message,
       durationMs,
-      outcome: { summary: "", explanation: "", chart: { type: "table" }, results: [], exports: [], warnings: [] },
+      outcome: { summary: "", explanation: "", results: [], exports: [], warnings: [] },
       trace: folder.trace,
     };
   } finally {
@@ -213,9 +212,8 @@ export async function runTask(params: RunTaskParams): Promise<RunTaskResult> {
  * 合成最终成果。
  *
  * 规则：
- *   - summary / explanation 来自 Agent 的结构化答案（它知道自己查了什么）
+ *   - answer（Markdown 正文）来自 Agent 的最终回复；summary 只用于会话列表/历史摘要
  *   - dataset / query / evidence 来自**工具的真实产物**（不信任模型复述的数字）
- *   - chart 由模型建议 + 真实列名校验后决定（模型给的列名可能不存在）
  */
 function buildOutcome(
   folder: TaskFolder,
@@ -223,7 +221,7 @@ function buildOutcome(
   toolDetail: { tool: string; executedSql?: string; rows?: Record<string, unknown>[]; columns?: { name: string; type: string }[]; totalRows?: number; hasMore?: boolean; durationMs?: number } | undefined,
 ): TaskOutcome {
   const acc = folder.accumulated;
-  const answer = parseAnswer(agentText);
+  const answer = parseFinalAnswer(agentText);
 
   /**
    * 结果集以**工具产物**为准。`toolDetail` 是 runAgent 记住的「最近一次 execute_sql」，
@@ -241,12 +239,13 @@ function buildOutcome(
         }
       : undefined);
 
-  const warnings = dedupe([...(acc.query?.warnings ?? []), ...(answer.warnings ?? [])]);
+  const warnings = dedupe(acc.query?.warnings ?? []);
 
   return {
     summary: answer.summary || (acc.dataset ? `共 ${acc.dataset.totalRows} 行结果` : "任务已完成"),
-    explanation: answer.explanation ?? "",
-    chart: pickChart(answer.chart, dataset?.rows ?? [], acc.query?.executedSql),
+    answer: answer.answer || undefined,
+    // 新回答只存一份 Markdown（answer）；explanation 保留给旧数据 / 旧客户端读取
+    explanation: "",
     dataset,
     /**
      * 本轮完整的结果集清单（每次成功 execute_sql 一份）。
@@ -258,92 +257,10 @@ function buildOutcome(
      * 导出可能针对**任意一次**查询（甚至同一轮的第一次），不一定是主结果集。
      */
     exports: acc.exports ?? [],
-    query: acc.query
-      ? {
-          ...acc.query,
-          // Agent 给的 sql 是「它想跑的」，executedSql 是「实际跑的（含权限改写）」
-          sql: answer.sql || acc.query.executedSql,
-        }
-      : undefined,
+    query: acc.query ? { ...acc.query, sql: acc.query.executedSql } : undefined,
     evidence: acc.evidence,
     warnings,
   };
-}
-
-/** 解析 Agent 的结构化答案（system prompt 约定的 JSON；解析失败时退化成纯文本结论） */
-export function parseAnswer(text: string): {
-  summary?: string;
-  explanation?: string;
-  sql?: string;
-  chart?: { type?: string; xField?: string; yFields?: string[] } | string;
-  warnings?: string[];
-} {
-  const raw = (text ?? "").trim();
-  if (!raw) return {};
-  const fence = raw.match(/```(?:json)?\s*([\s\S]*?)```/);
-  const candidate = fence ? fence[1] : raw;
-  const start = candidate.indexOf("{");
-  const end = candidate.lastIndexOf("}");
-  if (start >= 0 && end > start) {
-    try {
-      const parsed = JSON.parse(candidate.slice(start, end + 1)) as Record<string, unknown>;
-      if (parsed && typeof parsed === "object") {
-        return {
-          summary: typeof parsed.summary === "string" ? parsed.summary : undefined,
-          explanation: typeof parsed.explanation === "string" ? parsed.explanation : undefined,
-          sql: typeof parsed.sql === "string" ? parsed.sql : undefined,
-          chart: (parsed.chart as { type?: string; xField?: string; yFields?: string[] } | string | undefined) ?? undefined,
-          warnings: Array.isArray(parsed.warnings) ? (parsed.warnings as string[]) : undefined,
-        };
-      }
-    } catch {
-      /* 落到纯文本 */
-    }
-  }
-  // 纯文本：整段当结论
-  return { summary: raw.slice(0, 300), explanation: raw.length > 300 ? raw.slice(300) : undefined };
-}
-
-const CHART_TYPES = new Set(["line", "bar", "pie", "table", "kpi"]);
-
-/** 图表决定：模型的建议要经过真实列名校验，推不出来就用表格 */
-export function pickChart(
-  chart: { type?: string; xField?: string; yFields?: string[] } | string | undefined,
-  rows: Record<string, unknown>[],
-  executedSql?: string,
-): TaskOutcome["chart"] {
-  const obj = typeof chart === "string" ? { type: chart } : (chart ?? {});
-  const type = CHART_TYPES.has(String(obj.type)) ? (obj.type as TaskOutcome["chart"]["type"]) : "table";
-  const keys = Object.keys(rows[0] ?? {});
-  if (type === "table" || keys.length === 0) return { type: "table" };
-
-  const isNumeric = (k: string) =>
-    rows.some((r) => {
-      const v = r[k];
-      if (typeof v === "number") return true;
-      return typeof v === "string" && /^-?\d+(\.\d+)?$/.test(v.trim());
-    });
-  const numeric = keys.filter(isNumeric);
-  const nonNumeric = keys.filter((k) => !numeric.includes(k));
-
-  /**
-   * KPI 是单值展示，没有分类轴：只挑一个度量列。
-   * 给它配 xField 会让前端渲染出「维度 + 度量」的错觉（实测模型会给出
-   * `{type:"kpi", xField:"min_date", yFields:["date_cnt"]}`，那个 min_date 完全没用）。
-   */
-  if (type === "kpi") {
-    const y = (obj.yFields ?? []).find((k) => keys.includes(k));
-    const fallbackY = numeric[0];
-    const finalY = y ?? fallbackY;
-    return finalY ? { type, yFields: [finalY] } : { type: "table" };
-  }
-
-  const x = (obj.xField && keys.includes(obj.xField) ? obj.xField : undefined) ?? nonNumeric[0] ?? keys[0];
-  const ys = (obj.yFields ?? []).filter((k) => keys.includes(k) && k !== x);
-  const finalYs = ys.length > 0 ? ys : numeric.filter((k) => k !== x).slice(0, 2);
-  if (!x || finalYs.length === 0) return { type: "table" };
-  void executedSql;
-  return { type, xField: x, yFields: finalYs };
 }
 
 function dedupe(list: string[]): string[] {

@@ -150,8 +150,6 @@ export type RunAgentParams = {
    * 只喂「问题 + 结论 + 执行过的 SQL + 用到的表」，不喂完整工具输出。
    */
   history?: { question: string; answer: string; sql?: string; tables?: string[] }[];
-  /** 是否要求最终回答输出结构化 JSON（ABI 内置 UI 为 true；治理模式恒为 false） */
-  structuredOutput?: boolean;
   /**
    * 会话模式：ask（智能问数）| govern（资产治理）。
    *
@@ -189,7 +187,7 @@ export type ToolRunDetail = {
 };
 
 export type RunAgentResult = {
-  /** 最终回答（纯文本；structuredOutput 时为 JSON 字符串） */
+  /** 最终回答（Markdown 原文；前端按 Markdown 渲染） */
   text: string;
   /** 本次用到的模型 */
   model: string;
@@ -292,7 +290,7 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
    */
   const mode: ConversationMode = params.mode ?? "ask";
   const proposalSession: ProposalSession =
-    mode === "govern" ? registerProposalSession(params.conversationId ?? null) : { closed: false, proposalCount: 0 };
+    mode === "govern" ? registerProposalSession(params.conversationId ?? null) : { closed: false };
   if (mode === "govern") {
     proposalSession.runId = askSession.runId;
   }
@@ -339,7 +337,6 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
     mode,
     scope: params.scope ?? null,
     today: todayString(),
-    structuredOutput: params.structuredOutput,
     hasHistory: (params.history?.length ?? 0) > 0,
   });
 

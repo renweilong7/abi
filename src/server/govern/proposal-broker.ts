@@ -50,21 +50,16 @@ export type ProposalSession = {
    * 上一轮结束晚于下一轮开始时，旧运行的唤醒不能串到新一轮上（与 ask-user 的 runId 同理）。
    */
   runId?: string;
-  /** 本次 run 已经提交过几份提案（防止模型用「反复提交」代替一次说清） */
-  proposalCount: number;
 };
 
 const sessions = new Map<string, ProposalSession>();
 
 /** 登记一段运行（`runAgent` 开始时调用）；同一会话重复开始会先结束上一段的等待 */
 export function registerProposalSession(conversationId: string | null | undefined): ProposalSession {
-  if (!conversationId) return { closed: false, proposalCount: 0 };
+  if (!conversationId) return { closed: false };
   const existing = sessions.get(conversationId);
   existing?.pending?.settle({ status: "run_ended", proposalId: existing.pending.proposalId });
-  const session: ProposalSession = {
-    closed: false,
-    proposalCount: existing?.proposalCount ?? 0,
-  };
+  const session: ProposalSession = { closed: false };
   sessions.set(conversationId, session);
   return session;
 }

@@ -21,7 +21,7 @@
  *   - `execute_sql` **不做任何名称替换**：`SELECT sum(销售额)` 会因列不存在而失败。
  *     这是既定行为，T20b / T20c 用「反向钉子」把它钉住 —— 不要改回「能展开就算通过」。
  */
-process.env.ABI_DB_FILE = process.env.ABI_DB_FILE ?? "data/eval/ecom-ability.db";
+process.env.ABI_DB_SCHEMA = process.env.ABI_EVAL_SCHEMA ?? "eval_ecom";
 
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -70,14 +70,14 @@ const { writerEnabled } = await import("../../../src/server/workspace/pool");
  */
 await migrate();
 
-const sources = (await db.select().from(datasources).all()).filter((d) => d.type === "postgresql");
+const sources = (await db.select().from(datasources)).filter((d) => d.type === "postgresql");
 if (sources.length !== 1) {
   console.error(`✗ 期望平台库里恰好 1 个 PG 数据源，实际 ${sources.length} 个。先跑 setup.ts`);
   process.exit(2);
 }
 const DATASOURCE_ID = sources[0].id;
 
-const allUsers = await db.select().from(users).all();
+const allUsers = await db.select().from(users);
 const ctxCache = new Map<string, Awaited<ReturnType<typeof buildToolContext>>>();
 async function ctxOf(who: string) {
   const email = tests.meta_users?.[who] ?? { admin: "admin@abi.local", analyst: "analyst@abi.local", east: "east@abi.local", viewer: "viewer@abi.local" }[who] ?? who;
@@ -85,7 +85,7 @@ async function ctxOf(who: string) {
   if (cached) return cached;
   const u = allUsers.find((x) => x.email === email);
   if (!u) throw new Error(`账号不存在：${email}`);
-  const roleIds = (await db.select().from(userRoles).where(eq(userRoles.userId, u.id)).all()).map((r) => r.roleId);
+  const roleIds = (await db.select().from(userRoles).where(eq(userRoles.userId, u.id))).map((r) => r.roleId);
   const ctx = await buildToolContext(
     { id: u.id, email: u.email, name: u.name, isAdmin: u.isAdmin === 1, roleIds, permissions: [] },
     { origin: "eval", enableAudit: false },
