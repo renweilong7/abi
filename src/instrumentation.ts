@@ -17,12 +17,42 @@ export async function register() {
     const { client } = await import("./server/db");
     const { ensureSchema } = await import("./server/db/ddl");
     const { migrate, cleanMachineTranslatedNames, verifySchema } = await import("./server/db/migrate");
+    const { recoverOrphanTurns } = await import("./server/agent/turns");
 
     // 首次启动库文件可能还不存在：先把表建出来，否则 migrate 的补列无从下手
     await ensureSchema((sql) => client.execute(sql));
     const applied = await migrate();
     const missing = await verifySchema();
     const cleaned = await cleanMachineTranslatedNames(false);
+    /**
+     * 上一进程留下的「正在跑」轮次一律收敛掉。
+     *
+     * 执行状态只在进程内存里；重启后没人能推进它们，不处理的话前端会一直
+     * 显示「正在规划」，刷新也没用。放在启动期是安全的唯一时机 —— 此刻不可能
+     * 有真正在跑的轮次。
+     */
+    const orphaned = await recoverOrphanTurns();
+    if (orphaned > 0) console.log(`[abi] 已中断 ${orphaned} 个服务重启时遗留的轮次`);
+
+    /**
+     * 安全不变量：执行模型 SQL 的 runner 账号必须只读。
+     * 「只有平台能写结果工作区」的最终防线在数据库授权上，这里启动时校验一次。
+     */
+    try {
+      const { assertRunnerReadOnly } = await import("./server/workspace/pool");
+      const guard = await assertRunnerReadOnly();
+      if (guard.violations.length > 0) {
+        console.error(
+          `[abi] ⚠️ 结果工作区的只读账号权限过大，外部 Agent 可能直接写库：\n      ${guard.violations.join("\n      ")}\n` +
+            `      请执行 REVOKE 收回：REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA run_cache FROM workspace_runner;` +
+            ` REVOKE CREATE ON SCHEMA run_cache FROM workspace_runner;`,
+        );
+      } else if (guard.checked) {
+        console.log("[abi] 结果工作区只读账号权限校验通过");
+      }
+    } catch (e) {
+      console.error("[abi] 结果工作区权限校验失败（不影响启动）:", (e as Error).message);
+    }
 
     if (applied.length > 0 || cleaned.length > 0) {
       console.log(`[abi] 已升级数据库结构: ${applied.join(", ") || "无"}；清理自动生成名称 ${cleaned.length} 条`);

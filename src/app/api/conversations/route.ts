@@ -1,7 +1,7 @@
 /**
  * 会话接口（不分项目，会话是最外层）
  *
- *   GET    /api/conversations              会话列表（带轮次数与最近摘要）
+ *   GET    /api/conversations?mode=ask|govern  会话列表（带轮次数与最近摘要；按模式隔离）
  *   POST   /api/conversations              新建会话
  *   PATCH  /api/conversations?id=…         重命名
  *   DELETE /api/conversations?id=…         删除会话及其轮次
@@ -17,6 +17,7 @@ import {
   getConversation,
   listConversations,
   listTurns,
+  normalizeMode,
   renameConversation,
 } from "@/server/agent/turns";
 
@@ -33,14 +34,21 @@ const createInput = z.object({
 export async function GET(req: NextRequest) {
   const user = await requirePermission("ask:use");
   return handle(async () => {
-    const id = new URL(req.url).searchParams.get("id");
-    if (!id) return Response.json(await listConversations(user.id));
+    const sp = new URL(req.url).searchParams;
+    const id = sp.get("id");
+    /**
+     * 列表按模式隔离（设计文档 §2 决策 1）：问数与治理的会话互不可见。
+     * 缺省 `ask` —— 老前端不带这个参数时行为不变。
+     */
+    if (!id) return Response.json(await listConversations(user.id, normalizeMode(sp.get("mode"))));
     const conv = await getConversation(id, user.id);
     if (!conv) return fail(404, "会话不存在");
     const items = await listTurns(id, user.id);
     return Response.json({
       id: conv.id,
       title: conv.title,
+      /** 打开历史会话时前端据此切到对应模式（而不是按 URL 参数猜） */
+      mode: normalizeMode(conv.mode),
       scope: conv.scope,
       turns: items,
     });

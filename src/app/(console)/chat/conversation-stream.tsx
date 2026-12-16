@@ -34,13 +34,15 @@ import { StepTimeline, formatMs } from "./step-timeline";
 import { LiveActivity } from "./live-activity";
 import { ExportCard } from "./export-card";
 import { QuestionCard } from "./question-card";
-import type { TurnItem, TurnQuestion } from "./chat-types";
+import { GovernanceProposalCard } from "./proposal-card";
+import type { ProposalView, TurnItem, TurnQuestion } from "./chat-types";
 
 export function ConversationStream({
   turns,
   running,
   pendingQuestion,
   onAnswer,
+  onProposalChange,
   onOpenTrace,
   containerRef,
 }: {
@@ -49,6 +51,8 @@ export function ConversationStream({
   /** 正在等用户回答的问题（对应的那一轮会渲染一张高亮的提问卡） */
   pendingQuestion?: TurnQuestion | null;
   onAnswer?: (q: TurnQuestion, text: string) => void;
+  /** 治理提案审批完成：把最新视图交回工作区（它持有全部轮次的状态） */
+  onProposalChange?: (view: ProposalView) => void;
   onOpenTrace: (turnId: string) => void;
   containerRef: React.RefObject<HTMLDivElement | null>;
 }) {
@@ -87,6 +91,17 @@ export function ConversationStream({
                 <Sparkles className="h-3.5 w-3.5" />
               </div>
               <div className="min-w-0 flex-1 space-y-2">
+                {/*
+                  治理提案卡：放在提问卡之后、过程摘要之前。
+                  提案是本轮最需要用户操作的东西，不该埋在「执行过程」折叠区里。
+
+                  提案被审批后（applied / rejected）仍留在原位：用户需要一个能回溯
+                  「上一轮我到底改了什么、还能不能撤销」的地方。
+                */}
+                {(turn.proposals ?? []).map((p) => (
+                  <GovernanceProposalCard key={p.id} proposal={p} onChange={(v) => onProposalChange?.(v)} />
+                ))}
+
                 {/* Agent 的提问（ask_user）：本轮还没结束，只是停下来等人 */}
                 {(turn.questions ?? []).map((q) => (
                   <QuestionCard
@@ -237,11 +252,28 @@ export function ConversationStream({
 
 /* ------------------------------------------------------------------ 摘要行 */
 
+/**
+ * `waiting` 的两种成因：待答的问题、待审批的提案。
+ *
+ * 轮次状态只有一个 `waiting`，但用户要做的动作完全不同，所以文案按事实判断。
+ * 两者同时存在时（先提问、后提案，或反过来）说「回答提问并确认提案」——
+ * 顺序不重要，重要的是别让用户以为只有一件事要做。
+ */
+export function awaitingLabel(turn: TurnItem): string {
+  const q = turn.questions?.some((x) => !x.answer && !x.closedReason) ?? false;
+  const p = turn.proposals?.some((x) => x.status === "pending") ?? false;
+  if (q && p) return "待你回答与确认";
+  if (p) return "等你确认提案";
+  return "等你回答";
+}
+
 /** 「5 个步骤 · 8.2s · 3 张候选表 · 导出 1 个文件」——过程的状态压缩成一行 */
 function processSummary(turn: TurnItem): string {
   const parts: string[] = [];
   if (turn.status === "waiting") {
-    parts.push("等你回答");
+    // 「等你回答」/「等你审批」都是「等你」，但**等你做什么**不同：不区分的话，
+    // 用户看到「等你回答」会去找输入框，而实际上他要做的是点下面那张提案卡的确认按钮。
+    parts.push(awaitingLabel(turn));
   } else if (turn.status === "running") {
     parts.push("执行中");
   } else {

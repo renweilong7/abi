@@ -41,6 +41,12 @@ export type TaskInput = {
   question: string;
   /** 用户显式收窄的范围；缺省（或空对象）= 全部可问范围 */
   scope?: TaskScope;
+  /**
+   * 会话模式。不落库（会话上的 `conversations.mode` 才是权威，轮次由它派生），
+   * 这里只用于「继续执行同一轮」时把模式一路带回去 —— 续跑必须用**同一套工具集**，
+   * 否则治理轮次在续跑时会突然拿到 execute_sql。
+   */
+  mode?: "ask" | "govern";
 };
 
 /* ------------------------------------------------------------------ 执行步骤 */
@@ -280,6 +286,11 @@ export type TaskStreamEvent =
       context?: string;
       elapsedMs: number;
     }
+  /**
+   * 模型提交了一份治理提案（`propose_governance`）：前端立刻渲染提案卡片，
+   * 不必等整轮结束再刷新。提案的完整内容由 `GET /api/govern/proposals/[id]` 拉取。
+   */
+  | { type: "proposal"; proposalId: string; turnId: string | null }
   /** 问题已有结论：用户答了（带 answer），或已失效（带 reason：超时 / 停止 / 本轮结束） */
   | {
       type: "question_closed";
@@ -365,6 +376,8 @@ export const STEP_LABEL: Record<string, string> = {
   execute_sql: "执行查询",
   export_data: "导出文件",
   ask_user: "向用户提问",
+  govern_inspect: "探查治理资产",
+  propose_governance: "生成治理提案",
 };
 
 /**
@@ -659,6 +672,20 @@ export class TaskFolder {
         const { type, ...rest } = event;
         void type;
         this.emit({ type: "question_closed", ...rest, elapsedMs: this.elapsed() });
+        break;
+      }
+      /**
+       * 治理提案：原样转发给前端，让卡片立刻出现。
+       *
+       * 这一条以前漏了 —— `push` 的 switch 没有 `case "proposal"`，事件落进 `default: break`
+       * 被**静默丢弃**。后果不是「卡片晚一点出现」，而是：卡片只存在于数据库里，
+       * 前端要等整轮结束（提案在等审批 → 要等 10 分钟超时）或刷新页面才看得到，
+       * 用户看到的就是一个一直在转圈的界面。
+       *
+       * 与 `question` 同理：不建步骤、不进轨迹 —— 它是「等你做事」，不是 Agent 干活的进度。
+       */
+      case "proposal": {
+        this.emit({ type: "proposal", proposalId: event.proposalId, turnId: event.turnId });
         break;
       }
       case "assistant_message":

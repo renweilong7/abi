@@ -164,13 +164,79 @@ async function inTx<T>(pool: Pool, opts: TxOptions, fn: (c: PoolClient) => Promi
 }
 
 /** 探活：给启动检查与 `/api/health` 之类用，失败只返回状态不抛 */
-export async function pingWorkspace(): Promise<{ ok: boolean; message: string; latencyMs: number }> {
+/**
+ * 启动期断言：**runner 账号绝不能有写权限**。
+ *
+ * ## 为什么需要这个检查
+ *
+ * 「只有平台能写结果工作区」目前靠两层独立机制保证：
+ *   1. 应用层：`guard` 只放行单条 SELECT/WITH，DDL/DML 一律拒绝
+ *   2. 数据库层：`workspace_runner` 对 `run_cache` 只有 SELECT
+ *
+ * 第 2 层是**最终防线**（绕过应用层也写不进去），但它只存在于数据库授权里。
+ * 如果有人手滑给 runner 补了 INSERT、或迁移脚本重建角色时授多了，
+ * 应用层看起来一切正常，防线却已经没了 —— 而外部 Agent 正是通过 runner 执行模型 SQL 的。
+ *
+ * 所以启动时主动验一次：真有写权限就大声报出来，而不是等出事才发现。
+ * 检查失败（连不上 / 未启用）不阻塞启动：工作区本身就是可选能力。
+ */
+export async function assertRunnerReadOnly(): Promise<{ checked: boolean; violations: string[] }> {
+  const st = await workspaceStatus();
+  if (!st.enabled) return { checked: false, violations: [] };
+  try {
+    return await withWriter({ userId: "admin" }, async (c) => {
+      // 用 writer 查权限函数：它总能读 catalog，且不需要 runner 自己写任何东西
+      const res = await c.query<{ violations: string[] }>(`
+        WITH probe AS (
+          SELECT table_schema || '.' || quote_ident(table_name) AS tbl
+          FROM information_schema.tables
+          WHERE table_schema = 'run_cache' AND table_type = 'BASE TABLE'
+          LIMIT 1
+        )
+        SELECT array_remove(ARRAY[
+          CASE WHEN has_schema_privilege('workspace_runner','run_cache','CREATE')
+               THEN 'runner 可建表（run_cache.CREATE）' END,
+          CASE WHEN (SELECT count(*) FROM probe) > 0 AND has_table_privilege(
+                 'workspace_runner', (SELECT tbl FROM probe), 'INSERT') THEN 'runner 可 INSERT' END,
+          CASE WHEN (SELECT count(*) FROM probe) > 0 AND has_table_privilege(
+                 'workspace_runner', (SELECT tbl FROM probe), 'UPDATE') THEN 'runner 可 UPDATE' END,
+          CASE WHEN (SELECT count(*) FROM probe) > 0 AND has_table_privilege(
+                 'workspace_runner', (SELECT tbl FROM probe), 'DELETE') THEN 'runner 可 DELETE' END,
+          CASE WHEN (SELECT count(*) FROM probe) > 0 AND has_table_privilege(
+                 'workspace_runner', (SELECT tbl FROM probe), 'TRUNCATE') THEN 'runner 可 TRUNCATE' END
+        ], NULL) AS violations
+      `);
+      return { checked: true, violations: res.rows[0]?.violations ?? [] };
+    });
+  } catch (e) {
+    return { checked: false, violations: [`检查失败：${(e as Error).message.slice(0, 200)}`] };
+  }
+}
+
+/**
+ * 连通性探针。除了「连得上」，还顺带检查 `run_cache` schema 是否存在 ——
+ * 之前只看 `SELECT 1`，缺 schema 也会显示「已就绪」，管理员配完才发现结果落不了盘。
+ */
+export async function pingWorkspace(): Promise<{
+  ok: boolean;
+  message: string;
+  latencyMs: number;
+  hasSchema?: boolean;
+}> {
   const start = Date.now();
   const st = await workspaceStatus();
   if (!st.enabled) return { ok: false, message: st.reason ?? "未启用", latencyMs: 0 };
   try {
-    await withRunner({ userId: "probe", statementTimeoutMs: 3_000 }, (c) => c.query("SELECT 1"));
-    return { ok: true, message: "连接成功", latencyMs: Date.now() - start };
+    const hasSchema = await withRunner({ userId: "probe", statementTimeoutMs: 3_000 }, async (c) => {
+      const res = await c.query<{ has: boolean }>("SELECT to_regnamespace('run_cache') IS NOT NULL AS has");
+      return res.rows[0]?.has === true;
+    });
+    return {
+      ok: true,
+      message: hasSchema ? "连接成功" : "连接成功，但缺少 run_cache schema",
+      latencyMs: Date.now() - start,
+      hasSchema,
+    };
   } catch (e) {
     return { ok: false, message: (e as Error).message, latencyMs: Date.now() - start };
   }

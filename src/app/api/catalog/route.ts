@@ -2,12 +2,12 @@ import { NextRequest } from "next/server";
 import { db } from "@/server/db";
 import { loadColumnsOfObjects } from "@/server/fields/read";
 import { objects, datasources } from "@/server/db/schema";
-import { and, eq, like, or, inArray } from "drizzle-orm";
+import { and, eq, like, or } from "drizzle-orm";
 import { requireUser, requirePermission, can } from "@/server/auth";
 import { handle, json, fail } from "@/server/http";
 import { accessPlanFor, tableAllowed } from "@/server/policy/access";
-import { cleanWords, loadFieldTags, MAX_ALIASES, MAX_KEYWORDS, domainByObject, loadDomains } from "@/server/govern/field-assets";
-import { parseJson, toJson } from "@/lib/utils";
+import { domainByObject, loadDomains } from "@/server/govern/field-assets";
+import { updateTablePatch } from "@/server/govern/catalog-write";
 
 /** 数据目录列表：支持按数据源 / 关键字 / 业务域 / 认证状态过滤，并遵守数据授权
  *
@@ -45,12 +45,8 @@ export async function GET(req: NextRequest) {
     const colCount = new Map<string, number>();
     for (const c of colRows) colCount.set(c.objectId, (colCount.get(c.objectId) ?? 0) + 1);
 
-    // 业务域改为**由字段标签单向推导**（列 → 表），不再读 objects.domain
-    const tagList = await loadFieldTags();
-    const tagMap = new Map(tagList.map((t) => [t.key, t]));
     /**
      * 表级业务域：`objects.domainId` 直接指定（一张表至多一个）。
-     * 不再从字段标签推导——那让同一张表落在多个域里，筛选与计数都不准。
      */
     const domOf = await domainByObject(rows.map((r) => r.id));
     const deriveDomains = (objectId: string) => {
@@ -102,10 +98,13 @@ export async function GET(req: NextRequest) {
   });
 }
 
-/** 维护表的业务信息（中文名、描述、敏感级别、是否认证）
+/** 维护表的业务信息（中文名、描述、认证、负责人、别名、关键词）
  *
- * 业务域（domain）**已关闭写入口**：业务域改为由字段标签（columns.tags）单向推导得出，
- * 表级只读。历史 domain 值保留在库里仅供只读展示，不再接受写入。
+ * 写逻辑在 `server/govern/catalog-write.ts`：AI 提案执行走同一个函数，
+ * 校验、归一（别名 / 关键词上限）与 `logAudit` 只有一份。
+ *
+ * 业务域（domain）**不在这里**：表级归属由 `objects.domainId` 表达、走 `/api/domains` 的
+ * `assign` 动作，改域与改元数据信息分开审计。
  */
 export async function PATCH(req: NextRequest) {
   return handle(async () => {
@@ -122,17 +121,18 @@ export async function PATCH(req: NextRequest) {
       keywords?: string[];
     }>(req);
     if (!body.id) return fail(400, "缺少 id");
-    await db
-      .update(objects)
-      .set({
+    await updateTablePatch(
+      body.id,
+      {
         ...(body.displayName !== undefined ? { displayName: body.displayName } : {}),
         ...(body.description !== undefined ? { description: body.description } : {}),
-        ...(body.certified !== undefined ? { certified: body.certified ? 1 : 0 } : {}),
+        ...(body.certified !== undefined ? { certified: body.certified } : {}),
         ...(body.owner !== undefined ? { owner: body.owner } : {}),
-        ...(body.aliases !== undefined ? { aliases: toJson(cleanWords(body.aliases, MAX_ALIASES)) } : {}),
-        ...(body.keywords !== undefined ? { keywords: toJson(cleanWords(body.keywords, MAX_KEYWORDS)) } : {}),
-      })
-      .where(eq(objects.id, body.id));
+        ...(body.aliases !== undefined ? { aliases: body.aliases } : {}),
+        ...(body.keywords !== undefined ? { keywords: body.keywords } : {}),
+      },
+      user,
+    );
     return Response.json({ ok: true, by: user.name });
   });
 }

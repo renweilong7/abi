@@ -43,7 +43,22 @@ export default async function Page({
   const { datasourceId: dsId } = await params;
   const { table: focusTableId, column: focusColumnId } = await searchParams;
   const [ds] = await db.select().from(datasources).where(eq(datasources.id, dsId)).limit(1);
-  if (!ds) notFound();
+  if (!ds) {
+    /**
+     * 库 id 不对（历史链接、拼错的 id、`undefined`）但 `?table=` 还能定位到唯一对象时，
+     * 跳到这张表真正所属的库，而不是直接 404 —— 表本身是唯一确定的，链接不该因为
+     * 前半段坏了就整条失效。
+     */
+    if (focusTableId) {
+      const [obj] = await db
+        .select({ id: objects.id, datasourceId: objects.datasourceId })
+        .from(objects)
+        .where(eq(objects.id, focusTableId))
+        .limit(1);
+      if (obj) redirect(`/metadata/${obj.datasourceId}?table=${obj.id}`);
+    }
+    notFound();
+  }
 
   const plan = await accessPlanFor(user, dsId, { datasourceDefaultScopeId: ds.defaultScopeId });
   const seeAll = user.isAdmin || can(user, "catalog:write");

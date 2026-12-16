@@ -8,7 +8,7 @@
  *   数据目录    objects（扫描而来）；字段实体统一在 fields / native_fields
  *   数据治理    （指标已统一为 fields 的派生字段；质量规则已移除，见 db/migrate.ts）
  *   语义层      semantic_relations（同义词已并入表/字段的别名；semantic_tables 已并入 objects.enabled）
- *   智能问数    model_configs / conversations / messages / query_runs
+ *   智能问数    model_configs / conversations / turns / query_runs
  */
 import { sqliteTable, text, integer, real, index, uniqueIndex } from "drizzle-orm/sqlite-core";
 import { sql } from "drizzle-orm";
@@ -621,14 +621,27 @@ export const conversations = sqliteTable(
     userId: text("user_id").notNull(),
     title: text("title").notNull().default("新的问数"),
     /**
+     * **会话模式**：`ask`（智能问数）| `govern`（资产治理）。
+     *
+     * 模式隔离的是**提示词与工具集**，不是数据：治理模式下模型拿到的是
+     * `govern_inspect` / `propose_governance`，拿不到 `execute_sql`；
+     * 问数模式反过来。两者都注册 `ask_user`（澄清范围）。
+     *
+     * 为什么要按会话隔离而不是按消息：一次治理任务的上下文（看了哪些域、读了多少张表的
+     * 结构、为什么这样定边界）对问数毫无用处却又占满上下文；反过来问数会话里的
+     * 「上个季度退货率」也不该出现在治理提案的依据里。设计文档 §2 决策 1。
+     *
+     * 存量会话一律 `ask`（迁移补默认值）。同一会话不允许中途换模式：
+     * `POST /api/conversations/turn` 会校验传入的 `mode` 与会话上的一致性。
+     */
+    mode: text("mode").notNull().default("ask"),
+    /**
      * 会话级**可选范围**（JSON TaskScope："{}" = 全部可问范围）。
      *
      * 用户在第一条提问里显式收窄库或域时记在这里，追问沿用；
      * 它不是「这个库的会话」——实际用到哪些库见 `evidence.datasources`。
      */
     scope: text("scope").notNull().default("{}"),
-    /** 【遗留】旧链路强制单库时的字段，已不再写入；保留只为老数据可读 */
-    datasourceId: text("datasource_id"),
     /** 会话内已命中的上下文（表/指标），用于多轮追问 */
     context: text("context").notNull().default("{}"),
     /**
@@ -645,29 +658,6 @@ export const conversations = sqliteTable(
   (t) => [index("conv_user_idx").on(t.userId, t.updatedAt)],
 );
 
-export const messages = sqliteTable(
-  "messages",
-  {
-    id: id(),
-    conversationId: text("conversation_id").notNull(),
-    role: text("role").notNull(), // user | assistant
-    content: text("content").notNull(),
-    /** assistant 消息附带的问数结果（JSON AskResult） */
-    payload: text("payload").notNull().default("{}"),
-    /**
-     * 展示用的秒级时间戳。
-     * 注意：一次问数里 user / assistant 可能在同一秒写入，
-     * 所以**排序必须再带 seq**，不能只按 createdAt。
-     */
-    createdAt: integer("created_at").notNull().default(now),
-    /**
-     * 会话内的写入序号（单调递增）。
-     * 用于同一秒内多条消息的稳定排序 —— 老数据为 0，排序时回落 createdAt + 插入顺序。
-     */
-    seq: integer("seq").notNull().default(0),
-  },
-  (t) => [index("msg_conv_idx").on(t.conversationId, t.seq, t.createdAt)],
-);
 
 /** 每一次问数的运行记录，用于审计、回放和“热门问题” */
 export const queryRuns = sqliteTable(
@@ -822,10 +812,9 @@ export const personalTokens = sqliteTable(
  * 数据模型：**会话（conversations）是最外层**，一个会话里可以有任意多轮；
  * 每一轮记下问题、执行步骤快照、结构化成果与终态。
  *
- * 为什么不用 `messages`：
- *   - `messages` 是给「多轮上下文」用的纯文本记录，一次问数一行；
- *   - 这里要存**可回放的过程**（步骤、阶段、成果的结构化 JSON），
- *     塞进 message.payload 会让两种语义混在一张表里，查询与迁移都变复杂。
+ * 为什么是「一轮一行」的结构化记录、而不是纯文本消息流：
+ *   - 这里要存**可回放的过程**（步骤、阶段、成果的结构化 JSON）；
+ *   - 把过程塞进纯文本 payload 会让两种语义混在一张表里，查询与迁移都变复杂。
  *
  * 关系：`conversation_id` → conversations.id（同一用户的会话才能写入，由服务层校验）。
  */
@@ -864,12 +853,92 @@ export const turns = sqliteTable(
     outcome: text("outcome").notNull().default(""),
     /** JSON TraceItem[]：模型与工具调用的完整记录（轨迹面板回放用） */
     trace: text("trace").notNull().default("[]"),
+    /**
+     * JSON AgentMessage[]：本轮到目前为止的**模型对话原文**（含 ask_user 的问答）。
+     *
+     * 为什么单独存一份而不复用 trace/outcome：
+     *   - trace 是给人看的轨迹（截断过的预览），恢复模型上下文要的是原始消息
+     *   - `ask_user` 的答案是 toolResult 消息，只有它才能让模型知道「用户已经答过什么」
+     * 用途：进程重启后这一轮还在等答案时，用这些消息重建 session（见 turn-session-store.ts）。
+     * 每完成一次工具往返就刷新，所以最多丢掉最后一个未完成的工具调用。
+     */
+    agentMessages: text("agent_messages").notNull().default("[]"),
     error: text("error").notNull().default(""),
     durationMs: integer("duration_ms").notNull().default(0),
     createdAt: integer("created_at").notNull().default(now),
   },
   (t) => [index("turns_conv_idx").on(t.conversationId, t.seq), index("turns_user_idx").on(t.userId, t.createdAt)],
 );
+
+/* ------------------------------------------------------------------ AI 辅助治理 */
+
+/**
+ * 治理提案（AI 生成、人工审批、服务端执行）
+ *
+ * 设计文档：docs/ai-governance-design.md §5.2
+ *
+ * **为什么落库而不是放内存**：`ask-user.ts` 的 `PendingAsk` 存在进程内存里
+ * （10 分钟超时、重启即失效、只收一段文本）。治理提案不一样：用户往往需要去元数据页
+ * 核对几分钟、或在卡片内改几个字再提交。所以提案必须先落库，SSE 还活着时直接唤醒本轮继续，
+ * 超时 / 刷新 / 重启之后，历史对话里的提案卡依然能独立完成审批或撤销。
+ *
+ * 状态机（每个转换都用「条件 UPDATE」抢占，避免双击提交）：
+ *
+ *   pending ──apply──▶ applying ──成功──▶ applied ──revert──▶ reverted
+ *      │                  └──失败──▶ pending（写 errorMessage，可重试）
+ *      ├──reject──▶ rejected
+ *      └──过期──▶ 不自动改状态：pending 卡片一直可点（`expired` 仅为未来预留）
+ *
+ * **提案 ≠ 执行**：模型只能写 `pending`，任何资产表在用户点「确认应用」前零改动。
+ */
+export const governanceProposals = sqliteTable(
+  "governance_proposals",
+  {
+    id: id(), // prop_xxx
+    conversationId: text("conversation_id").notNull(),
+    turnId: text("turn_id").notNull(),
+    /** 生成提案的用户：只有本人或管理员可以审批 / 撤销 */
+    userId: text("user_id").notNull(),
+    /** 如「完善公有数据业务域」 */
+    title: text("title").notNull(),
+    /** 变更理由与范围说明（模型写给审批人看的） */
+    summary: text("summary").notNull().default(""),
+    /** draft | pending | applying | applied | rejected | reverted */
+    status: text("status").notNull().default("pending"),
+    /**
+     * 规范化操作列表（JSON `ProposalOp[]`）。
+     *
+     * 「规范化」是硬要求：`propose_governance` 收到的批量条件（objectIds / columnIds）
+     * 在这一列里**全部展开成显式 id 与 before/after**。审批人看到的、执行时应用的、
+     * 回滚时比对的，必须是同一份清单 —— 否则「预览的是 73 项，执行的是 74 项」这类
+     * 漂移没人能发现。
+     */
+    operationsJson: text("operations_json").notNull(),
+    /** 影响面摘要 + 逐项冲突告警（JSON `ProposalPreview`） */
+    previewJson: text("preview_json").notNull(),
+    /**
+     * 执行前快照（JSON `ProposalSnapshot[]`），**仅在 apply 时**原子写入，供 revert 精确回滚。
+     *
+     * 不在生成提案时采集：那时到用户点确认之间可能过很久，期间别人改过的值
+     * 会被回滚成「提案生成时的样子」—— 那不是撤销这次变更，是撤销别人的变更。
+     */
+    beforeSnapshotJson: text("before_snapshot_json").notNull().default("[]"),
+    /** 用户在卡片上做的微调与剔除记录（JSON `ProposalUserEdits`），审计用 */
+    userEditsJson: text("user_edits_json").notNull().default("{}"),
+    /** apply 失败原因（失败后状态回退成 pending，卡片上可重试） */
+    errorMessage: text("error_message").notNull().default(""),
+    createdAt: integer("created_at").notNull().default(now),
+    resolvedAt: integer("resolved_at"),
+    revertedAt: integer("reverted_at"),
+  },
+  (t) => [
+    index("gov_prop_conv_idx").on(t.conversationId, t.createdAt),
+    index("gov_prop_turn_idx").on(t.turnId),
+    index("gov_prop_user_idx").on(t.userId, t.status),
+  ],
+);
+
+export type GovernanceProposalRow = typeof governanceProposals.$inferSelect;
 
 /* ------------------------------------------------------------------ 系统配置 */
 

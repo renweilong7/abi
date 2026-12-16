@@ -343,6 +343,16 @@ export function FieldsConfig({
                 编辑表治理信息
               </button>
             )}
+            {canWrite && (
+              /*
+                AI 批量治理（docs/ai-governance-design.md §8.2 快捷入口）。
+                带上 ds：模型一进来就知道范围是「这个库」，不必让用户再说一遍库名。
+              */
+              <Link href={`/chat?mode=govern&ds=${datasource.id}`} className="btn-secondary">
+                <Sparkles className="h-4 w-4" />
+                AI 批量治理
+              </Link>
+            )}
             {canAsk && selTable && (
               // 带上 ds 只是把范围预填成这个库（可一键清空回到全部）；提问前不再强制选库
               <Link href={`/chat?ds=${datasource.id}`} className="btn-primary">

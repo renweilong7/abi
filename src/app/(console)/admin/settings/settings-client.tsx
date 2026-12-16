@@ -142,6 +142,11 @@ export function SettingsPage({
         onChange={setTab}
         items={[
           { value: "settings", label: "检索设置", icon: <SlidersHorizontal className="h-3.5 w-3.5" /> },
+          /**
+           * 结果工作区单独成 tab：它此前和「检索设置」挤在一起，找「工作区配置」的人
+           * 看到 tab 名是「检索设置」基本不会点进去（实测反馈）。
+           */
+          { value: "workspace", label: "结果工作区", icon: <Database className="h-3.5 w-3.5" /> },
           { value: "audit", label: "审计日志", count: logs.length, icon: <ScrollText className="h-3.5 w-3.5" /> },
           { value: "about", label: "架构说明", icon: <Settings2 className="h-3.5 w-3.5" /> },
         ]}
@@ -151,6 +156,10 @@ export function SettingsPage({
         {tab === "settings" && (
           <div className="space-y-4">
             <RecallSettingsPanel canEdit={canEditSettings} />
+          </div>
+        )}
+        {tab === "workspace" && (
+          <div className="space-y-4">
             <WorkspaceSettingsPanel canEdit={canEditSettings} />
           </div>
         )}

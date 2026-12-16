@@ -22,7 +22,7 @@
 | 文档 | 状态 | 被代码引用 |
 | --- | --- | --- |
 | [agent-intelligence-roadmap.md](agent-intelligence-roadmap.md) | 规划中，未实施（工具 / 语义检索 / 上下文 / 记忆 / AI 治理） | 0 处 |
-| [ai-governance-design.md](ai-governance-design.md) | 方案定稿，待实施（对话式 AI 辅助治理详设，承接 roadmap §5） | 0 处 |
+| [ai-governance-design.md](ai-governance-design.md) | **已实施**（2026-12-10，Stage 0–4）：对话式 AI 辅助治理（承接 roadmap §5）；治理模式工具集 `govern_inspect` / `propose_governance`、提案落库 + 人工审批 + 整单回滚，验收结果见其 §11 | 多处（`govern/{domains,catalog-write,proposals,conflicts}.ts`、`agent/{propose-governance,pi-tools}.ts`…） |
 | [metric-roadmap.md](metric-roadmap.md) | **已作废**：描述的是「指标 = 派生字段」方向，已被 `business-definitions-design.md` 取代（§5：旧指标整体迁移并删除） | 0 处 |
 | [mcp-branch-roadmap.md](mcp-branch-roadmap.md) | 方案稿，待确认后实施 | 1 处（评测集 `tests.json` 的说明） |
 
@@ -36,7 +36,9 @@
 | [field-entity-design.md](field-entity-design.md) | **历史稿**：其「指标 = 可执行派生字段」方向已于 2026-12-09 被 `business-definitions-design.md` 取代，公式引擎与执行期展开均已删除 | 0 处 |
 | [semantic-assets-concept.md](semantic-assets-concept.md) | 概念定稿，部分落地 | 4 处 |
 | [search-assets-recall-implementation-plan.md](search-assets-recall-implementation-plan.md) | 已实施（2026-12-09）。⚠️ 其中 §6.3 的 `metrics[]` 指标召回已被 `business-definitions-design.md` 取代（现为 `businessDefinitions[]`）；表召回与打分部分仍然有效 | 0 处（`tools/search-assets.ts` 注释指向它） |
+| [agent-debug-breakpoints.md](agent-debug-breakpoints.md) | 现行：一次提问的全链路断点清单（提问入口 / 上下文装配 / 工具与 MCP / 核心 loop / 状态 / 持久化），行号已逐条核对 | 0 处（开发者工具文档） |
 | [business-definitions-design.md](business-definitions-design.md) | **已实施**（2026-12-09，阶段 A–D）：业务口径为独立语义资产（名称 / 定义文本 / 原生字段绑定），经 `search_assets` 的 `businessDefinitions[]` 下发；旧派生字段的公式存储与执行期展开已删除 | 多处（`govern/business-definitions.ts`、`tools/search-assets.ts`、`db/schema.ts`…） |
+| [ai-governance-tools-v2.md](ai-governance-tools-v2.md) | **P0 + P0.5 + P1a + P1b 已实施**（2026-12-14）：资源族工具 + 草稿/提交 + 删除（管理员）+ 关联关系 + 默认筛选/粒度 + 统一提案；执行层已按资源收口 | 多处（`govern/tool-actions.ts`、`agent/govern-tools.ts`、`govern/tags.ts`…） |
 
 ## 4. 历史稿（中间设计方案，保留备查）
 

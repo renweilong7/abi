@@ -330,14 +330,14 @@ async function seedPlatform(demoTables: number, demoOrders: number) {
   /* 数据源：演示 SQLite */
   const dsId = id();
   await db.execute({
-    sql: "INSERT INTO datasources SELECT ?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM datasources WHERE name = ?)",
+    sql: "INSERT INTO datasources (id, name, type, description, config, status, status_message, last_tested_at, last_scan_at, default_scope_id, created_by, created_at) SELECT ?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM datasources WHERE name = ?)",
     args: [
       dsId,
       "演示零售业务库",
       "sqlite",
       "内置演示数据：订单、客户、商品、区域、访问行为，覆盖 2024–2025 两年",
       JSON.stringify({ host: DEMO_DB, port: 0, database: "", username: "", password: "", ssl: false }),
-      "ok", "", t, null, adminId, null, t,
+      "ok", "", t, null, null, adminId, t,
       "演示零售业务库",
     ],
   });
