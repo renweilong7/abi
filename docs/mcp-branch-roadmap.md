@@ -7,7 +7,7 @@
 > 本文定义「接下来按什么顺序把它做干净、做强」。
 > **约束**：本方案**不改动** `feat/ask-pipeline-simplify` 已合入的内容，所有改动都发生在当前分支。
 > **分工**：本文只处理**正确性 / 安全 / 协议**；「工具输出的信噪比」「检索、上下文、记忆、AI 治理」
-> 在 [agent-intelligence-roadmap.md](agent-intelligence-roadmap.md)，两者并行不冲突。
+> 在 `agent-intelligence-roadmap.md`（本地保留），两者并行不冲突。
 
 ---
 
@@ -164,7 +164,7 @@ test-retry.ts · test-settings.ts + 新增 test-mcp-server.ts / test-check-join-
 | P1 | ~~`status` 字段无写入方，恒为 `unknown`~~ | **判断有误**：实际有三个写入方（扫描成功/失败、连接测试），真实数据都是 `ok`。真正的问题是 `ok` **不表示元数据新鲜**（连接测试成功也会写回 ok） | ✅ 已改为返回 `lastScanAt` / `lastTestedAt`，让模型自己判断新鲜度 |
 | P2 | ~~`dialectOf` 对未知类型默认返回 `sqlite`~~ | `type` 已并入 `dialect`（二者 3/4 相同，纯冗余），`dialectOf` 改为穷举并抛错，不再静默兜底 | ✅ 已修 |
 | — | `type` 与 `dialect` 重复 | 合并为单个 `dialect`（含入参） | ✅ 已修 |
-| — | **缺域地图**：只回答「有哪些库」，没回答「这些库跟我问的业务是什么关系」 | `list_datasources` 返回 `domains[]` + `unclassifiedTableCount` | ✅ 已做，见 [domain-and-crossdb-design.md](domain-and-crossdb-design.md) |
+| — | **缺域地图**：只回答「有哪些库」，没回答「这些库跟我问的业务是什么关系」 | `list_datasources` 返回 `domains[]` + `unclassifiedTableCount` | ✅ 已做，见 `domain-and-crossdb-design.md`（本地保留） |
 
 ### 4.2 T2 `search_assets`
 

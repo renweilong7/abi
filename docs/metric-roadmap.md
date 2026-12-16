@@ -10,7 +10,7 @@
 > - `docs/field-entity-design.md`（指标 = 派生字段的统一实体）
 >
 > 「治理资产的对话式维护」「检索质量」「上下文与记忆」不在本文范围，见
-> [agent-intelligence-roadmap.md](agent-intelligence-roadmap.md)（K-6 示例自检执行器在那里被 G2 复用）。
+> `agent-intelligence-roadmap.md`（本地保留，不随仓库发布；K-6 示例自检执行器在那里被 G2 复用）。
 
 本文汇总「指标」子系统**已经做了什么、还差什么**，按优先级排列。
 每项都标了触发条件与验收标准，避免为了做而做。
