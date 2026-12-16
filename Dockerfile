@@ -50,7 +50,7 @@ COPY --from=builder --chown=node:node /app/node_modules/@esbuild ./node_modules/
 COPY --from=builder --chown=node:node /app/node_modules/pg-query-stream ./node_modules/pg-query-stream
 COPY --from=builder --chown=node:node /app/node_modules/pg-cursor ./node_modules/pg-cursor
 
-RUN mkdir -p /app/node_modules/.bin /app/data \
+RUN mkdir -p /app/node_modules/.bin \
     && ln -s ../tsx/dist/cli.mjs /app/node_modules/.bin/tsx
 
 USER node

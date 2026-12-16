@@ -24,11 +24,6 @@ node_modules/
 *.tsbuildinfo
 next-env.d.ts
 
-# ---- 平台数据（演示库、元数据库与评测库） ----
-data/**/*.db
-data/**/*.db-shm
-data/**/*.db-wal
-
 # ---- 任何位置的数据文件：库、备份、导出的 CSV / 表格（源代码里的 .sql / .json / .csv 夹具用 ! 单独放行） ----
 *.db
 *.db-shm

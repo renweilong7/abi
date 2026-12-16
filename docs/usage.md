@@ -18,8 +18,8 @@
 | `npm run admin:create -- --email ...` | 创建或重置平台管理员；会先确保 schema 与内置角色就绪 |
 | `npm run db:reset` | **清空平台库并重建空库结构**，所有配置丢失；之后需重新执行 `admin:create` |
 
-> 备份平台数据用 `pg_dump` 导出 `ABI_DB_URL` 对应的数据库。`data/` 只放本地 SQLite 数据源文件。
-> Docker Compose 把 `data/` 放在命名卷 `abi-data` 里，PostgreSQL 数据放在命名卷 `abi-postgres` 里；`docker compose down -v` 会同时清掉两者。
+> 备份平台数据用 `pg_dump` 导出 `ABI_DB_URL` 对应的数据库。Docker Compose 的 PostgreSQL 数据放在命名卷 `abi-postgres` 里；`docker compose down -v` 会清掉它。
+> SQLite 数据源文件由部署方自行挂载/指定路径，不在仓库内保存。
 
 ---
 

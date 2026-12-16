@@ -24,7 +24,7 @@ docker compose exec app npm run admin:create -- --email you@example.com
 
 然后打开 `http://localhost:3000`。Compose 会自动创建两个 database、结果工作区的 writer/runner 角色与 RLS schema；平台库表结构由应用启动钩子自动建好。
 
-> 角色 `abi` 与数据库 `abi` 只在 Postgres 数据卷**首次初始化**时创建；之后修改 `.env` 里的 `ABI_DB_PASSWORD` 不会自动改已有角色密码，需要 `ALTER ROLE` 或删除数据卷重建（`docker compose down -v` 会清掉平台库与 `data/` 卷）。
+> 角色 `abi` 与数据库 `abi` 只在 Postgres 数据卷**首次初始化**时创建；之后修改 `.env` 里的 `ABI_DB_PASSWORD` 不会自动改已有角色密码，需要 `ALTER ROLE` 或删除数据卷重建（`docker compose down -v` 会清掉平台库数据卷）。
 
 ### 方式二：本地直跑
 

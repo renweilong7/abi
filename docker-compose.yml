@@ -66,11 +66,7 @@ services:
         condition: service_completed_successfully
     ports:
       - "${APP_PORT:-3000}:3000"
-    volumes:
-      # 本地 SQLite 业务库文件
-      - abi-data:/app/data
     restart: unless-stopped
 
 volumes:
   abi-postgres:
-  abi-data:
