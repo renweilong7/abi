@@ -11,8 +11,8 @@ import { updateTablePatch } from "@/server/govern/catalog-write";
 
 /** 数据目录列表：支持按数据源 / 关键字 / 业务域 / 认证状态过滤，并遵守数据授权
  *
- * 业务域说明：按 `domain` 过滤时，匹配的是**由字段标签推导出的业务域并集**（列 → 表单向），
- * 不再读取 objects.domain（该字段已关闭写入口，仅保留历史值）。
+ * 业务域说明：按 `domain` 过滤时，匹配的是表级归属（`objects.domainId`；为空时跟随
+ * 所属数据源的默认域），与 browse_catalog / search_assets 同口径。
  */
 export async function GET(req: NextRequest) {
   return handle(async () => {
@@ -139,7 +139,7 @@ export async function PATCH(req: NextRequest) {
 
 /** 批量自动补全业务域 —— 已停用
  *
- * 业务域只能来自字段标签，列标签只能人工赋（不做任何回填、不自动生成）。
+ * 业务域在表配置里直接指定，或跟随数据源默认域；不做自动推断。
  * 本接口保留路由以返回明确提示，避免旧调用方静默失效。
  */
 export async function PUT() {
@@ -147,7 +147,7 @@ export async function PUT() {
     await requirePermission("catalog:write");
     return fail(
       410,
-      "业务域的自动推断已停用：业务域现在由字段标签单向推导。请在表详情里为字段标注标签，或前往「标签管理」维护词表。",
+      "业务域的自动推断已停用：业务域是表级属性，请在表详情里直接选择，或给数据源设置默认域。",
     );
   });
 }

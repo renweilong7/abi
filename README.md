@@ -228,6 +228,7 @@ ABI 目前处于**开发者预览**阶段，正在快速迭代，**后续版本�
 
 ## 继续往下读
 
+- **[docs/getting-started.md](docs/getting-started.md)** — 快速上手与核心概念：配置顺序、业务域 / 标签 / 别名 / 关键词 / 业务口径 / 粒度 / 默认筛选 / 数据范围怎么区分、各自如何生效
 - **[docs/INDEX.md](docs/INDEX.md)** — 项目文档索引
 - **[docs/overview.md](docs/overview.md)** — 功能地图（治理 / 问数 / 权限各模块到底提供了什么）、安全设计、后续规划
 - **[docs/architecture.md](docs/architecture.md)** — 技术选型、目录结构、API 一览

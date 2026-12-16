@@ -332,7 +332,7 @@ export function FieldsConfig({
               {datasource.name} · {datasource.schema || datasource.type} · {tables.length} 张表
             </span>
             <span className="text-slate-300">|</span>
-            <span>表与字段的全部治理配置都在这里；别名与关键词用于检索，标签标注业务域（表级由字段标签单向推导）</span>
+            <span>表与字段的全部治理配置都在这里；别名与关键词用于检索，标签描述字段的业务含义，业务域是表级归属</span>
           </span>
         }
         actions={
@@ -674,7 +674,6 @@ export function FieldsConfig({
               {selColumn ? (
                 <ColumnForm
                   key={selColumn.id}
-                  table={selTable}
                   column={selColumn}
                   tagOptions={tagOptions}
                   tagByKey={tagByKey}

@@ -46,6 +46,7 @@ docs/archive/
 # ---- 除 README 直接引用的文档外，其余文档仅本地保留，不随仓库公开 ----
 docs/*
 !docs/INDEX.md
+!docs/getting-started.md
 !docs/architecture.md
 !docs/images/
 !docs/images/**

@@ -7,12 +7,11 @@ import { Select } from "@/components/ui/select";
 import { ChipInput, TagPicker } from "@/components/ui/chip-input";
 import { formatNumber } from "@/lib/utils";
 import { CLASS_LABEL, ROLE_LABEL, SEMANTIC_LABEL } from "../labels";
-import type { Column, TagOption, TableNode } from "../types";
+import type { Column, TagOption } from "../types";
 
 /* ------------------------------------------------------------------ 字段配置表单 */
 
 export function ColumnForm({
-  table,
   column,
   tagOptions,
   tagByKey,
@@ -20,7 +19,6 @@ export function ColumnForm({
   onSaveAssets,
   onPatchColumn,
 }: {
-  table: TableNode;
   column: Column;
   tagOptions: TagOption[];
   tagByKey: Map<string, TagOption>;
@@ -100,7 +98,6 @@ export function ColumnForm({
                     {tagByKey.get(k)?.name ?? k}
                   </span>
                 ))}
-                <span className="text-slate-400">→ 会并入本表业务域：{table.domains.join("、") || "（空）"}</span>
               </p>
             )}
           </Field>

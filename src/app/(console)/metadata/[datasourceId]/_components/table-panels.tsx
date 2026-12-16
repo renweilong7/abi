@@ -178,8 +178,8 @@ export function TablePanels({
 
       <section className="card p-4">
         <h3 className="mb-2 flex items-center gap-1.5 text-[13px] font-semibold text-slate-800">
-          业务域
-          <span className="font-normal text-[11px] text-slate-400">由字段标签单向推导，只读</span>
+          生效业务域
+          <span className="font-normal text-[11px] text-slate-400">只读（表级归属，或继承数据源默认域）</span>
         </h3>
         <div className="flex flex-wrap items-center gap-1">
           {table.domains.length ? (
@@ -189,11 +189,15 @@ export function TablePanels({
               </span>
             ))
           ) : (
-            <span className="text-[12px] text-slate-400">未标注——给字段打标签后自动推导</span>
+            <span className="text-[12px] text-slate-400">未归类</span>
           )}
         </div>
         <p className="mt-2 text-[11.5px] text-slate-400">
-          已打标签的字段：{table.columns.filter((c) => c.tags.length).length} / {table.columns.length}
+          {table.domainId
+            ? "来源：表级直接指定（在上方「表级配置 → 业务域」修改）"
+            : datasourceDefaultDomain
+              ? `来源：跟随数据源默认域（${datasourceDefaultDomain.name}）`
+              : "来源：未设置；可在上方表级配置中选择业务域，或给数据源设置默认域"}
         </p>
       </section>
 

@@ -5,6 +5,7 @@
 | 文档 | 内容 |
 | --- | --- |
 | [../README.md](../README.md) | 项目定位、立场与取舍、快速上手 |
+| [getting-started.md](getting-started.md) | 快速上手与核心概念：配置顺序、业务域 / 标签 / 别名 / 关键词 / 业务口径 / 粒度 / 默认筛选 / 数据范围的区分与生效方式 |
 | [overview.md](overview.md) | 功能地图（治理 / 问数 / 权限）、安全设计、后续规划 |
 | [architecture.md](architecture.md) | 技术选型、目录结构、API 一览 |
 | [usage.md](usage.md) | 数据持久化、结果工作区、导出、MCP 接入、验证与已知限制 |

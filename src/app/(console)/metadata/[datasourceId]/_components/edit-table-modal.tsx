@@ -36,7 +36,7 @@ export function EditTableModal({
   async function save() {
     setSaving(true);
     try {
-      // 业务域已关闭表级写入，不提交 domain
+      // 业务域由表配置页单独保存（/api/catalog/[id]），不随这个弹窗提交
       await api("/api/catalog", { method: "PATCH", body: JSON.stringify({ id: table.id, ...form }) });
       toast.push({ kind: "success", title: "治理信息已更新" });
       onSaved(form);
@@ -69,8 +69,8 @@ export function EditTableModal({
         <Field label="中文名">
           <input className="input" value={form.displayName} onChange={(e) => setForm({ ...form, displayName: e.target.value })} />
         </Field>
-        <Field label="业务域" hint="由字段标签自动推导，不可在此修改">
-          <input className="input bg-slate-50 text-slate-500" value={table.domains.join("、") || "未标注"} disabled readOnly />
+        <Field label="业务域" hint="表级归属，在当前页面的「表级配置 → 业务域」修改">
+          <input className="input bg-slate-50 text-slate-500" value={table.domains.join("、") || "未归类"} disabled readOnly />
         </Field>
         <Field label="描述" className="sm:col-span-2">
           <textarea
