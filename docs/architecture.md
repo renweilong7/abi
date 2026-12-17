@@ -16,12 +16,17 @@ Next.js 16 (App Router) + React 19 + TypeScript
 │   ├── 连接器   ClickHouse / MySQL / PostgreSQL / SQLite（池化）
 │   ├── 治理     扫描 · 画像 · 字段实体 · 标签 · 质量执行器
 │   ├── Agent    Pi SDK 工具循环 · 会话/轮次 · SSE 流 · ask_user
-│   └── 执行     检索召回 → 工具调用 → SQL 闸门 → 权限改写 → 只读执行 → 落盘
+│   ├── 执行     检索召回 → 工具调用 → SQL 闸门 → 权限改写 → 只读执行 → 落盘
+│   └── 沙箱     内置 Agent 的 Python 分析 / 报表 → 隔离容器（独立 sandbox 服务）→ 产物
 └── 存储         PostgreSQL（平台元数据库 + 独立结果工作区 database）+ Drizzle ORM；业务数据始终留在源库
 ```
 
 工具定义只在一处：`server/tools/` 里的 `ToolDef`。MCP（`server/mcp`）与内置 Agent（`server/agent/pi-tools.ts`）
 都从 `ALL_TOOLS` 取同一份实现，不会出现「MCP 能用的工具 Agent 用不了」。
+
+内置 Agent 另有一组**只给内置侧**的扩展工具：`ask_user`（向用户提问）、治理工具，以及代码沙箱的
+`sandbox_load_data` / `sandbox_run_python` / `sandbox_publish_artifact`。它们不进入 `ALL_TOOLS`，
+不会通过 `/api/mcp` 暴露给外部 Agent。代码执行隔离在独立 sandbox 服务创建的容器里，见 [sandbox.md](sandbox.md)。
 
 ---
 
@@ -54,7 +59,9 @@ src/
     ├── govern/               扫描、画像与分类、结构化条件、表级默认筛选、业务粒度、字段标签、业务域、业务口径
     ├── fields/               字段实体：扫描同步与读取（只有原生字段；业务语义见 govern/business-definitions.ts）
     ├── policy/               数据范围与默认筛选的 SQL 改写、数据集授权
-    ├── agent/                Agent 运行时（系统提示词、轮次登记、SSE 流、ask_user、trace 折叠）
+    ├── agent/                Agent 运行时（系统提示词、轮次登记、SSE 流、ask_user、sandbox 工具）
+    ├── artifacts/            Agent 产物（MIME / 预览判定 / 落库）
+    ├── sandbox/              沙箱客户端、会话登记、查询结果 → 沙箱 CSV
     ├── tools/                8 个 MCP 工具（注册表 / 上下文 / 权限判定）
     ├── mcp/                  MCP Server（JSON-RPC）+ Bearer 鉴权
     ├── workspace/            结果工作区（PG 连接池、结果落盘与读页、GC）
@@ -62,6 +69,7 @@ src/
     ├── sql/                  SQL 闸门、方言修复、库名限定、错误重试
     ├── search/               中文分词与词表匹配
     └── llm/                  OpenAI 兼容客户端
+sandbox/                      独立沙箱服务（FastAPI + Docker SDK）+ child 容器镜像
 scripts/
 ├── create-admin.ts           创建 / 重置平台管理员
 ├── mcp-stdio.ts              MCP stdio 传输（本地命令行集成）
@@ -95,6 +103,7 @@ docs/                         README 引用的项目文档（INDEX / overview / 
 | GET/PUT | `/api/admin/settings` | 系统设置 |
 | GET/POST/DELETE | `/api/tokens` | 个人访问令牌（供 MCP 客户端使用） |
 | GET/POST/PATCH/DELETE | `/api/conversations` | 会话管理（含轮次回放） |
+| **GET** | **`/api/artifacts/[id]`** | **沙箱产物下载 / 内联预览（`?inline=1`，归属校验 + CSP）** |
 | GET | `/api/conversations/assets` | 会话产出的结果资产（按轮次归属） |
 | GET | `/api/conversations/turn?conversationId=` | 查询会话里是否有正在执行 / 等待回答的轮次（刷新后重连用） |
 | **POST** | **`/api/conversations/turn`** | **智能问数（SSE：`turn_start` → `step`/`trace`/`text` → `done`）** |

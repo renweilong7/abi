@@ -352,6 +352,24 @@ export const DDL: string[] = [
     revoked_at INTEGER
   )`,
   `CREATE INDEX IF NOT EXISTS pat_user_idx ON personal_tokens(user_id, created_at)`,
+  `CREATE TABLE IF NOT EXISTS agent_artifacts (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL DEFAULT '',
+    turn_id TEXT NOT NULL DEFAULT '',
+    source_path TEXT NOT NULL DEFAULT '',
+    filename TEXT NOT NULL,
+    mime TEXT NOT NULL DEFAULT 'application/octet-stream',
+    size INTEGER NOT NULL DEFAULT 0,
+    title TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    content BYTEA NOT NULL,
+    created_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER),
+    updated_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER)
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS agent_artifacts_turn_path_uq ON agent_artifacts(turn_id, source_path)`,
+  `CREATE INDEX IF NOT EXISTS agent_artifacts_user_idx ON agent_artifacts(user_id, created_at)`,
+  `CREATE INDEX IF NOT EXISTS agent_artifacts_conv_idx ON agent_artifacts(conversation_id, created_at)`,
   `CREATE TABLE IF NOT EXISTS app_settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL DEFAULT '{}',

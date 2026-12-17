@@ -34,6 +34,7 @@ import { finalAnswerMarkdown } from "@/lib/answer-text";
 import { StepTimeline, formatMs } from "./step-timeline";
 import { LiveActivity } from "./live-activity";
 import { ExportCard } from "./export-card";
+import { ArtifactCard } from "./artifact-card";
 import { QuestionCard } from "./question-card";
 import { GovernanceProposalCard } from "./proposal-card";
 import type { ProposalView, TurnItem, TurnQuestion } from "./chat-types";
@@ -155,6 +156,14 @@ export function ConversationStream({
                   由 finalAnswerMarkdown 归一成一份可读正文，不再拆成两段 <p>。
                 */}
                 {answer && <Markdown>{answer}</Markdown>}
+
+                {/*
+                  生成的图表 / 报表 / 文件：放在结论之后。
+                  与 ExportCard 同一条交互原则 —— 用户读完回答就能看到并下载。
+                */}
+                {turn.outcome.artifacts && turn.outcome.artifacts.length > 0 && (
+                  <ArtifactCard artifacts={turn.outcome.artifacts} />
+                )}
 
                 {/*
                   来源：**只在需要时显示**。
@@ -283,6 +292,8 @@ function processSummary(turn: TurnItem): string {
   // 导出是「数据离开平台」的动作：收起状态下也必须能看见发生过几次
   const exported = turn.outcome.exports?.length ?? 0;
   if (exported > 0) parts.push(`导出 ${exported} 个文件`);
+  const generated = turn.outcome.artifacts?.length ?? 0;
+  if (generated > 0) parts.push(`生成 ${generated} 个文件`);
   return parts.join(" · ");
 }
 

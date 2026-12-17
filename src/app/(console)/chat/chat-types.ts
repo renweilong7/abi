@@ -7,7 +7,7 @@
  * 组织方式：**会话是最外层**，一个会话里有多轮（turn），每轮是一问一答。
  */
 
-export type StepPhase = "env" | "discover" | "inspect" | "execute" | "deliver";
+export type StepPhase = "env" | "discover" | "inspect" | "execute" | "analyze" | "deliver";
 
 export type TaskStep = {
   id: string;
@@ -91,6 +91,29 @@ export type TaskExport = {
   label?: string;
 };
 
+/**
+ * 一份 Agent 产物（服务端 TaskArtifact 的前端镜像）。
+ *
+ * 来自 sandbox_publish_artifact 的工具返回，由 TaskFolder 折叠进 outcome.artifacts；
+ * 前端直接渲染成预览/下载卡，不需要用户展开轨迹找文件。
+ */
+export type TaskArtifact = {
+  /** 本轮 sandbox_publish_artifact 的序号，从 1 开始 */
+  index: number;
+  artifactId: string;
+  /** 沙箱工作区里的相对路径 */
+  path: string;
+  filename: string;
+  mime: string;
+  size: number;
+  title?: string;
+  description?: string;
+  downloadUrl: string;
+  previewUrl?: string;
+  previewable?: boolean;
+  warnings?: string[];
+};
+
 export type TaskQuery = {
   sql: string;
   executedSql: string;
@@ -131,6 +154,8 @@ export type TaskOutcome = {
   results?: TurnResult[];
   /** 本轮通过 export_data 交付的文件（按调用顺序，同一 runId 只留最新一条） */
   exports?: TaskExport[];
+  /** 本轮通过 sandbox_publish_artifact 发布的产物（图表 / 报表 / 文件） */
+  artifacts?: TaskArtifact[];
   query?: TaskQuery;
   evidence?: TaskEvidence;
   warnings: string[];
@@ -400,6 +425,9 @@ export const TOOL_LABEL: Record<string, string> = {
   probe_column_values: "探测字段取值",
   execute_sql: "执行查询",
   list_query_runs: "查看历史结果",
+  sandbox_load_data: "加载数据到沙箱",
+  sandbox_run_python: "运行 Python 分析",
+  sandbox_publish_artifact: "发布产物",
   export_data: "导出文件",
   ask_user: "向用户提问",
   govern_inspect: "探查治理资产",
@@ -421,6 +449,7 @@ export function stepLabel(step: TaskStep): string {
     discover: "定位资产",
     inspect: "查资料",
     execute: "执行查询",
+    analyze: "沙箱分析",
     deliver: "交付文件",
   };
   return phaseName[step.phase];

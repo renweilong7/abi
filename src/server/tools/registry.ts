@@ -13,6 +13,11 @@ export type ToolResult<T> =
   | { ok: true; data: T }
   | { ok: false; error: { code: ToolErrorCode; message: string; suggestions?: string[] } };
 
+export type ToolExecutionOptions = {
+  /** 用户点「停止」时由 Pi 传入；沙箱执行等长任务据此提前退出 */
+  signal?: AbortSignal;
+};
+
 export type ToolDef<I = unknown, O = unknown> = {
   name: string;
   /** 给模型看的说明：什么时候该调、不要用它做什么 */
@@ -21,7 +26,7 @@ export type ToolDef<I = unknown, O = unknown> = {
   input: z.ZodType<I>;
   /** 是否需要写库 / 执行 SQL（审计与前端提示用） */
   mutates?: boolean;
-  handler: (input: I, ctx: ToolContext) => Promise<O>;
+  handler: (input: I, ctx: ToolContext, opts?: ToolExecutionOptions) => Promise<O>;
 };
 
 /** 工具结果 → 审计条目摘要 */
@@ -37,9 +42,14 @@ function summarize(result: ToolResult<unknown>): string {
   if (typeof (d as { status?: string }).status === "string") bits.push(`status=${(d as { status: string }).status}`);
   if (typeof (d as { totalRows?: number }).totalRows === "number") bits.push(`${(d as { totalRows: number }).totalRows} 行`);
   if (typeof (d as { feasible?: boolean }).feasible === "boolean") bits.push((d as { feasible: boolean }).feasible ? "路径可行" : "路径不可行");
+  if (typeof (d as { rows?: unknown }).rows === "number") bits.push(`${(d as { rows: number }).rows} 行`);
+  if (typeof (d as { file?: unknown }).file === "string") bits.push(`文件 ${(d as { file: string }).file}`);
+  if (Array.isArray((d as { files?: unknown }).files)) bits.push(`${(d as { files: unknown[] }).files.length} 个文件`);
   if (typeof (d as { downloadUrl?: string }).downloadUrl === "string") {
-    const r = d as { runId?: string; knownRows?: number };
-    bits.push(`导出 ${r.runId ?? ""} 已知 ${r.knownRows ?? 0} 行`);
+    const r = d as { runId?: string; knownRows?: number; artifactId?: string; filename?: string };
+    if (typeof r.knownRows === "number") bits.push(`导出 ${r.runId ?? ""} 已知 ${r.knownRows} 行`);
+    else if (typeof r.artifactId === "string") bits.push(`产物 ${r.filename ?? r.artifactId}`);
+    else bits.push("可下载文件");
   }
   return bits.join("，") || "ok";
 }
@@ -54,13 +64,14 @@ export async function runTool<I, O>(
   def: ToolDef<I, O>,
   rawInput: unknown,
   ctx: ToolContext,
+  opts: ToolExecutionOptions = {},
 ): Promise<{ result: ToolResult<O>; durationMs: number; executedSql?: string }> {
   const startedAt = Date.now();
   const auditInput = sanitizeInput(rawInput);
 
   try {
     const input = def.input.parse(rawInput) as I;
-    const data = await def.handler(input, ctx);
+    const data = await def.handler(input, ctx, opts);
     const durationMs = Date.now() - startedAt;
     const executedSql = (data as { executedSql?: string } | null)?.executedSql;
     const result: ToolResult<O> = { ok: true, data };

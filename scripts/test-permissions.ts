@@ -84,5 +84,13 @@ test("导出是独立权限，且不默认给只读访客", () => {
   assert.ok(!roles.viewer.includes("data:export"), "只读访客不应能导出");
 });
 
+test("代码沙箱是独立权限，不默认授予 analyst / biz_user / viewer", () => {
+  assert.ok(valid.has("sandbox:use"), "sandbox:use 不在清单里");
+  for (const role of ["analyst", "biz_user", "viewer"]) {
+    assert.ok(!roles[role]?.includes("sandbox:use"), `${role} 不应默认拥有 sandbox:use`);
+  }
+  assert.ok(roles.admin.includes("sandbox:use"), "admin 角色应自动拥有 sandbox:use");
+});
+
 console.log(`\n通过 ${passed} / ${passed + failed}`);
 process.exit(failed > 0 ? 1 : 0);

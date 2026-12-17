@@ -10,11 +10,18 @@
  *   语义层      semantic_relations（同义词已并入表/字段的别名；semantic_tables 已并入 objects.enabled）
  *   智能问数    model_configs / conversations / turns / query_runs
  */
-import { pgTable, text, integer, doublePrecision, index, uniqueIndex } from "drizzle-orm/pg-core";
+import { pgTable, text, integer, doublePrecision, index, uniqueIndex, customType } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 
 const now = sql`(floor(extract(epoch from now())))::integer`;
 const id = () => text("id").primaryKey();
+
+/** 二进制内容（产物文件）。Drizzle 没有内置 bytea，这里按 Buffer 映射。 */
+const bytea = customType<{ data: Buffer; driverData: Buffer }>({
+  dataType() {
+    return "bytea";
+  },
+});
 
 /* ------------------------------------------------------------------ 组织与权限 */
 
@@ -851,6 +858,46 @@ export const turns = pgTable(
   },
   (t) => [index("turns_conv_idx").on(t.conversationId, t.seq), index("turns_user_idx").on(t.userId, t.createdAt)],
 );
+
+/* ------------------------------------------------------------------ Agent 产物 */
+
+/**
+ * Agent 产物（沙箱生成的图表 / 报表 / 数据文件）
+ *
+ * 为什么落平台库而不是留在沙箱容器：沙箱会话会按 TTL 回收，而用户需要能随时
+ * 回放会话、重新下载上一轮生成的报表。内容放在 bytea 里（单文件大小由
+ * ABI_ARTIFACT_MAX_BYTES 控制，默认 25MB），避免再引入对象存储；更大的数据文件
+ * 应该走 export_data 的 CSV 导出，而不是塞进产物表。
+ *
+ * `turn_id + source_path` 唯一：同一轮里 Agent 重复发布同一个文件时覆盖旧内容，
+ * 不会在对话里出现两张同名产物卡。
+ */
+export const agentArtifacts = pgTable(
+  "agent_artifacts",
+  {
+    id: id(), // art_xxx
+    userId: text("user_id").notNull(),
+    conversationId: text("conversation_id").notNull().default(""),
+    turnId: text("turn_id").notNull().default(""),
+    /** 沙箱工作区里的相对路径（重复发布按它去重） */
+    sourcePath: text("source_path").notNull().default(""),
+    filename: text("filename").notNull(),
+    mime: text("mime").notNull().default("application/octet-stream"),
+    size: integer("size").notNull().default(0),
+    title: text("title").notNull().default(""),
+    description: text("description").notNull().default(""),
+    content: bytea("content").notNull(),
+    createdAt: integer("created_at").notNull().default(now),
+    updatedAt: integer("updated_at").notNull().default(now),
+  },
+  (t) => [
+    uniqueIndex("agent_artifacts_turn_path_uq").on(t.turnId, t.sourcePath),
+    index("agent_artifacts_user_idx").on(t.userId, t.createdAt),
+    index("agent_artifacts_conv_idx").on(t.conversationId, t.createdAt),
+  ],
+);
+
+export type AgentArtifactRow = typeof agentArtifacts.$inferSelect;
 
 /* ------------------------------------------------------------------ AI 辅助治理 */
 

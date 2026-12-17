@@ -59,7 +59,7 @@ export type TaskInput = {
  * 前者是「读」数据（结果在平台内可翻页），后者是「把数据做成文件交给用户」——
  * 导出这件事一旦发生，数据就离开了平台，它不该混在「执行查询」里看不出来。
  */
-export type StepPhase = "env" | "discover" | "inspect" | "execute" | "deliver";
+export type StepPhase = "env" | "discover" | "inspect" | "execute" | "analyze" | "deliver";
 
 /** 主时间线上的一步（辅助工具已折叠进所属步骤） */
 export type TaskStep = {
@@ -173,6 +173,30 @@ export type TaskExport = {
   label?: string;
 };
 
+/**
+ * 一次 `sandbox_publish_artifact` 调用 = 一份可预览/下载的产物。
+ *
+ * 与 TaskExport 的差别：产物是沙箱生成的新文件（图表/报表/工作簿），不是从源库
+ * 重放 SQL 导出的 CSV。内容由服务端落库（agent_artifacts），这里只保留展示所需元信息。
+ */
+export type TaskArtifact = {
+  /** 同一轮里 sandbox_publish_artifact 的序号，从 1 开始 */
+  index: number;
+  artifactId: string;
+  /** 沙箱工作区里的相对路径（同一轮重复发布按它覆盖） */
+  path: string;
+  filename: string;
+  mime: string;
+  size: number;
+  title?: string;
+  description?: string;
+  downloadUrl: string;
+  /** 仅预览类型（图片/PDF/HTML/文本）有 */
+  previewUrl?: string;
+  previewable?: boolean;
+  warnings?: string[];
+};
+
 /** Agent 执行的 SQL 及其安全改写明细 */
 export type TaskQuery = {
   sql: string;
@@ -242,6 +266,8 @@ export type TaskOutcome = {
    * 不必让用户去轨迹里翻 downloadUrl，也不必再猜「导出的到底是哪一条查询」。
    */
   exports?: TaskExport[];
+  /** 本轮通过 `sandbox_publish_artifact` 发布的产物（图表 / 报表 / 文件） */
+  artifacts?: TaskArtifact[];
   query?: TaskQuery;
   evidence?: TaskEvidence;
   warnings: string[];
@@ -358,6 +384,9 @@ const TOOL_PHASE: Record<string, StepPhase> = {
   get_table_detail: "inspect",
   get_table_relations: "inspect",
   execute_sql: "execute",
+  sandbox_load_data: "analyze",
+  sandbox_run_python: "analyze",
+  sandbox_publish_artifact: "deliver",
   export_data: "deliver",
 };
 
@@ -366,7 +395,8 @@ const PHASE_TEXT: Record<StepPhase, { title: string; note: string }> = {
   discover: { title: "定位资产", note: "把业务概念映射到表 / 指标 / 术语" },
   inspect: { title: "读取结构与口径", note: "确认字段、口径与关联路径" },
   execute: { title: "执行查询", note: "权限改写后只读执行" },
-  deliver: { title: "交付文件", note: "把结果导出成可下载的文件" },
+  analyze: { title: "沙箱分析", note: "在隔离环境里用 Python 处理数据并生成文件" },
+  deliver: { title: "交付文件", note: "把结果导出或发布成可下载的文件" },
 };
 
 export function phaseOf(tool: string): StepPhase {
@@ -381,6 +411,9 @@ export const STEP_LABEL: Record<string, string> = {
   get_table_detail: "读取表结构",
   get_table_relations: "分析关联子图",
   execute_sql: "执行查询",
+  sandbox_load_data: "加载数据到沙箱",
+  sandbox_run_python: "运行 Python 分析",
+  sandbox_publish_artifact: "发布产物",
   export_data: "导出文件",
   ask_user: "向用户提问",
   govern_inspect: "探查治理资产",
@@ -396,7 +429,7 @@ export const STEP_LABEL: Record<string, string> = {
  * export_data 必须独立：它是「数据离开平台」的动作，用户有权在时间线上看到每一次导出，
  * 而不是发现某个资料步骤旁边多了个 ×3。
  */
-const STANDALONE = new Set(["search_assets", "execute_sql", "export_data"]);
+const STANDALONE = new Set(["search_assets", "execute_sql", "export_data", "sandbox_run_python", "sandbox_publish_artifact"]);
 
 export function isStandalone(tool: string): boolean {
   return STANDALONE.has(tool);
@@ -482,6 +515,27 @@ export function summarizeToolResult(tool: string, text: string): string {
       if (d.aggregated === true) bits.push("聚合口径");
       return bits.join(" · ");
     }
+    case "sandbox_load_data": {
+      if (d.status === "error") return `失败：${String((d.error as { message?: string })?.message ?? "").slice(0, 80)}`;
+      const rows = typeof d.rows === "number" ? d.rows : 0;
+      const file = typeof d.file === "string" ? d.file : "";
+      return `${rows} 行 · ${file}`;
+    }
+    case "sandbox_run_python": {
+      const code = typeof d.exitCode === "number" ? d.exitCode : 0;
+      const files = Array.isArray(d.files) ? d.files.length : 0;
+      const first = typeof d.stdout === "string" ? d.stdout.trim().split("\n")[0] : "";
+      const bits = [code === 0 ? "执行成功" : `退出码 ${code}`];
+      if (files > 0) bits.push(`${files} 个文件`);
+      if (first) bits.push(first.slice(0, 60));
+      return bits.join(" · ");
+    }
+    case "sandbox_publish_artifact": {
+      if (d.status === "error") return `失败：${String((d.error as { message?: string })?.message ?? "").slice(0, 80)}`;
+      const filename = typeof d.filename === "string" ? d.filename : "";
+      const size = typeof d.size === "number" ? d.size : 0;
+      return `${filename || "产物"} · ${formatBytes(size)}`;
+    }
     default:
       return "";
   }
@@ -530,6 +584,8 @@ export class TaskFolder {
   private results: TurnResult[] = [];
   /** 本轮通过 export_data 交付的文件（按调用顺序），见 `TaskExport` */
   private exports: TaskExport[] = [];
+  /** 本轮通过 sandbox_publish_artifact 发布的产物（按调用顺序），见 `TaskArtifact` */
+  private artifacts: TaskArtifact[] = [];
 
   /* ---- 轨迹：模型与工具调用的完整记录 ---- */
   private traceItems: TraceItem[] = [];
@@ -950,6 +1006,29 @@ export class TaskFolder {
       }
     }
 
+    if (tool === "sandbox_load_data" || tool === "sandbox_run_python") {
+      // 数据是否只加载了前 1000 行、脚本是否超时/输出截断：这些都必须让用户在回答里看到
+      const incoming = tool === "sandbox_load_data" ? d.warnings : d.notes;
+      if (Array.isArray(incoming)) {
+        const next = [...(this.outcome.warnings ?? [])];
+        for (const w of incoming) {
+          if (typeof w === "string" && w.trim() && !next.includes(w)) next.push(w);
+        }
+        if (next.length !== (this.outcome.warnings ?? []).length) {
+          this.outcome.warnings = next;
+          changed.warnings = next;
+        }
+      }
+    }
+
+    if (tool === "sandbox_publish_artifact") {
+      const entry = toTaskArtifact(d);
+      if (entry) {
+        const assigned = this.addArtifact(entry);
+        changed.artifacts = assigned;
+      }
+    }
+
     if (Object.keys(changed).length > 0) {
       Object.assign(this.outcome, changed);
       this.emit({ type: "outcome", outcome: changed });
@@ -971,6 +1050,17 @@ export class TaskFolder {
       this.exports.push({ ...entry, index: this.exports.length + 1 });
     }
     return [...this.exports];
+  }
+
+  /** 登记一份产物；同一路径重复发布只保留最新一条（服务端也会覆盖同一行） */
+  private addArtifact(entry: Omit<TaskArtifact, "index">): TaskArtifact[] {
+    const at = this.artifacts.findIndex((a) => a.path === entry.path || a.artifactId === entry.artifactId);
+    if (at >= 0) {
+      this.artifacts[at] = { ...entry, index: this.artifacts[at].index };
+    } else {
+      this.artifacts.push({ ...entry, index: this.artifacts.length + 1 });
+    }
+    return [...this.artifacts];
   }
 
   /**
@@ -1000,12 +1090,13 @@ export class TaskFolder {
     }
   }
 
-  /** 增量累积的成果（dataset / results / query / evidence / exports），供 runTask 合成最终结果 */
+  /** 增量累积的成果（dataset / results / query / evidence / exports / artifacts），供 runTask 合成最终结果 */
   get accumulated(): Partial<TaskOutcome> {
     return {
       ...this.outcome,
       results: this.results,
       exports: this.exports,
+      artifacts: this.artifacts,
       evidence: { ...this.evidence, datasources: [...this.executedDatasources] },
     };
   }
@@ -1201,9 +1292,55 @@ export function toTaskExport(d: Record<string, unknown>, args?: unknown): Omit<T
   };
 }
 
+/**
+ * `sandbox_publish_artifact` 的工具返回 → 前端可展示的 TaskArtifact。
+ *
+ * 与 toTaskExport 同一条闸口：地址必须是站内相对路径，没有下载地址就不登记。
+ */
+export function toTaskArtifact(d: Record<string, unknown>): Omit<TaskArtifact, "index"> | null {
+  if (d.status !== undefined && d.status !== "success") return null;
+  const rawUrl = typeof d.downloadUrl === "string" ? d.downloadUrl.trim() : "";
+  if (!rawUrl.startsWith("/") || rawUrl.startsWith("//")) return null;
+  const path = typeof d.path === "string" ? d.path : "";
+  const artifactId = typeof d.artifactId === "string" ? d.artifactId : rawUrl;
+  const filename = typeof d.filename === "string" && d.filename ? d.filename : artifactId;
+  const rawPreview = typeof d.previewUrl === "string" ? d.previewUrl.trim() : "";
+  const previewUrl = rawPreview.startsWith("/") && !rawPreview.startsWith("//") ? rawPreview : undefined;
+  return {
+    artifactId,
+    path,
+    filename,
+    mime: typeof d.mime === "string" ? d.mime : "application/octet-stream",
+    size: typeof d.size === "number" ? d.size : 0,
+    title: typeof d.title === "string" && d.title ? d.title : undefined,
+    description: typeof d.description === "string" && d.description ? d.description : undefined,
+    downloadUrl: rawUrl,
+    previewUrl,
+    previewable: d.previewable === true,
+    warnings: ((d.warnings as string[] | undefined) ?? []).filter((w) => typeof w === "string" && w.length > 0),
+  };
+}
+
+function formatBytes(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "0 B";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
 /** 开始事件里没有 args 时（sdk 记录过则优先用），给出一句「正在做什么」 */
 function summarizeArgs(tool: string, args: unknown): string {
   const a = (args ?? {}) as Record<string, unknown>;
+  if (tool === "sandbox_load_data") {
+    return `加载结果 ${String(a.runId ?? "")}（${a.mode === "full" ? "全量" : "缓存"}）`;
+  }
+  if (tool === "sandbox_run_python") {
+    const lines = typeof a.code === "string" ? a.code.split("\n").length : 0;
+    return `运行 Python（${lines} 行代码）`;
+  }
+  if (tool === "sandbox_publish_artifact") {
+    return `发布 ${String(a.path ?? "产物")}`;
+  }
   if (typeof a.query === "string") return `检索「${a.query}」`;
   // tableId 可能是 internal id（obj_xxx），Agent 也会直接给物理表名；只展示像表名的那个
   if (typeof a.tableId === "string") {

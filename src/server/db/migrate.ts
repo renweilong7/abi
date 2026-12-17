@@ -61,7 +61,8 @@ async function seedBuiltinRoles(): Promise<number> {
  * 幂等：没有任何变化时返回 0，不写库。
  */
 const BUILTIN_ROLE_UPGRADES: Record<string, string[]> = {
-  admin: [],
+  // 管理员角色应当拥有新能力；普通角色（analyst / biz_user）不自动授予，由管理员按需勾选
+  admin: ["sandbox:use"],
   analyst: ["data:export"],
   biz_user: ["data:export"],
   viewer: [],

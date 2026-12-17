@@ -19,9 +19,10 @@ import {
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { resolveLlm, type LlmConfig } from "@/server/llm/client";
 import { buildToolContext } from "@/server/tools/context-builder";
-import type { SessionUser } from "@/server/auth";
+import { can, type SessionUser } from "@/server/auth";
 import { abiToolsExtension, PI_EXCLUDED_TOOLS } from "./pi-tools";
 import { closeProposalSession, registerProposalSession, type ProposalSession } from "@/server/govern/proposal-broker";
+import { isSandboxConfigured } from "@/server/sandbox/config";
 import type { ConversationMode } from "./turns";
 import { closeAskSession, getPendingQuestion, askUser, registerAskSession, type AskUserSession } from "./ask-user";
 import { buildAgentSystemPrompt } from "./system-prompt";
@@ -289,6 +290,8 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
    * 只影响「提交提案的那一轮还在不在等结果」。
    */
   const mode: ConversationMode = params.mode ?? "ask";
+  /** 代码沙箱：运行时已配置、当前用户有 sandbox:use，且是问数模式时才注册 */
+  const sandboxEnabled = mode === "ask" && can(params.user, "sandbox:use") && isSandboxConfigured();
   const proposalSession: ProposalSession =
     mode === "govern" ? registerProposalSession(params.conversationId ?? null) : { closed: false };
   if (mode === "govern") {
@@ -338,6 +341,7 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
     scope: params.scope ?? null,
     today: todayString(),
     hasHistory: (params.history?.length ?? 0) > 0,
+    sandboxEnabled,
   });
 
   const promptText = withHistory(params.history ?? [], params.message);
@@ -369,6 +373,7 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
     extensionFactories: [
       abiToolsExtension(toolCtx, {
         mode,
+        sandbox: sandboxEnabled,
         ...(mode === "govern"
           ? {
               proposals: {

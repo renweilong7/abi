@@ -12,6 +12,8 @@ import { db } from "@/server/db";
 import { conversations, governanceProposals, modelConfigs, turns } from "@/server/db/schema";
 import { and, desc, eq, sql } from "drizzle-orm";
 import { nowSeconds } from "@/lib/utils";
+import { deleteArtifactsForConversation } from "@/server/artifacts/store";
+import { destroySandboxWorkspace } from "@/server/sandbox/session";
 import { finalAnswerMarkdown } from "@/lib/answer-text";
 import type { TaskEvidence, TaskInput, TaskOutcome, TaskPhase, TaskScope, TaskStep, TaskStatus, TraceItem } from "./run-stream";
 
@@ -178,6 +180,10 @@ export async function deleteConversation(id: string, userId: string): Promise<vo
   const conv = await getConversation(id, userId);
   if (!conv) return;
   await db.delete(turns).where(eq(turns.conversationId, id));
+  // 产物是会话的一部分：会话删除后，下载链接也就不该再能打开
+  await deleteArtifactsForConversation(id, userId);
+  // 沙箱容器和工作区卷随会话一起删（容器 TTL 回收时才会保留卷）
+  await destroySandboxWorkspace({ userId, conversationId: id }).catch(() => undefined);
   /**
    * 提案随会话一起删：它没有独立的生命周期（审批入口就是历史对话里的那张卡）。
    * 不删的话，`governance_proposals` 会留下指向不存在会话的孤儿行，

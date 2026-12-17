@@ -18,6 +18,7 @@ import { governInspectTool } from "@/server/tools/govern-inspect";
 import type { ProposalToolApi } from "./propose-governance";
 import { availableGovernTools, type GovernTool } from "./govern-tools";
 import type { ConversationMode } from "./turns";
+import { sandboxLoadDataTool, sandboxPublishArtifactTool, sandboxRunPythonTool } from "./sandbox-tools";
 
 /**
  * Zod → TypeBox（JSON Schema）转换。
@@ -133,18 +134,18 @@ function toPiError(message: string, code?: string, suggestions?: string[]) {
 /**
  * 把一个 ABI 工具包装成 Pi 的自定义工具描述。
  *
- * 参数形如 `{ toolCallId, params, signal, onUpdate, ctx }`，这里只用到 params。
- * （signal 只有 ask_user 需要：用户点「停止」时要立刻结束等待，见 `adaptAskUserTool`。）
+ * 参数形如 `{ toolCallId, params, signal, onUpdate, ctx }`。`execute` 会把 signal
+ * 透传给 `runTool`：沙箱执行等长任务在用户点「停止」时会据此取消。
  */
-export function adaptTool(def: ToolDef<unknown, unknown>, ctx: ToolContext) {
+export function adaptTool<I, O>(def: ToolDef<I, O>, ctx: ToolContext) {
   return {
     name: def.name,
     label: def.name,
     description: def.description,
     parameters: zodToTypeBox(def.input),
-    execute: async (toolCallId: string, params: unknown) => {
+    execute: async (toolCallId: string, params: unknown, signal?: AbortSignal) => {
       void toolCallId;
-      const { result } = await runTool(def, params, ctx);
+      const { result } = await runTool(def, params, ctx, { signal });
       if (!result.ok) {
         return toPiError(
           `${result.error.message}${result.error.suggestions?.length ? `\n建议：${result.error.suggestions.join("；")}` : ""}`,
@@ -254,7 +255,7 @@ export function adaptGovernTool(def: GovernTool, ctx: ToolContext, api: Proposal
  */
 export function abiToolsExtension(
   ctx: ToolContext,
-  opts: { mode?: ConversationMode; proposals?: ProposalToolApi } = {},
+  opts: { mode?: ConversationMode; proposals?: ProposalToolApi; sandbox?: boolean } = {},
 ) {
   const mode: ConversationMode = opts.mode ?? "ask";
   return (pi: ExtensionAPI) => {
@@ -276,6 +277,16 @@ export function abiToolsExtension(
     }
     // 只在内置 Agent 的上下文里注册（ctx.ask 由 runAgent 注入）；MCP 链路根本不会走到这里
     if (ctx.ask) pi.registerTool(adaptAskUserTool(ctx) as never);
+    /**
+     * 代码沙箱：只在运行时已配置、且当前用户有 sandbox:use 时注册。
+     * 把「能力是否存在」挡在注册层，模型看不到工具就不会尝试调用；
+     * 工具 handler 里还会再校验一次权限（防绕过）。
+     */
+    if (opts.sandbox && ctx.ask) {
+      pi.registerTool(adaptTool(sandboxLoadDataTool, ctx) as never);
+      pi.registerTool(adaptTool(sandboxRunPythonTool, ctx) as never);
+      pi.registerTool(adaptTool(sandboxPublishArtifactTool, ctx) as never);
+    }
   };
 }
 

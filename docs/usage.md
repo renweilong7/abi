@@ -77,6 +77,13 @@ npm run db:workspace        # 创建 writer / runner 两个低权限角色并打
 > **已知限制**：`postgres` / `template1` 之外的其它库未做 CONNECT 收权。若你的 PG 实例上还有别的库，
 > 建议对它们执行 `REVOKE CONNECT ON DATABASE <db> FROM PUBLIC`，避免 runner 连过去读 `pg_catalog`。
 
+### 3.1 让 Agent 继续用 Python 分析、生成报表
+
+导出之外，还可以让内置 Agent 把结果送进隔离沙箱：`sandbox_load_data(runId)` → `sandbox_run_python`
+→ `sandbox_publish_artifact(path)`，产物在回答下方预览 / 下载。数据仍然经过上面同一套权限与脱敏；
+`full` 模式沿用 20 万行导出上限；权限入口是 `sandbox:use`（数据范围沿用现有 `ask:use` 授权）。部署、隔离边界和权限说明见
+[sandbox.md](sandbox.md)。
+
 ---
 
 ## 4. 接入外部 Agent（MCP）
@@ -106,7 +113,7 @@ ABI_MCP_TOKEN=abi_pat_xxx npm run mcp:stdio
 ```bash
 # DB 用例需要一个测试用 PostgreSQL（每个脚本建自己的 schema，不会碰平台库 public）
 ABI_TEST_DB_URL=postgres://postgres:<pw>@127.0.0.1:5432/abi_test npm test
-# 27 组单元测试，覆盖：
+# 28 组单元测试，覆盖：
                 #   SQL 闸门 / AST / 行级过滤 / 列级遮蔽 / 授权匹配
                 #   检索词表与元数据搜索 · 业务口径召回 · 表级默认筛选改写与宽表下推
                 #   业务粒度 · 结果工作区 · 导出 · 会话与轮次持久化 · 个人令牌 · 设置

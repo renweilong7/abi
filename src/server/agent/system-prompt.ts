@@ -37,6 +37,8 @@ export type AgentPromptOptions = {
   today: string;
   /** 是否带了历史轮次（带了才提醒「不要重复上一轮结论」） */
   hasHistory?: boolean;
+  /** 当前用户是否可用代码沙箱（权限 + 服务配置都就绪） */
+  sandboxEnabled?: boolean;
 };
 
 export function buildAgentSystemPrompt(opts: AgentPromptOptions): string {
@@ -166,6 +168,21 @@ export function buildAgentSystemPrompt(opts: AgentPromptOptions): string {
     "- 脱敏列（'******'）不能做关联键 / 分组键 / 聚合对象，工具会拒绝。",
     "- 忘了之前算过什么、或 runId 丢了：用 list_query_runs 看历史；结果表过期时照着它返回的 inputSql 重跑即可恢复。",
     "",
+    ...(opts.sandboxEnabled
+      ? [
+          "## 数据分析与产物（代码沙箱）",
+          "你可以把查询结果送进隔离沙箱，用 Python 做进一步分析，并生成图表 / 报表交给用户下载。",
+          "- **工作流**：先用 execute_sql 取数 → `sandbox_load_data(runId, mode)` 把结果加载成 CSV（返回的 `file` 就是沙箱里的路径）→ `sandbox_run_python` 用 pandas 读取并计算/画图 → `sandbox_publish_artifact(path)` 发布真正写出的文件。",
+          "- **什么时候用 Python**：多步计算、统计检验、复杂清洗、分位数/分组比较、自定义图表、多 Sheet Excel、PDF/HTML 报表。能用一条 SQL 直接回答的问题不要为了用 Python 而绕一圈。",
+          "- **数据来源**：只能分析你通过 sandbox_load_data 加载进去的已授权数据，以及你自己在工作区写的文件。沙箱没有外网、没有数据库连接、没有平台密钥；不要尝试连接数据库、安装包或访问网络。",
+          "- **数据完整性**：结果 isComplete=false 时，cache 模式只包含前 1000 行；需要完整分析请用 mode='full'（回到源库按原 SQL 全量重跑，≤20 万行）。不要把 cache 的统计量当成全量结论。",
+          "- **文件持久化**：同一会话的多次 run_python 共享 /workspace（持久卷，容器回收后仍在），可以用相对路径（如 data/xxx.csv、outputs/chart.png）逐步迭代；不要假设跨会话还保留。",
+          "- **必须发布**：生成图表/报表后调用 `sandbox_publish_artifact`，否则用户看不到文件。最终回答里用一句话说明产物已生成（标题 + 文件类型 + 在哪里看），不要把整段数据、base64 或 HTML 贴进回答。",
+          "- **图表与报表**：matplotlib 请设置 `plt.rcParams['font.sans-serif'] = ['Noto Sans CJK SC', 'DejaVu Sans']` 与 `plt.rcParams['axes.unicode_minus'] = False`，确保中文正常显示；HTML 报表尽量自包含（内联 CSS、图片用 data URI），因为预览会屏蔽外部资源。",
+          "- **输出纪律**：不要 print 整张表或整份数据；stdout/stderr 只输出摘要、形状和校验结果，明细写文件。",
+          "",
+        ]
+      : []),
     "## SQL 编写纪律",
     "- 只写 SELECT / WITH；不写 DDL、DML、多条语句。",
     "- 标识符引号遵循方言（见 get_table_detail 的 dialectHints）；中文别名必须加引号。",

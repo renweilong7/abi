@@ -1,4 +1,4 @@
-# ABI 生产部署：app + 一个 PostgreSQL 实例
+# ABI 生产部署：app + 一个 PostgreSQL 实例 + 可选的代码沙箱服务
 #
 # 一个 Postgres 实例里有两个独立 database：
 #   - abi           平台元数据库（用户、权限、治理资产、会话、审计、提案）
@@ -6,6 +6,7 @@
 #
 # 首次启动前在项目根目录准备 .env（至少要有 POSTGRES_PASSWORD、ABI_DB_PASSWORD、
 # ABI_SECRET）。workspace_writer / workspace_runner 共用 ABI_DB_PASSWORD。
+# 需要内置 Agent 的 Python 分析时再设置 ABI_SANDBOX_TOKEN；不设置则自动关闭该能力。
 services:
   postgres:
     image: postgres:16-alpine
@@ -59,6 +60,17 @@ services:
       ABI_LLM_MODEL: ${ABI_LLM_MODEL:-}
       ABI_LLM_MAX_TOKENS: ${ABI_LLM_MAX_TOKENS:-}
       ABI_DB_POOL_MAX: ${ABI_DB_POOL_MAX:-10}
+      # 代码沙箱（内置 Agent 的 Python 分析）：不配置 token 时应用自动关闭该能力
+      ABI_SANDBOX_URL: ${ABI_SANDBOX_URL:-http://sandbox:8080}
+      ABI_SANDBOX_TOKEN: ${ABI_SANDBOX_TOKEN:-}
+      ABI_SANDBOX_SESSION_TTL_SECONDS: ${ABI_SANDBOX_SESSION_TTL_SECONDS:-1800}
+      ABI_SANDBOX_EXEC_TIMEOUT_MS: ${ABI_SANDBOX_EXEC_TIMEOUT_MS:-30000}
+      ABI_SANDBOX_MAX_EXEC_TIMEOUT_MS: ${ABI_SANDBOX_MAX_EXEC_TIMEOUT_MS:-120000}
+      ABI_SANDBOX_MAX_INPUT_BYTES: ${ABI_SANDBOX_MAX_INPUT_BYTES:-134217728}
+      ABI_ARTIFACT_MAX_BYTES: ${ABI_ARTIFACT_MAX_BYTES:-26214400}
+    networks:
+      - default
+      - sandboxnet
     depends_on:
       postgres:
         condition: service_healthy
@@ -68,5 +80,58 @@ services:
       - "${APP_PORT:-3000}:3000"
     restart: unless-stopped
 
+  # 代码沙箱服务
+  #
+  # 它挂在只有 app 能访问的 internal 网络 sandboxnet 上，不加入平台库网络；
+  # 通过挂载 docker.sock 为每个会话启动一个 child container（无网络、只读根、非 root）。
+  # 用户代码只在 child 里执行，本服务自身不执行任何模型生成的代码。
+  # 另挂一个非 internal 的 sandboxpub 网络，仅用于宿主机回环端口发布（Docker 不为
+  # internal 网络发布端口）；它不连接 postgres。
+  #
+  # 注意：本地用 npm run dev（app 跑在宿主机）时，把 ABI_SANDBOX_URL 指向
+  # http://127.0.0.1:${SANDBOX_PORT:-8090}，并执行 docker compose up -d sandbox。
+  sandbox:
+    build:
+      context: ./sandbox
+    image: abi-sandbox:local
+    environment:
+      SANDBOX_TOKEN: ${ABI_SANDBOX_TOKEN:-}
+      SANDBOX_IMAGE: abi-sandbox:local
+      SANDBOX_SESSION_TTL_SECONDS: ${ABI_SANDBOX_SESSION_TTL_SECONDS:-1800}
+      SANDBOX_MAX_EXEC_TIMEOUT_SECONDS: ${ABI_SANDBOX_MAX_EXEC_TIMEOUT_SECONDS:-120}
+      SANDBOX_MAX_UPLOAD_BYTES: ${ABI_SANDBOX_MAX_INPUT_BYTES:-134217728}
+      SANDBOX_MAX_DOWNLOAD_BYTES: ${ABI_ARTIFACT_MAX_BYTES:-26214400}
+      SANDBOX_MAX_SESSIONS: ${ABI_SANDBOX_MAX_SESSIONS:-8}
+      SANDBOX_MAX_SESSION_LIFETIME_SECONDS: ${ABI_SANDBOX_MAX_SESSION_LIFETIME_SECONDS:-7200}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - sandboxnet
+      # 非 internal 网络用于端口发布（Docker 不会为 internal 网络发布端口）；
+      # 它只挂在 sandbox 上，不连接 postgres，也不参与 app 的默认网络
+      - sandboxpub
+    # 仅绑定本机回环，方便宿主机上的 npm run dev 调用；生产环境不对外暴露
+    ports:
+      - "127.0.0.1:${SANDBOX_PORT:-8090}:8080"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3).status == 200 else 1)"
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 5
+    restart: unless-stopped
+
 volumes:
   abi-postgres:
+
+networks:
+  sandboxnet:
+    # 只允许 app ↔ sandbox 互通，不提供默认网关 / 外网出口
+    internal: true
+  sandboxpub:
+    # 只为 sandbox 的端口发布提供非 internal 网络；连接不到 postgres 网络
+    driver: bridge

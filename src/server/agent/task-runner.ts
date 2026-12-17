@@ -178,7 +178,7 @@ export async function runTask(params: RunTaskParams): Promise<RunTaskResult> {
       status: "error",
       error: message,
       durationMs,
-      outcome: { summary: "", explanation: "", results: [], exports: [], warnings: [] },
+      outcome: { summary: "", explanation: "", results: [], exports: [], artifacts: [], warnings: [] },
       trace: folder.trace,
     };
   } finally {
@@ -239,7 +239,7 @@ function buildOutcome(
         }
       : undefined);
 
-  const warnings = dedupe(acc.query?.warnings ?? []);
+  const warnings = dedupe([...(acc.warnings ?? []), ...(acc.query?.warnings ?? [])]);
 
   return {
     summary: answer.summary || (acc.dataset ? `共 ${acc.dataset.totalRows} 行结果` : "任务已完成"),
@@ -257,6 +257,7 @@ function buildOutcome(
      * 导出可能针对**任意一次**查询（甚至同一轮的第一次），不一定是主结果集。
      */
     exports: acc.exports ?? [],
+    artifacts: acc.artifacts ?? [],
     query: acc.query ? { ...acc.query, sql: acc.query.executedSql } : undefined,
     evidence: acc.evidence,
     warnings,

@@ -9,6 +9,7 @@ export const PERMISSIONS = {
   "metric:read": "查看指标",
   "metric:write": "维护指标口径",
   "ask:use": "使用智能问数",
+  "sandbox:use": "使用代码沙箱（运行 Python 分析、生成图表与报表）",
   "data:export": "导出数据（把查询结果下载成文件）",
   "user:read": "查看用户与角色",
   "user:write": "维护用户、角色、授权与数据范围",

@@ -59,3 +59,7 @@ docs/blog-abi-engineering.md
 
 # ---- 推进当前工作的临时清单（用完即删，不入库） ----
 governance-assets-audit.md
+
+# Python（sandbox 服务开发时）
+__pycache__/
+*.pyc

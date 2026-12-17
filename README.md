@@ -4,7 +4,7 @@
 
 ## How · 5 分钟跑起来
 
-**部署形态**：一个 Next 应用 + 一个 PostgreSQL。PostgreSQL 里放两个独立 database：
+**部署形态**：一个 Next 应用 + 一个 PostgreSQL；可选一个独立的代码沙箱服务（Compose 默认包含）。PostgreSQL 里放两个独立 database：
 
 - `abi`：平台元数据库（用户、权限、治理资产、会话、审计、提案）
 - `mcp_workspace`：结果工作区（多步分析、结果翻页、导出）
@@ -17,6 +17,8 @@
 cp .env.example .env
 # 编辑 .env，至少填写：
 #   POSTGRES_PASSWORD / ABI_DB_PASSWORD / ABI_SECRET
+# 需要内置 Agent 的 Python 分析/报表能力时再填：
+#   ABI_SANDBOX_TOKEN="$(openssl rand -hex 32)"
 docker compose up -d --build
 # 创建管理员（省略 --password 会生成随机密码并只打印一次）：
 docker compose exec app npm run admin:create -- --email you@example.com
@@ -25,6 +27,8 @@ docker compose exec app npm run admin:create -- --email you@example.com
 然后打开 `http://localhost:3000`。Compose 会自动创建两个 database、结果工作区的 writer/runner 角色与 RLS schema；平台库表结构由应用启动钩子自动建好。
 
 > 角色 `abi` 与数据库 `abi` 只在 Postgres 数据卷**首次初始化**时创建；之后修改 `.env` 里的 `ABI_DB_PASSWORD` 不会自动改已有角色密码，需要 `ALTER ROLE` 或删除数据卷重建（`docker compose down -v` 会清掉平台库数据卷）。
+>
+> **代码沙箱（可选）**：Compose 默认会起 `sandbox` 服务；设置 `ABI_SANDBOX_TOKEN` 后，内置 Agent 可以运行 Python 做深度分析、生成图表/HTML/PDF/Excel 报表并发布为可下载产物。不设置 token 时该能力关闭，问数与治理不受影响。部署、隔离边界与限制见 [docs/sandbox.md](docs/sandbox.md)。
 
 ### 方式二：本地直跑
 
@@ -52,6 +56,8 @@ npm run db:workspace
 ```
 
 未配置时单轮问答照常可用，但结果只落库不落盘，翻页、导出、`abi://` 引用中间结果都不可用。Docker Compose 会自动完成这一步，详见 [docs/usage.md](docs/usage.md) §2。
+
+**代码沙箱（可选）**：本地直跑时可以先 `docker compose up -d --build sandbox`，再设置 `ABI_SANDBOX_URL=http://127.0.0.1:8090` 与 `ABI_SANDBOX_TOKEN`；沙箱服务需要挂载 Docker socket，详见 [docs/sandbox.md](docs/sandbox.md)。
 
 > 另外，模型配置是**全局共享**的（没有按用户隔离），多人共用一个实例时请想清楚由谁配置 Key。
 
@@ -85,7 +91,7 @@ npm start             # 生产运行
 npm run admin:create -- --email you@example.com  # 创建管理员
 npm run db:workspace  # 初始化结果工作区（本地直跑可选）
 npm run db:reset      # ⚠ 清库重建，所有配置丢失
-ABI_TEST_DB_URL=postgres://postgres:<pw>@127.0.0.1:5432/abi_test npm test  # 27 组单元测试（DB 用例用独立 schema）
+ABI_TEST_DB_URL=postgres://postgres:<pw>@127.0.0.1:5432/abi_test npm test  # 28 组单元测试（DB 用例用独立 schema）
 npm run typecheck     # 类型检查
 npm run lint          # ESLint
 ```
@@ -103,6 +109,7 @@ ABI 把「数据治理」和「智能问数」做成一个闭环。
 - 指标按**已认证口径**展开成 SQL，不是模型自由发挥；
 - 行级过滤、列级脱敏、表级默认筛选在**执行前**改写 SQL，被绕过的可能性被兜住；
 - 每一步工具调用、每次治理变更、每次数据导出**都留痕**，可回放、可审计。
+- 查完数还可以继续做 **Python 分析 / 自定义图表 / 报表**：内置 Agent 可以在隔离沙箱里执行代码，并把文件发布成可预览、可下载的产物（需要 `sandbox:use` 权限，且部署时启用沙箱）。
 
 ### 重心在治理，不在 Agent
 
@@ -233,6 +240,7 @@ ABI 目前处于**开发者预览**阶段，正在快速迭代，**后续版本�
 - **[docs/overview.md](docs/overview.md)** — 功能地图（治理 / 问数 / 权限各模块到底提供了什么）、安全设计、后续规划
 - **[docs/architecture.md](docs/architecture.md)** — 技术选型、目录结构、API 一览
 - **[docs/usage.md](docs/usage.md)** — 数据持久化、多步分析的结果工作区、导出、接入外部 Agent（MCP）、**验证与已知限制**
+- **[docs/sandbox.md](docs/sandbox.md)** — 代码沙箱：Python 分析、隔离模型、产物下载、部署与限制
 
 ## 许可证
 
