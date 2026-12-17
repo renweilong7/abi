@@ -55,3 +55,60 @@ export function inclusiveDateSpanDays(from: string, to: string): number | null {
   const diff = calendarDaysBetween(from, to);
   return diff === null ? null : diff + 1;
 }
+
+/** 用户本地时区下的今天（YYYY-MM-DD） */
+export function todayInTimeZone(timeZone: string, now = new Date()): string {
+  try {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(now);
+    const g = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
+    return `${g("year")}-${g("month")}-${g("day")}`;
+  } catch {
+    return now.toISOString().slice(0, 10);
+  }
+}
+
+function addDaysString(date: string, days: number): string {
+  const t = Date.parse(`${date}T00:00:00Z`);
+  return new Date(t + days * 86_400_000).toISOString().slice(0, 10);
+}
+
+function monthStart(date: string, offset = 0): string {
+  const [y, m] = date.split("-").map(Number);
+  return new Date(Date.UTC(y, (m || 1) - 1 + offset, 1)).toISOString().slice(0, 10);
+}
+
+/** 把管理员预设转换成看板日期输入框显示的包含端点的开始/结束日期 */
+export function presetDateRange(
+  preset: DatePreset,
+  timeZone: string,
+  now = new Date(),
+): { from: string; to: string } {
+  const today = todayInTimeZone(timeZone, now);
+  switch (preset) {
+    case "today":
+      return { from: today, to: today };
+    case "yesterday": {
+      const d = addDaysString(today, -1);
+      return { from: d, to: d };
+    }
+    case "last_7d":
+      return { from: addDaysString(today, -6), to: today };
+    case "last_30d":
+      return { from: addDaysString(today, -29), to: today };
+    case "last_90d":
+      return { from: addDaysString(today, -89), to: today };
+    case "this_month": {
+      const start = monthStart(today);
+      return { from: start, to: addDaysString(monthStart(today, 1), -1) };
+    }
+    case "last_month": {
+      const start = monthStart(today, -1);
+      return { from: start, to: addDaysString(monthStart(today), -1) };
+    }
+  }
+}

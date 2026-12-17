@@ -152,6 +152,9 @@ export function QueryLimitsPanel({ canEdit }: { canEdit: boolean }) {
                     </option>
                   ))}
                 </select>
+                <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
+                  只用于换算看板打开时的初始开始/结束日期；看板日期框本身只显示开始/结束日期。
+                </p>
               </div>
               <div>
                 <label htmlFor="dashboard-max-date" className="text-[12px] font-medium text-slate-600">

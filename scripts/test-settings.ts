@@ -13,6 +13,9 @@ import {
   RECALL_MAX_TABLES_MIN,
   RECALL_MAX_TABLES_MAX,
 } from "../src/server/settings";
+import { DATE_PRESETS } from "../src/types/dashboard";
+import { presetDateRange } from "../src/lib/query-limits";
+import { resolveDateRange } from "../src/server/dashboard/compile";
 import {
   QUERY_MAX_ROWS_DEFAULT,
   QUERY_MAX_ROWS_MAX,
@@ -102,6 +105,17 @@ test("默认日期范围不能超过最大跨度", () => {
   assert.equal(normalizeSettings({ dashboard: { defaultDatePreset: "this_month", maxDateSpanDays: 7 } }).dashboard.defaultDatePreset, "last_7d");
   assert.equal(normalizeSettings({ dashboard: { defaultDatePreset: "last_90d", maxDateSpanDays: 3 } }).dashboard.defaultDatePreset, "today");
   assert.equal(normalizeSettings({ dashboard: { defaultDatePreset: "bogus" } }).dashboard.defaultDatePreset, "last_30d");
+});
+
+test("客户端预置换算与服务端解析一致", () => {
+  const now = new Date("2026-12-17T15:30:00Z");
+  for (const preset of DATE_PRESETS) {
+    const ui = presetDateRange(preset, "Asia/Shanghai", now);
+    const srv = resolveDateRange({ preset }, "Asia/Shanghai", now);
+    const endInclusive = new Date(Date.parse(`${srv.end}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
+    assert.equal(ui.from, srv.start, `${preset} from`);
+    assert.equal(ui.to, endInclusive, `${preset} to`);
+  }
 });
 
 console.log(`\n全部${failed === 0 ? "通过" : "结束"}：${passed} passed, ${failed} failed`);
