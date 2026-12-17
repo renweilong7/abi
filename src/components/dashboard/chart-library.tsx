@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { BarChart3, Pencil, Pin, PinOff, Plus, Sparkles, Table2, Trash2, X } from "lucide-react";
+import { BarChart3, Eye, Pencil, Pin, PinOff, Plus, Sparkles, Table2, Trash2, X } from "lucide-react";
 import { cn } from "@/components/ui/cn";
 import type { DashboardChart } from "@/types/dashboard";
 
@@ -27,6 +27,7 @@ export function ChartLibrary({
   onEdit,
   onAiEdit,
   onDelete,
+  onPreview,
   canCreate,
 }: {
   open: boolean;
@@ -37,6 +38,7 @@ export function ChartLibrary({
   onEdit: (chartId: string) => void;
   onAiEdit?: (chartId: string) => void;
   onDelete?: (chartId: string) => Promise<void>;
+  onPreview?: (chartId: string) => void;
   canCreate: boolean;
 }) {
   const [busy, setBusy] = useState<string | null>(null);
@@ -137,6 +139,18 @@ export function ChartLibrary({
                           <p className="mt-1 line-clamp-2 text-[11.5px] leading-relaxed text-slate-500">{chart.description}</p>
                         )}
                         <div className="mt-2 flex justify-end gap-1.5">
+                          {onPreview && (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => onPreview(chart.id)}
+                              title="预览图表"
+                              aria-label="预览图表"
+                              className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-slate-300 text-slate-500 transition-colors hover:bg-slate-50 hover:text-slate-900 disabled:opacity-50"
+                            >
+                              <Eye className="h-3.5 w-3.5" />
+                            </button>
+                          )}
                           {onAiEdit && (
                             <button
                               type="button"

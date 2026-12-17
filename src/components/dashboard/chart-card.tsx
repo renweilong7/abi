@@ -86,6 +86,7 @@ export function ChartCard({
   dateValue,
   timeZone,
   editing,
+  preview = false,
   onUnpin,
   onEdit,
   onAiEdit,
@@ -98,6 +99,8 @@ export function ChartCard({
   dateValue: DateRangeValue | null;
   timeZone: string;
   editing: boolean;
+  /** 只读预览：隐藏筛选/编辑/刷新/取消固定等操作 */
+  preview?: boolean;
   onUnpin: (chartId: string) => void;
   onEdit?: (chartId: string) => void;
   onAiEdit?: (chartId: string) => void;
@@ -298,7 +301,7 @@ export function ChartCard({
             {[chart.datasourceName, dateFilter && `时间：${dateFilter.label}`].filter(Boolean).join(" · ")}
           </p>
         </div>
-        {(localFilters.length > 0 || hasBuckets) && (
+        {!preview && (localFilters.length > 0 || hasBuckets) && (
           <button
             type="button"
             aria-label={hasBuckets ? "筛选与时间粒度" : "条件筛选"}
@@ -313,7 +316,7 @@ export function ChartCard({
             <Filter className="h-3.5 w-3.5" />
           </button>
         )}
-        {onAiEdit && (
+        {!preview && onAiEdit && (
           <button
             type="button"
             aria-label="用 AI 修改图表"
@@ -324,7 +327,7 @@ export function ChartCard({
             <Sparkles className="h-3.5 w-3.5" />
           </button>
         )}
-        {onEdit && (
+        {!preview && onEdit && (
           <button
             type="button"
             aria-label="编辑图表"
@@ -335,27 +338,31 @@ export function ChartCard({
             <Pencil className="h-3.5 w-3.5" />
           </button>
         )}
-        <button
-          type="button"
-          aria-label="刷新图表"
-          title="刷新"
-          onClick={refresh}
-          className="no-drag inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700"
-        >
-          <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
-        </button>
-        <button
-          type="button"
-          aria-label="取消固定"
-          title="取消固定"
-          onClick={() => onUnpin(chart.id)}
-          className="no-drag inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-red-50 hover:text-red-600"
-        >
-          <PinOff className="h-3.5 w-3.5" />
-        </button>
+        {!preview && (
+          <button
+            type="button"
+            aria-label="刷新图表"
+            title="刷新"
+            onClick={refresh}
+            className="no-drag inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700"
+          >
+            <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
+          </button>
+        )}
+        {!preview && (
+          <button
+            type="button"
+            aria-label="取消固定"
+            title="取消固定"
+            onClick={() => onUnpin(chart.id)}
+            className="no-drag inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-red-50 hover:text-red-600"
+          >
+            <PinOff className="h-3.5 w-3.5" />
+          </button>
+        )}
       </div>
 
-      {filterOpen && (localFilters.length > 0 || hasBuckets) && (
+      {!preview && filterOpen && (localFilters.length > 0 || hasBuckets) && (
         <div className="absolute right-3 top-12 z-30 w-[280px] rounded-xl border border-slate-200 bg-white p-3 shadow-pop animate-fade-in">
           <p className="mb-2 text-[12px] font-medium text-slate-700">
             {hasBuckets ? "筛选与时间粒度" : "条件筛选"}
@@ -486,14 +493,16 @@ export function ChartCard({
             口径已变更：
             {stale.map((c) => `${c.name || c.key || c.definitionId}（${c.message || c.status}）`).join("；")}
           </span>
-          <button
-            type="button"
-            onClick={() => setDetailsOpen(true)}
-            className="shrink-0 text-[11px] font-medium text-amber-900 underline decoration-amber-400 underline-offset-2 hover:text-amber-950"
-          >
-            查看差异
-          </button>
-          {onAiUpdate && (
+          {!preview && (
+            <button
+              type="button"
+              onClick={() => setDetailsOpen(true)}
+              className="shrink-0 text-[11px] font-medium text-amber-900 underline decoration-amber-400 underline-offset-2 hover:text-amber-950"
+            >
+              查看差异
+            </button>
+          )}
+          {!preview && onAiUpdate && (
             <button
               type="button"
               onClick={() => onAiUpdate(chart.id, chartStaleUpdatePrompt(chart, stale))}
@@ -545,14 +554,16 @@ export function ChartCard({
           <span title={data?.meta.cached ? "60 秒内复用上次结果；点刷新可立即重查" : undefined}>
             {loading && data ? "更新中…" : data?.meta.cached ? "缓存结果" : "数据按当前权限实时查询"}
           </span>
-          <button
-            type="button"
-            onClick={() => setDetailsOpen(true)}
-            className="no-drag text-brand-700 hover:underline"
-            title="查看口径、SQL 与图表编码"
-          >
-            SQL/口径
-          </button>
+          {!preview && (
+            <button
+              type="button"
+              onClick={() => setDetailsOpen(true)}
+              className="no-drag text-brand-700 hover:underline"
+              title="查看口径、SQL 与图表编码"
+            >
+              SQL/口径
+            </button>
+          )}
         </div>
         {data && <span title={data.meta.executedAt ? new Date(data.meta.executedAt * 1000).toLocaleString("zh-CN") : ""}>{timeText(data.meta.executedAt)}</span>}
       </div>

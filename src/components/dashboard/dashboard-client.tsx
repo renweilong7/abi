@@ -23,6 +23,7 @@ import { ChartLibrary } from "./chart-library";
 import { ChartBuilder } from "./chart-builder";
 import { ChartEditor } from "./chart-editor";
 import { DashboardFilterBar } from "./dashboard-filter-bar";
+import { ChartPreview } from "./chart-preview";
 import { deriveDashboardFilterGroups } from "@/lib/dashboard-filter-bindings";
 
 const PRESET_LABEL: Record<DatePreset, string> = {
@@ -130,6 +131,7 @@ export function DashboardClient({
   const [libraryOpen, setLibraryOpen] = useState(false);
   const [builderOpen, setBuilderOpen] = useState(false);
   const [builderTargetId, setBuilderTargetId] = useState<string | null>(null);
+  const [previewChartId, setPreviewChartId] = useState<string | null>(null);
   const [builderInitialPrompt, setBuilderInitialPrompt] = useState<string | undefined>(undefined);
   const [editorChartId, setEditorChartId] = useState<string | null>(null);
   const [savingLayout, setSavingLayout] = useState(false);
@@ -208,7 +210,13 @@ export function DashboardClient({
     const added = next.charts.filter((c) => !knownIds.current.has(c.id));
     knownIds.current = new Set(next.charts.map((c) => c.id));
     setPayload(next);
-    if (added.length > 0) setLibraryOpen(true);
+    if (added.length > 0) {
+      // 建图完成后先给只读预览；固定由用户确认
+      setPreviewChartId(added[0]!.id);
+      setLibraryOpen(false);
+    } else {
+      setPreviewChartId((cur) => (cur && next.charts.some((c) => c.id === cur) ? cur : null));
+    }
     return next;
   }, []);
 
@@ -266,6 +274,10 @@ export function DashboardClient({
   const hasItems = payload.items.length > 0;
   const hasCharts = payload.charts.length > 0;
   const editorChart = editorChartId ? payload.charts.find((c) => c.id === editorChartId) ?? null : null;
+  const openPreview = useCallback((chartId: string) => {
+    setLibraryOpen(false);
+    setPreviewChartId(chartId);
+  }, []);
   const openEditor = useCallback((chartId: string) => {
     setLibraryOpen(false);
     setEditorChartId(chartId);
@@ -320,6 +332,7 @@ export function DashboardClient({
     });
   }, [refreshDashboard, toast]);
   const builderTarget = builderTargetId ? payload.charts.find((c) => c.id === builderTargetId) ?? null : null;
+  const previewChart = previewChartId ? payload.charts.find((c) => c.id === previewChartId) ?? null : null;
 
   return (
     <div>
@@ -429,6 +442,17 @@ export function DashboardClient({
         />
       )}
 
+      {previewChart && (
+        <ChartPreview
+          chart={previewChart}
+          dateValue={dateValue}
+          timeZone={timeZone}
+          dashboardValues={dashboardValues}
+          onClose={() => setPreviewChartId(null)}
+          onTogglePin={(id) => void togglePin(id)}
+        />
+      )}
+
       <ChartLibrary
         open={libraryOpen}
         charts={payload.charts}
@@ -437,6 +461,7 @@ export function DashboardClient({
         onEdit={openEditor}
         onAiEdit={canCreate ? openBuilderForChart : undefined}
         onDelete={deleteChart}
+        onPreview={openPreview}
         canCreate={canCreate}
         onCreate={openBuilderNew}
       />
