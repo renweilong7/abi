@@ -27,6 +27,7 @@ import {
 import { sandboxCsvChunk, sandboxCsvEscape, sandboxCsvHeader } from "../src/server/sandbox/csv";
 import { fullCsvStream } from "../src/server/sandbox/data";
 import { sandboxWorkspaceKey } from "../src/server/sandbox/session";
+import { AGENT_TOKEN_PREFIX, createAgentToken, verifyAgentToken } from "../src/server/agent/agent-token";
 import type { ExportTarget } from "../src/server/export/session";
 
 let passed = 0;
@@ -209,6 +210,27 @@ test("同一用户同一会话得到稳定 key；不同会话/用户不同", () 
     sandboxWorkspaceKey({ userId: "u1", turnId: "turn_1" }),
     sandboxWorkspaceKey({ userId: "u1", turnId: "turn_2" }),
   );
+});
+
+console.log("\n[agent token · 沙箱内 Pi worker 的短时能力令牌]");
+
+test("签发后可验证，且绑定用户 / 会话 / 模式", () => {
+  const t = createAgentToken({ userId: "u1", conversationId: "conv_1", mode: "ask" });
+  assert.ok(t.startsWith(AGENT_TOKEN_PREFIX));
+  const c = verifyAgentToken(t);
+  assert.ok(c);
+  assert.equal(c.sub, "u1");
+  assert.equal(c.conv, "conv_1");
+  assert.equal(c.mode, "ask");
+  assert.ok(c.exp > Math.floor(Date.now() / 1000));
+});
+
+test("篡改签名 / 过期 / 错误前缀都会被拒绝", () => {
+  const t = createAgentToken({ userId: "u1", conversationId: "conv_1", mode: "govern" });
+  assert.ok(verifyAgentToken(`${t.slice(0, -1)}x`) === null);
+  assert.ok(verifyAgentToken(t.replace(AGENT_TOKEN_PREFIX, "abi_pat_")) === null);
+  const expired = createAgentToken({ userId: "u1", conversationId: "conv_1", mode: "ask", ttlSeconds: -1 });
+  assert.equal(verifyAgentToken(expired), null);
 });
 
 console.log("\n[toTaskArtifact · 工具返回到前端]");

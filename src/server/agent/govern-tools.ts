@@ -307,7 +307,7 @@ export const governSubmitTool: GovernTool = {
 };
 
 /** 按当前用户权限可用的治理写工具（govern_inspect / ask_user 另行注册） */
-export function availableGovernTools(ctx: ToolContext): GovernTool[] {
+export function availableGovernTools(ctx: Pick<ToolContext, "user">): GovernTool[] {
   const out: GovernTool[] = [];
   if (can(ctx.user, "catalog:write")) {
     out.push(governDomainTool, governTableTool, governColumnTool, governTagTool, governRelationTool);

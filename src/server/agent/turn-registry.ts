@@ -10,6 +10,9 @@
  * （那时提问答复也要同时换，见 `ask-user.ts` 的说明）。
  */
 import type { SessionUser } from "@/server/auth";
+import type { ProposalSession } from "@/server/govern/proposal-broker";
+import type { AskUserSession } from "./ask-user";
+import type { AgentEvent } from "./sdk";
 import { finishTurn } from "./turns";
 import type { TaskInput, TaskOutcome, TaskPhase, TaskStatus, TaskStep, TraceItem } from "./run-stream";
 
@@ -32,6 +35,19 @@ export type RunningTurn = {
   finish?: TurnFinishSnapshot;
   /** 是否已经写过库（避免 HTTP 层与 finally 各写一次） */
   persisted?: boolean;
+  /**
+   * 本轮事件出口。
+   *
+   * 新运行时（Pi 在沙箱里）由 app 侧的 runner 登记：Pi worker 的工具回调、
+   * 内部 MCP 的治理提案事件需要把事件推回同一条 SSE/任务流。
+   */
+  emitEvent?: (event: AgentEvent) => void;
+  /** 本轮治理提案的等待通道（仅 govern 模式、新运行时用） */
+  proposalSession?: ProposalSession;
+  /** 本轮的提问会话（Pi extension UI 的 bridge 复用现有 ask_user 状态机） */
+  askSession?: AskUserSession;
+  /** 本轮 execute_sql 实际碰到的数据源（MCP 工具回调收集，供 evidence 用） */
+  executedDatasources?: Set<string>;
   /**
    * 中止这一轮用的控制器。
    *
