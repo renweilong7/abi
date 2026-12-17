@@ -136,6 +136,11 @@ export function ChartLibrary({
                   <div className="min-w-0 flex-1">
                     <div className="flex items-start gap-2">
                       <p className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-slate-900">{chart.title}</p>
+                      {chart.health?.status === "invalid" && (
+                        <span className="badge-red shrink-0" title={chart.health.reason}>
+                          定义失效
+                        </span>
+                      )}
                       <span className={cn("shrink-0", chart.pinned ? "badge-blue" : "badge-slate")}>
                         {chart.pinned ? "已固定" : "未固定"}
                       </span>
@@ -145,6 +150,11 @@ export function ChartLibrary({
                     </p>
                     {chart.description && (
                       <p className="mt-1 line-clamp-2 text-[11.5px] leading-relaxed text-slate-500">{chart.description}</p>
+                    )}
+                    {chart.health?.status === "invalid" && (
+                      <p className="mt-1 line-clamp-2 text-[11px] leading-relaxed text-red-600">
+                        健康检查失败：{chart.health.reason || "定义可能已失效"}
+                      </p>
                     )}
                     <div className="mt-2 flex flex-wrap justify-end gap-1.5">
                       {onPreview && (

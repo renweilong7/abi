@@ -17,6 +17,7 @@ import { isNoiseTable, qualify, type Dialect, type TableMeta } from "@/server/co
 import { getDriver } from "@/server/connectors/pool";
 import { classifyColumn, guessColumnRole, guessSemanticType, nameFromComment, type SemanticType } from "./profile";
 import { syncForeignKeys, tableIdMap } from "./relations";
+import { refreshChartHealth } from "@/server/dashboard/health";
 
 export type ScanOptions = {
   profile?: boolean;
@@ -35,6 +36,9 @@ export type ScanSummary = {
   profiledTables: number;
   /** 本次从源库外键新同步的关联关系条数 */
   relationsAdded: number;
+  /** 主动看板健康检查：检查的图表数 / 标记失效的图表数 */
+  chartsChecked?: number;
+  chartsInvalidated?: number;
   durationMs: number;
   log: string[];
 };
@@ -44,6 +48,8 @@ export async function scanDatasource(datasourceId: string, opts: ScanOptions = {
   const scanId = newId("scan");
   const log: string[] = [];
   const logStep = (s: string) => log.push(`[${new Date().toISOString().slice(11, 19)}] ${s}`);
+  /** 本次扫描中可能影响图表的表：被标 missing，或删除了字段 */
+  const healthAffected = new Map<string, { schema: string; name: string }>();
 
   await db.insert(scanRuns).values({
     id: scanId,
@@ -145,7 +151,10 @@ export async function scanDatasource(datasourceId: string, opts: ScanOptions = {
       // 源端已删除的字段
       const currentNames = new Set(t.columns.map((c) => c.name));
       for (const pc of prevCols) {
-        if (!currentNames.has(pc.name)) await deleteNativeFieldOfColumn(pc.id);
+        if (!currentNames.has(pc.name)) {
+          await deleteNativeFieldOfColumn(pc.id);
+          healthAffected.set(`${t.schema}.${t.name}`.toLowerCase(), { schema: t.schema, name: t.name });
+        }
       }
     }
 
@@ -160,6 +169,9 @@ export async function scanDatasource(datasourceId: string, opts: ScanOptions = {
     if (goneIds.length > 0) {
       await db.update(objects).set({ missing: 1 }).where(inArray(objects.id, goneIds));
       removed = goneIds.length;
+      for (const o of scoped) {
+        healthAffected.set(`${o.schemaName}.${o.name}`.toLowerCase(), { schema: o.schemaName, name: o.name });
+      }
       logStep(`${removed} 张表在源端已不存在，标记为 missing`);
     }
 
@@ -188,6 +200,25 @@ export async function scanDatasource(datasourceId: string, opts: ScanOptions = {
         }
       }
       logStep(`完成 ${profiled} 张表的字段画像`);
+    }
+
+    let chartsChecked = 0;
+    let chartsInvalidated = 0;
+    if (healthAffected.size > 0) {
+      try {
+        const health = await refreshChartHealth({
+          datasourceId,
+          affectedTables: [...healthAffected.values()],
+        });
+        chartsChecked = health.checked;
+        chartsInvalidated = health.invalidated;
+        if (health.checked > 0) {
+          logStep(`看板健康检查：检查 ${health.checked} 张图，标记失效 ${health.invalidated} 张`);
+        }
+      } catch (e) {
+        // 健康检查失败不能把扫描标成失败
+        logStep(`看板健康检查失败（不影响扫描）：${(e as Error).message}`);
+      }
     }
 
     const durationMs = Date.now() - start;
@@ -219,6 +250,8 @@ export async function scanDatasource(datasourceId: string, opts: ScanOptions = {
       columnsFound: colCount,
       profiledTables: profiled,
       relationsAdded,
+      chartsChecked,
+      chartsInvalidated,
       durationMs,
       log,
     };

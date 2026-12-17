@@ -331,7 +331,13 @@ export function SourcesPage({
 }
 
 type ScanOutcome = { ok: true; result: ScanResult } | { ok: false; error: string };
-type ScanResult = { tablesFound: number; tablesAdded: number; profiledTables: number; durationMs: number };
+type ScanResult = {
+  tablesFound: number;
+  tablesAdded: number;
+  profiledTables: number;
+  chartsInvalidated?: number;
+  durationMs: number;
+};
 
 /** 统一的扫描调用，供列表按钮与「创建并扫描」复用 */
 async function runScan(id: string, profile: boolean): Promise<ScanOutcome> {
@@ -347,7 +353,7 @@ async function runScan(id: string, profile: boolean): Promise<ScanOutcome> {
 }
 
 function describeScan(r: ScanResult) {
-  return `发现 ${r.tablesFound} 张表，新增 ${r.tablesAdded}，画像 ${r.profiledTables} 张，耗时 ${(r.durationMs / 1000).toFixed(1)}s`;
+  return `发现 ${r.tablesFound} 张表，新增 ${r.tablesAdded}，画像 ${r.profiledTables} 张${r.chartsInvalidated ? `，看板失效 ${r.chartsInvalidated} 张` : ""}，耗时 ${(r.durationMs / 1000).toFixed(1)}s`;
 }
 
 function SourceForm({

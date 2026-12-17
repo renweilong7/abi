@@ -19,13 +19,15 @@ type Entry = { expiresAt: number; data: ChartDataResponse };
 type Store = {
   data: Map<string, Entry>;
   inflight: Map<string, Promise<ChartDataResponse>>;
+  /** 主动健康检查更新后递增，使进行中的旧查询不再写回缓存 */
+  epoch: number;
 };
 
 const globalForCache = globalThis as unknown as { __abiDashboardCache?: Store };
 
 function store(): Store {
   if (!globalForCache.__abiDashboardCache) {
-    globalForCache.__abiDashboardCache = { data: new Map(), inflight: new Map() };
+    globalForCache.__abiDashboardCache = { data: new Map(), inflight: new Map(), epoch: 0 };
   }
   return globalForCache.__abiDashboardCache;
 }
@@ -43,6 +45,13 @@ function evict(s: Store, now: number): void {
     if (first.done) break;
     s.data.delete(first.value);
   }
+}
+
+/** 清空看板数据缓存（扫描导致图表定义失效时调用） */
+export function clearChartDataCache(): void {
+  const s = store();
+  s.data.clear();
+  s.epoch++;
 }
 
 export async function cachedChartData(
@@ -64,23 +73,27 @@ export async function cachedChartData(
     if (hit) s.data.delete(key);
   }
 
-  const running = s.inflight.get(key);
+  const inflightKey = `${key}:${s.epoch}`;
+  const running = s.inflight.get(inflightKey);
   if (running) {
     const data = await running;
     return { data: clone(data), cached: true };
   }
 
+  const epoch = s.epoch;
   const p = (async () => {
     const data = await loader();
-    s.data.set(key, { data: clone(data), expiresAt: Date.now() + TTL_MS });
-    evict(s, Date.now());
+    if (s.epoch === epoch) {
+      s.data.set(key, { data: clone(data), expiresAt: Date.now() + TTL_MS });
+      evict(s, Date.now());
+    }
     return data;
   })();
-  s.inflight.set(key, p);
+  s.inflight.set(inflightKey, p);
   try {
     const data = await p;
     return { data: clone(data), cached: false };
   } finally {
-    s.inflight.delete(key);
+    s.inflight.delete(inflightKey);
   }
 }

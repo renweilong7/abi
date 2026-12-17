@@ -15,6 +15,7 @@ import { deriveDashboardFilterGroups } from "../src/lib/dashboard-filter-binding
 
 const schema = await setupTestSchema("dashboard");
 const sqliteFile = `/tmp/abi-dashboard-test-${process.pid}.db`;
+const healthSqliteFile = `/tmp/abi-dashboard-health-${process.pid}.db`;
 const sqlite = createClient({ url: `file:${sqliteFile}` });
 
 try {
@@ -740,6 +741,59 @@ try {
   );
   assert.equal(groupAfterUnbind?.chartIds.length, 1);
 
+  /* ---------------------------------------------------------------- 扫描后主动标记坏卡 */
+  console.log("[看板] 扫描后主动标记坏卡");
+  // 单独一个空 SQLite 数据源：目录里有一张 ghost 表，源端不存在；扫描后应标 missing 并让绑定图表失效
+  await client.execute({
+    sql: "INSERT INTO users (id, email, name, password_hash, status, is_admin, created_at) VALUES (?, ?, ?, ?, 'active', 1, ?)",
+    args: [user.id, user.email, user.name, "x", now],
+  });
+  const healthSqlite = createClient({ url: `file:${healthSqliteFile}` });
+  await healthSqlite.execute("CREATE TABLE dummy (id INTEGER)");
+  await healthSqlite.close();
+  const healthDsId = "ds_dashboard_health";
+  const healthObjId = "obj_dashboard_ghost";
+  const healthChartId = "chart_dashboard_health";
+  await client.execute({
+    sql: "INSERT INTO datasources (id, name, type, config, status, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+    args: [
+      healthDsId,
+      "健康检查测试库",
+      "sqlite",
+      JSON.stringify({ host: `file:${healthSqliteFile}`, port: 0, database: "", username: "", password: "", ssl: false, defaultSchema: "" }),
+      "ok",
+      now,
+    ],
+  });
+  await client.execute({
+    sql: `INSERT INTO objects (id, datasource_id, schema_name, name, display_name, enabled, missing, certified, time_dimension)
+          VALUES (?, ?, 'main', 'ghost', '幽灵表', 1, 0, 1, '')`,
+    args: [healthObjId, healthDsId],
+  });
+  await client.execute({
+    sql: `INSERT INTO charts
+          (id, user_id, title, description, datasource_id, query_json, chart_json, columns_json, meta_json, health_json, current_version, deleted_at, created_at, updated_at)
+          VALUES (?, ?, ?, '', ?, ?, ?, '[]', '{}', '{}', 1, 0, ?, ?)`,
+    args: [
+      healthChartId,
+      user.id,
+      "幽灵表图表",
+      healthDsId,
+      JSON.stringify({ sqlTemplate: "SELECT o.id FROM ghost o", filters: [] }),
+      JSON.stringify({ type: "table", series: [], columns: [{ field: "id" }] }),
+      now,
+      now,
+    ],
+  });
+  const { scanDatasource } = await import("../src/server/govern/scan");
+  const scan = await scanDatasource(healthDsId);
+  assert.equal(scan.chartsChecked, 1);
+  assert.equal(scan.chartsInvalidated, 1);
+  const afterScan = await getDashboardPayload(user);
+  const invalidChart = afterScan.charts.find((c) => c.id === healthChartId);
+  assert.equal(invalidChart?.health?.status, "invalid");
+  assert.match(invalidChart?.health?.reason ?? "", /ghost|不存在|失败|安全/);
+
   console.log(`[看板] 全部通过（schema=${schema}）`);
 } finally {
   try {
@@ -748,5 +802,6 @@ try {
     /* ignore */
   }
   rmSync(sqliteFile, { force: true });
+  rmSync(healthSqliteFile, { force: true });
   await cleanupTestSchema(schema);
 }

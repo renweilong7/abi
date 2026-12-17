@@ -388,6 +388,7 @@ export const DDL: string[] = [
     chart_json TEXT NOT NULL,
     columns_json TEXT NOT NULL DEFAULT '[]',
     meta_json TEXT NOT NULL DEFAULT '{}',
+    health_json TEXT NOT NULL DEFAULT '{}',
     current_version INTEGER NOT NULL DEFAULT 1,
     deleted_at INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER),
@@ -396,6 +397,7 @@ export const DDL: string[] = [
   `CREATE INDEX IF NOT EXISTS charts_user_idx ON charts(user_id, created_at)`,
   `CREATE INDEX IF NOT EXISTS charts_user_deleted_idx ON charts(user_id, deleted_at, created_at)`,
   `ALTER TABLE charts ADD COLUMN IF NOT EXISTS columns_json TEXT NOT NULL DEFAULT '[]'`,
+  `ALTER TABLE charts ADD COLUMN IF NOT EXISTS health_json TEXT NOT NULL DEFAULT '{}'`,
   `ALTER TABLE charts ADD COLUMN IF NOT EXISTS deleted_at INTEGER NOT NULL DEFAULT 0`,
   `CREATE TABLE IF NOT EXISTS chart_versions (
     id TEXT PRIMARY KEY,

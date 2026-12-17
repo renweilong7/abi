@@ -184,14 +184,14 @@ export function SourcesPage({
   async function scan(id: string, profile: boolean) {
     setScanning(id);
     try {
-      const r = await api<{ tablesFound: number; tablesAdded: number; profiledTables: number }>("/api/scan", {
+      const r = await api<{ tablesFound: number; tablesAdded: number; profiledTables: number; chartsInvalidated?: number }>("/api/scan", {
         method: "POST",
         body: JSON.stringify({ datasourceId: id, profile }),
       });
       toast.push({
         kind: "success",
         title: "扫描完成",
-        description: `发现 ${r.tablesFound} 张表，新增 ${r.tablesAdded}${profile ? `，画像 ${r.profiledTables} 张` : ""}`,
+        description: `发现 ${r.tablesFound} 张表，新增 ${r.tablesAdded}${profile ? `，画像 ${r.profiledTables} 张` : ""}${r.chartsInvalidated ? `，看板失效 ${r.chartsInvalidated} 张` : ""}`,
       });
       router.refresh();
     } catch (e) {
@@ -754,11 +754,15 @@ function AddLibraryModal({
   async function add(library: string) {
     setAdding(library);
     try {
-      const r = await api<{ tablesFound: number; tablesAdded: number }>("/api/datasources/libraries", {
+      const r = await api<{ tablesFound: number; tablesAdded: number; chartsInvalidated?: number }>("/api/datasources/libraries", {
         method: "POST",
         body: JSON.stringify({ id: source.id, library }),
       });
-      toast.push({ kind: "success", title: `已添加 ${library}`, description: `扫描到 ${r.tablesFound} 张表，新增 ${r.tablesAdded}` });
+      toast.push({
+        kind: "success",
+        title: `已添加 ${library}`,
+        description: `扫描到 ${r.tablesFound} 张表，新增 ${r.tablesAdded}${r.chartsInvalidated ? `，看板失效 ${r.chartsInvalidated} 张` : ""}`,
+      });
       await load();
       onAdded();
     } catch (e) {

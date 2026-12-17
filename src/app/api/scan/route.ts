@@ -21,7 +21,7 @@ export async function POST(req: NextRequest) {
       action: "scan.run",
       targetType: "datasource",
       targetId: body.datasourceId,
-      detail: `发现 ${summary.tablesFound} 表，新增 ${summary.tablesAdded}，画像 ${summary.profiledTables}`,
+      detail: `发现 ${summary.tablesFound} 表，新增 ${summary.tablesAdded}，画像 ${summary.profiledTables}${summary.chartsInvalidated ? `，看板失效 ${summary.chartsInvalidated} 张` : ""}`,
     });
     return Response.json(summary);
   });

@@ -24,6 +24,7 @@ import type {
   ChartSpec,
   DashboardChart,
   ChartDataResponse,
+  ChartHealth,
   ChartVersionSummary,
   DashboardPayload,
   DefinitionRef,
@@ -83,6 +84,18 @@ function parseMeta(raw: string): ChartMeta {
   return parseJson<ChartMeta>(raw, {});
 }
 
+function parseHealth(raw: string): ChartHealth {
+  const parsed = parseJson<Partial<ChartHealth>>(raw, {});
+  if (parsed.status === "invalid") {
+    return {
+      status: "invalid",
+      ...(parsed.reason ? { reason: String(parsed.reason) } : {}),
+      ...(parsed.checkedAt ? { checkedAt: Number(parsed.checkedAt) } : {}),
+    };
+  }
+  return { status: "ok", ...(parsed.checkedAt ? { checkedAt: Number(parsed.checkedAt) } : {}) };
+}
+
 function toDashboardChart(
   row: typeof charts.$inferSelect,
   pinned: boolean,
@@ -98,6 +111,7 @@ function toDashboardChart(
     chart: parseChart(row.chartJson),
     columns: parseJson<{ name: string; type: string }[]>(row.columnsJson, []),
     meta: parseMeta(row.metaJson),
+    health: parseHealth(row.healthJson),
     version: row.currentVersion,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -174,6 +188,7 @@ export type ChartSummary = {
   version: number;
   updatedAt: number;
   pinned: boolean;
+  health?: ChartHealth;
 };
 
 export async function listChartSummaries(userId: string): Promise<{ dashboard: DashboardPayload["dashboard"]; charts: ChartSummary[] }> {
@@ -202,6 +217,7 @@ export async function listChartSummaries(userId: string): Promise<{ dashboard: D
         version: row.currentVersion,
         updatedAt: row.updatedAt,
         pinned: pinned.has(row.id),
+        health: parseHealth(row.healthJson),
       };
     }),
   };
@@ -263,7 +279,7 @@ function assertPhysicalDatasource(datasourceId: string): void {
 }
 
 /** 构建期校验（真实执行一次），不写运行记录 */
-async function validateDefinition(params: {
+export async function validateDefinition(params: {
   user: SessionUser;
   datasourceId: string;
   query: ChartQuery;
@@ -393,6 +409,7 @@ export async function createChartForUser(params: ChartWriteInput) {
       chartJson: JSON.stringify(input.chart),
       columnsJson: JSON.stringify(result.columns),
       metaJson: JSON.stringify(meta),
+      healthJson: JSON.stringify({ status: "ok", checkedAt: now }),
       currentVersion: version,
       createdAt: now,
       updatedAt: now,
@@ -469,6 +486,7 @@ export async function updateChartForUser(params: ChartWriteInput & { chartId: st
         chartJson: JSON.stringify(input.chart),
         columnsJson: JSON.stringify(result.columns),
         metaJson: JSON.stringify(meta),
+        healthJson: JSON.stringify({ status: "ok", checkedAt: now }),
         currentVersion: nextVersion,
         updatedAt: now,
       })
@@ -700,6 +718,19 @@ export async function executeChartForUser(params: {
     { refresh: params.refresh },
   );
   data.meta.cached = cached;
+
+  // 成功执行说明定义至少还能跑：清掉主动检查留下的 invalid（命中缓存不清理，避免掩盖缓存后的坏表）
+  let health = parseHealth(row.healthJson);
+  if (!cached && health.status === "invalid") {
+    const checkedAt = nowSeconds();
+    await db
+      .update(charts)
+      .set({ healthJson: JSON.stringify({ status: "ok", checkedAt }) })
+      .where(eq(charts.id, row.id))
+      .catch(() => undefined);
+    health = { status: "ok", checkedAt };
+  }
+  data.meta.health = health;
 
   const meta = parseMeta(row.metaJson);
   if (meta.definitionRefs?.length) {

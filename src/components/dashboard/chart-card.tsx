@@ -278,13 +278,14 @@ export function ChartCard({
       });
     return () => ctrl.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chart.id, chart.version, filterKey, timeZone, bucket, reloadKey, inView]);
+  }, [chart.id, chart.version, filterKey, timeZone, bucket, reloadKey, inView, chart.health?.status]);
 
   const refresh = useCallback(() => {
     forceRefresh.current = true;
     setReloadKey((k) => k + 1);
   }, []);
   const stale = data?.meta.definitionChecks?.filter((c) => c.status !== "ok") ?? [];
+  const health = data?.meta.health ?? chart.health;
 
   return (
     <div ref={rootRef} className={cn("card relative flex h-full min-h-0 flex-col", editing && "ring-1 ring-brand-300")}>
@@ -361,6 +362,24 @@ export function ChartCard({
           </button>
         )}
       </div>
+
+      {health?.status === "invalid" && (
+        <div className="shrink-0 border-b border-red-200 bg-red-50 px-3 py-1.5 text-[11px] leading-relaxed text-red-700">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="min-w-0 flex-1">定义可能已失效：{health.reason || "主动健康检查未通过"}</span>
+            {onAiRepair && (
+              <button
+                type="button"
+                onClick={() => onAiRepair(chart.id, health.reason || "主动健康检查未通过")}
+                className="inline-flex shrink-0 items-center gap-1 rounded border border-red-300 bg-white/60 px-1.5 py-0.5 text-[11px] font-medium text-red-800 hover:bg-white"
+              >
+                <Sparkles className="h-3 w-3" />
+                让 AI 修复
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {!preview && filterOpen && (localFilters.length > 0 || hasBuckets) && (
         <div className="absolute right-3 top-12 z-30 w-[280px] rounded-xl border border-slate-200 bg-white p-3 shadow-pop animate-fade-in">

@@ -127,6 +127,12 @@ export type DefinitionRef = {
   };
 };
 
+export type ChartHealth = {
+  status: "ok" | "invalid";
+  reason?: string;
+  checkedAt?: number;
+};
+
 export type DashboardChart = {
   id: string;
   title: string;
@@ -138,6 +144,7 @@ export type DashboardChart = {
   /** 最近一次校验的 SQL 结果列（手动编辑编码的字段候选） */
   columns: { name: string; type: string }[];
   meta: ChartMeta;
+  health?: ChartHealth;
   version: number;
   createdAt: number;
   updatedAt: number;
@@ -184,6 +191,9 @@ export type ChartDataMeta = {
   durationMs: number;
   rowCount: number;
   cached?: boolean;
+  /** 本次取数时确认的图表健康状态（扫描主动标记 / 成功取数后恢复） */
+  health?: ChartHealth;
+  /** 当前口径与建图快照的比较结果 */
   /** 当前口径与建图快照的比较结果 */
   definitionChecks?: DefinitionChange[];
   /** 当前日期筛选最终解析出的区间（用于 UI 展示实际范围） */
