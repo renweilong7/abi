@@ -111,7 +111,7 @@ export function ChartBuilder({
         className="absolute inset-y-0 right-0 flex w-full max-w-[520px] flex-col border-l border-slate-200 bg-white shadow-2xl"
         role="dialog"
         aria-modal="true"
-        aria-label="AI 建图"
+        aria-label={targetChart ? "AI 修改图表" : "AI 建图"}
       >
         <header className="flex h-14 shrink-0 items-center gap-2 border-b border-slate-200 px-4">
           <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-amber-500 to-amber-600 text-white shadow-sm">
@@ -218,7 +218,7 @@ export function ChartBuilder({
               }
               className="textarea resize-none pr-12"
             />
-            {running && !pendingQuestion ? (
+            {running ? (
               <button
                 type="button"
                 onClick={stop}
