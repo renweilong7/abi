@@ -108,6 +108,18 @@ export type DashboardChart = {
   pinned: boolean;
 };
 
+export type ChartVersionSummary = {
+  version: number;
+  title: string;
+  chartType?: ChartSpec["type"];
+  actorType: string;
+  actorId: string;
+  actorName?: string;
+  reason: string;
+  createdAt: number;
+  current: boolean;
+};
+
 export type DashboardItem = {
   id: string;
   chartId: string;

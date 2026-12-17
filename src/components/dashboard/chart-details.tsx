@@ -1,8 +1,10 @@
 "use client";
 
+import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
-import { X } from "lucide-react";
-import type { ChartDataResponse, DashboardChart } from "@/types/dashboard";
+import { RotateCcw, X } from "lucide-react";
+import { api } from "@/components/ui/toast";
+import type { ChartDataResponse, ChartVersionSummary, DashboardChart } from "@/types/dashboard";
 
 function timeText(ts?: number): string {
   if (!ts) return "—";
@@ -20,16 +22,61 @@ function defaultText(v: unknown): string {
   return String(v);
 }
 
+function actorLabel(type: string): string {
+  return type === "agent" ? "AI" : type === "manual" ? "手动" : type === "repair" ? "修复" : type || "系统";
+}
+
 export function ChartDetails({
   chart,
   data,
   onClose,
+  onRestored,
 }: {
   chart: DashboardChart;
   data: ChartDataResponse | null;
   onClose: () => void;
+  onRestored?: () => void;
 }) {
   const checks = new Map((data?.meta.definitionChecks ?? []).map((c) => [c.definitionId, c]));
+  const [versions, setVersions] = useState<{ currentVersion: number; versions: ChartVersionSummary[] } | null>(null);
+  const [versionsError, setVersionsError] = useState<string | null>(null);
+  const [restoring, setRestoring] = useState<number | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    setVersions(null);
+    setVersionsError(null);
+    api<{ currentVersion: number; versions: ChartVersionSummary[] }>(
+      `/api/charts/${encodeURIComponent(chart.id)}/versions`,
+    )
+      .then((r) => {
+        if (alive) setVersions(r);
+      })
+      .catch((e) => {
+        if (alive) setVersionsError((e as Error).message);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [chart.id]);
+
+  const restore = async (version: number) => {
+    if (restoring !== null) return;
+    if (!window.confirm(`确定恢复到 v${version}？会生成一个新版本，历史版本不会被删除。`)) return;
+    setRestoring(version);
+    setVersionsError(null);
+    try {
+      await api(`/api/charts/${encodeURIComponent(chart.id)}/restore`, {
+        method: "POST",
+        body: JSON.stringify({ version }),
+      });
+      onRestored?.();
+      onClose();
+    } catch (e) {
+      setVersionsError((e as Error).message);
+      setRestoring(null);
+    }
+  };
   // 卡片在 react-grid-layout 的 transform 容器里；fixed 会相对该容器定位，必须 portal 到 body
   if (typeof document === "undefined") return null;
   return createPortal(
@@ -168,6 +215,45 @@ export function ChartDetails({
               )}
             </section>
           )}
+
+          <section>
+            <h3 className="mb-1.5 text-[12px] font-semibold text-slate-800">版本历史</h3>
+            {versionsError && <p className="mb-2 text-[11.5px] text-red-600">{versionsError}</p>}
+            {!versions && !versionsError && <p className="text-[11.5px] text-slate-400">正在读取版本历史…</p>}
+            {versions && (
+              <ul className="space-y-2">
+                {versions.versions.map((v) => (
+                  <li key={v.version} className="rounded-lg border border-slate-200 px-2.5 py-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="flex items-center gap-1.5 text-[12px] font-medium text-slate-800">
+                        v{v.version}
+                        {v.version === versions.currentVersion && <span className="badge-blue">当前</span>}
+                      </p>
+                      {v.version !== versions.currentVersion && (
+                        <button
+                          type="button"
+                          disabled={restoring !== null}
+                          onClick={() => void restore(v.version)}
+                          className="inline-flex items-center gap-1 text-[11.5px] font-medium text-brand-700 hover:underline disabled:opacity-40"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          {restoring === v.version ? "恢复中…" : "恢复"}
+                        </button>
+                      )}
+                    </div>
+                    <p className="mt-1 truncate text-[11.5px] text-slate-600">{v.title || "（无标题）"}{v.chartType ? ` · ${v.chartType}` : ""}</p>
+                    <p className="mt-0.5 text-[11px] text-slate-400">
+                      {actorLabel(v.actorType)}{v.actorName ? ` · ${v.actorName}` : ""} · {timeText(v.createdAt)}
+                    </p>
+                    {v.reason && <p className="mt-0.5 text-[11px] text-slate-500">原因：{v.reason}</p>}
+                  </li>
+                ))}
+              </ul>
+            )}
+            <p className="mt-2 text-[11px] leading-relaxed text-slate-400">
+              恢复会按当前数据源和权限重新执行校验，并生成新版本；不会删除历史记录。
+            </p>
+          </section>
         </div>
       </aside>
     </div>,

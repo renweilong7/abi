@@ -13,6 +13,7 @@ import {
   dashboardItems,
   dashboards,
   datasources,
+  users,
 } from "@/server/db/schema";
 import { newId, nowSeconds, parseJson } from "@/lib/utils";
 import { logAudit } from "@/server/audit";
@@ -23,6 +24,7 @@ import type {
   ChartSpec,
   DashboardChart,
   ChartDataResponse,
+  ChartVersionSummary,
   DashboardPayload,
   DefinitionRef,
   FilterValue,
@@ -695,4 +697,106 @@ export async function editChartForUser(params: {
     detail: JSON.stringify({ version: result.version }),
   }).catch(() => undefined);
   return { chartId: params.chartId, version: result.version, changedDefinition: true };
+}
+
+
+/** 版本列表（当前版本标 current；最多返回 200 个） */
+export async function listChartVersionsForUser(
+  userId: string,
+  chartId: string,
+): Promise<{ currentVersion: number; versions: ChartVersionSummary[] }> {
+  const chart = await getChartForUser(userId, chartId);
+  const rows = await db
+    .select({ v: chartVersions, actorName: users.name })
+    .from(chartVersions)
+    .leftJoin(users, eq(users.id, chartVersions.actorId))
+    .where(eq(chartVersions.chartId, chartId))
+    .orderBy(desc(chartVersions.version))
+    .limit(200);
+  return {
+    currentVersion: chart.currentVersion,
+    versions: rows.map(({ v, actorName }) => {
+      const spec = parseJson<Record<string, unknown>>(v.specJson, {});
+      const chartSpec = chartSpecSchema.safeParse(spec.chart);
+      return {
+        version: v.version,
+        title: typeof spec.title === "string" ? spec.title : "",
+        ...(chartSpec.success ? { chartType: chartSpec.data.type } : {}),
+        actorType: v.actorType,
+        actorId: v.actorId,
+        ...(actorName ? { actorName } : {}),
+        reason: v.reason,
+        createdAt: v.createdAt,
+        current: v.version === chart.currentVersion,
+      };
+    }),
+  };
+}
+
+function versionSpecForRestore(raw: string): {
+  title: string;
+  description: string;
+  datasourceId: string;
+  query: ChartQuery;
+  chart: ChartSpec;
+  meta: ChartMeta;
+} {
+  const obj = parseJson<Record<string, unknown>>(raw, {});
+  const query = chartQuerySchema.safeParse(obj.query);
+  const chart = chartSpecSchema.safeParse(obj.chart);
+  const title = typeof obj.title === "string" ? obj.title : "";
+  const datasourceId = typeof obj.datasourceId === "string" ? obj.datasourceId : "";
+  if (!title || !datasourceId || !query.success || !chart.success) {
+    throw new ChartError("历史版本的图表定义损坏，无法恢复", "invalid_definition");
+  }
+  const description = typeof obj.description === "string" ? obj.description : "";
+  const meta = (obj.meta && typeof obj.meta === "object" ? obj.meta : {}) as ChartMeta;
+  return { title, description, datasourceId, query: query.data, chart: chart.data, meta };
+}
+
+/**
+ * 恢复到历史版本：按当前数据源/当前权限重新执行校验，成功后生成**新版本**（不删除历史）。
+ */
+export async function restoreChartVersionForUser(params: {
+  user: SessionUser;
+  chartId: string;
+  version: number;
+}): Promise<{ chartId: string; version: number; restoredFrom: number; title: string }> {
+  const current = await getChartForUser(params.user.id, params.chartId);
+  const [row] = await db
+    .select()
+    .from(chartVersions)
+    .where(and(eq(chartVersions.chartId, params.chartId), eq(chartVersions.version, params.version)))
+    .limit(1);
+  if (!row) throw new ChartError(`版本 v${params.version} 不存在`, "not_found");
+  const spec = versionSpecForRestore(row.specJson);
+
+  const restored = await updateChartForUser({
+    user: params.user,
+    chartId: params.chartId,
+    baseVersion: current.currentVersion,
+    actorType: "manual",
+    source: "manual",
+    preserveMeta: spec.meta,
+    reason: `恢复自 v${params.version}`,
+    input: {
+      title: spec.title,
+      description: spec.description,
+      datasourceId: spec.datasourceId,
+      query: spec.query,
+      chart: spec.chart,
+      ...(spec.meta.assumptions?.length ? { assumptions: spec.meta.assumptions } : {}),
+    },
+  });
+
+  await logAudit({
+    userId: params.user.id,
+    actorName: params.user.name,
+    action: "chart.restore",
+    targetType: "chart",
+    targetId: params.chartId,
+    detail: JSON.stringify({ from: params.version, to: restored.version }),
+  }).catch(() => undefined);
+
+  return { chartId: params.chartId, version: restored.version, restoredFrom: params.version, title: restored.title };
 }

@@ -54,6 +54,7 @@ export function ChartCard({
   onUnpin,
   onEdit,
   onAiEdit,
+  onRestored,
 }: {
   chart: DashboardChart;
   dateValue: DateRangeValue | null;
@@ -62,6 +63,7 @@ export function ChartCard({
   onUnpin: (chartId: string) => void;
   onEdit?: (chartId: string) => void;
   onAiEdit?: (chartId: string) => void;
+  onRestored?: () => void;
 }) {
   const [data, setData] = useState<ChartDataResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -295,7 +297,9 @@ export function ChartCard({
         {data && <span title={data.meta.executedAt ? new Date(data.meta.executedAt * 1000).toLocaleString("zh-CN") : ""}>{timeText(data.meta.executedAt)}</span>}
       </div>
 
-      {detailsOpen && <ChartDetails chart={chart} data={data} onClose={() => setDetailsOpen(false)} />}
+      {detailsOpen && (
+        <ChartDetails chart={chart} data={data} onClose={() => setDetailsOpen(false)} onRestored={onRestored} />
+      )}
     </div>
   );
 }

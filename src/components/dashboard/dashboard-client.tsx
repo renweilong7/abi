@@ -226,6 +226,12 @@ export function DashboardClient({
     setBuilderTargetId(chartId);
     setBuilderOpen(true);
   }, []);
+  const handleRestored = useCallback(() => {
+    toast.push({ kind: "success", title: "已恢复历史版本" });
+    void refreshDashboard().catch((e) => {
+      toast.push({ kind: "error", title: "刷新看板失败", description: (e as Error).message });
+    });
+  }, [refreshDashboard, toast]);
   const builderTarget = builderTargetId ? payload.charts.find((c) => c.id === builderTargetId) ?? null : null;
 
   return (
@@ -327,6 +333,7 @@ export function DashboardClient({
           onUnpin={(id) => void togglePin(id)}
           onEdit={openEditor}
           onAiEdit={canCreate ? openBuilderForChart : undefined}
+          onRestored={handleRestored}
         />
       )}
 

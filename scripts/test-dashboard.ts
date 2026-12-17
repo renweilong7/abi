@@ -123,9 +123,17 @@ try {
     /没有在 SQL 模板里使用|未声明/,
   );
 
-  const { createChartForUser, editChartForUser, executeChartForUser, getChartDetailForUser, getDashboardPayload, pinChart, saveLayout } = await import(
-    "../src/server/dashboard/service"
-  );
+  const {
+    createChartForUser,
+    editChartForUser,
+    executeChartForUser,
+    getChartDetailForUser,
+    getDashboardPayload,
+    pinChart,
+    saveLayout,
+    listChartVersionsForUser,
+    restoreChartVersionForUser,
+  } = await import("../src/server/dashboard/service");
   const { checkDefinitionRefs } = await import("../src/server/dashboard/definition-refs");
   const { ChartError } = await import("../src/server/dashboard/errors");
 
@@ -279,6 +287,23 @@ try {
   // 手动编辑保留原口径快照：不会因为人工改类型把 stale 洗成 ok
   const refsAfter = await checkDefinitionRefs(afterType.meta.definitionRefs ?? []);
   assert.equal(refsAfter[0]?.status, "changed");
+
+  /* ---------------------------------------------------------------- 版本历史与恢复 */
+  console.log("[看板] 版本历史与恢复");
+  const history = await listChartVersionsForUser(user.id, created.chartId);
+  assert.equal(history.currentVersion, 2);
+  assert.deepEqual(history.versions.map((v) => v.version), [2, 1]);
+  assert.equal(history.versions[0]?.current, true);
+  const restored = await restoreChartVersionForUser({ user, chartId: created.chartId, version: 1 });
+  assert.equal(restored.version, 3);
+  assert.equal(restored.restoredFrom, 1);
+  const restoredChart = await getChartDetailForUser(user.id, created.chartId);
+  assert.equal(restoredChart.version, 3);
+  assert.equal(restoredChart.chart.type, "line");
+  assert.equal(restoredChart.title, "各区域 GMV");
+  assert.notEqual(restoredChart.query.filters.find((f) => f.key === "region")?.active, false);
+  const historyAfter = await listChartVersionsForUser(user.id, created.chartId);
+  assert.deepEqual(historyAfter.versions.map((v) => v.version), [3, 2, 1]);
 
   /* ---------------------------------------------------------------- Agent 工具包装 */
   console.log("[看板] Agent 建图工具");

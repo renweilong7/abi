@@ -46,6 +46,7 @@ export function DashboardGrid({
   onUnpin,
   onEdit,
   onAiEdit,
+  onRestored,
 }: {
   charts: DashboardChart[];
   items: DashboardItem[];
@@ -58,6 +59,7 @@ export function DashboardGrid({
   onUnpin: (chartId: string) => void;
   onEdit: (chartId: string) => void;
   onAiEdit?: (chartId: string) => void;
+  onRestored?: () => void;
 }) {
   const chartById = useMemo(() => new Map(charts.map((c) => [c.id, c])), [charts]);
   const { width, containerRef, mounted } = useContainerWidth({ measureBeforeMount: true });
@@ -86,6 +88,7 @@ export function DashboardGrid({
                   onUnpin={onUnpin}
                   onEdit={onEdit}
                   onAiEdit={onAiEdit}
+                  onRestored={onRestored}
                 />
               </div>
             );
@@ -123,6 +126,7 @@ export function DashboardGrid({
                   onUnpin={onUnpin}
                   onEdit={onEdit}
                   onAiEdit={onAiEdit}
+                  onRestored={onRestored}
                 />
               </div>
             );
