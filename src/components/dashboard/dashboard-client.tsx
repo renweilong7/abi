@@ -303,6 +303,13 @@ export function DashboardClient({
     setBuilderInitialPrompt(chartRepairPrompt(error));
     setBuilderOpen(true);
   }, []);
+  const openBuilderForUpdate = useCallback((chartId: string, prompt: string) => {
+    setLibraryOpen(false);
+    setEditorChartId(null);
+    setBuilderTargetId(chartId);
+    setBuilderInitialPrompt(prompt);
+    setBuilderOpen(true);
+  }, []);
   const changeDashboardFilter = useCallback((key: string, signature: string, value: FilterValue) => {
     setDashboardFilterState((prev) => ({ ...prev, [key]: { signature, value } }));
   }, []);
@@ -416,6 +423,7 @@ export function DashboardClient({
           onEdit={openEditor}
           onAiEdit={canCreate ? openBuilderForChart : undefined}
           onAiRepair={canCreate ? openBuilderForRepair : undefined}
+          onAiUpdate={canCreate ? openBuilderForUpdate : undefined}
           onRestored={handleRestored}
           dashboardValues={dashboardValues}
         />

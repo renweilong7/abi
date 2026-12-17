@@ -98,6 +98,14 @@ export async function checkDefinitionRefs(refs: DefinitionRef[]): Promise<Defini
         message: "所依据的业务口径已不存在",
       };
     }
+    const current = {
+      currentDefinition: def.definition,
+      currentVersion: def.version,
+      currentEffectiveFrom: def.effectiveFrom,
+      currentInputs: [...(inputs.get(def.id) ?? [])]
+        .sort((a, b) => a.position - b.position || a.alias.localeCompare(b.alias))
+        .map((i) => ({ alias: i.alias, fieldId: i.fieldId })),
+    };
     if (def.enabled === 0) {
       return {
         definitionId: ref.definitionId,
@@ -106,6 +114,7 @@ export async function checkDefinitionRefs(refs: DefinitionRef[]): Promise<Defini
         version: def.version,
         status: "disabled",
         message: "所依据的业务口径已停用",
+        ...current,
       };
     }
     if (def.status === "deprecated") {
@@ -116,6 +125,7 @@ export async function checkDefinitionRefs(refs: DefinitionRef[]): Promise<Defini
         version: def.version,
         status: "deprecated",
         message: "所依据的业务口径已废弃",
+        ...current,
       };
     }
     const now = semanticHash(def, inputs.get(def.id) ?? []);
@@ -127,6 +137,7 @@ export async function checkDefinitionRefs(refs: DefinitionRef[]): Promise<Defini
         version: def.version,
         status: "changed",
         message: `建图时口径版本为 ${ref.version || "未标注"}，当前为 ${def.version || "未标注"}`,
+        ...current,
       };
     }
     return {

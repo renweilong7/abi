@@ -47,6 +47,7 @@ export function DashboardGrid({
   onEdit,
   onAiEdit,
   onAiRepair,
+  onAiUpdate,
   onRestored,
   dashboardValues,
 }: {
@@ -62,6 +63,7 @@ export function DashboardGrid({
   onEdit: (chartId: string) => void;
   onAiEdit?: (chartId: string) => void;
   onAiRepair?: (chartId: string, error: string) => void;
+  onAiUpdate?: (chartId: string, prompt: string) => void;
   onRestored?: () => void;
   dashboardValues?: Record<string, FilterValue>;
 }) {
@@ -93,6 +95,7 @@ export function DashboardGrid({
                   onEdit={onEdit}
                   onAiEdit={onAiEdit}
                   onAiRepair={onAiRepair}
+                  onAiUpdate={onAiUpdate}
                   onRestored={onRestored}
                   dashboardValues={dashboardValues}
                 />
@@ -133,6 +136,7 @@ export function DashboardGrid({
                   onEdit={onEdit}
                   onAiEdit={onAiEdit}
                   onAiRepair={onAiRepair}
+                  onAiUpdate={onAiUpdate}
                   onRestored={onRestored}
                   dashboardValues={dashboardValues}
                 />

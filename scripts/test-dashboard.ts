@@ -307,6 +307,7 @@ try {
   assert.equal(checks[0]?.status, "changed");
   const staleData = await executeChartForUser({ user, chartId: created.chartId, timeZone: "UTC" });
   assert.equal(staleData.meta.definitionChecks?.[0]?.status, "changed");
+  assert.match(staleData.meta.definitionChecks?.[0]?.currentDefinition ?? "", /已支付且未退款/);
 
   /* ---------------------------------------------------------------- 固定 + 布局 */
   console.log("[看板] 固定与布局");

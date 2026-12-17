@@ -7,6 +7,7 @@ import { MultiSelect } from "@/components/ui/select";
 import { ChartView } from "./chart-view";
 import { ChartDetails } from "./chart-details";
 import { enqueueChartRequest } from "@/lib/chart-queue";
+import { chartStaleUpdatePrompt } from "@/lib/chart-stale-update";
 import type {
   ChartDataResponse,
   DashboardChart,
@@ -89,6 +90,7 @@ export function ChartCard({
   onEdit,
   onAiEdit,
   onAiRepair,
+  onAiUpdate,
   onRestored,
   dashboardValues,
 }: {
@@ -101,6 +103,8 @@ export function ChartCard({
   onAiEdit?: (chartId: string) => void;
   /** 运行时失败：把错误信息交给 AI 修改工作区 */
   onAiRepair?: (chartId: string, error: string) => void;
+  /** 口径变化：查看差异后把变更摘要交给 AI 更新 */
+  onAiUpdate?: (chartId: string, prompt: string) => void;
   onRestored?: () => void;
   /** 看板级筛分组的值（按 dashboardKey 索引）；显式绑定到卡片的筛选器使用它 */
   dashboardValues?: Record<string, FilterValue>;
@@ -477,9 +481,29 @@ export function ChartCard({
       )}
 
       {stale.length > 0 && (
-        <div className="shrink-0 border-b border-amber-200 bg-amber-50 px-3 py-1.5 text-[11px] leading-relaxed text-amber-800">
-          口径已变更：
-          {stale.map((c) => `${c.name || c.key || c.definitionId}（${c.message || c.status}）`).join("；")}
+        <div className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-amber-200 bg-amber-50 px-3 py-1.5 text-[11px] leading-relaxed text-amber-800">
+          <span className="min-w-0 flex-1">
+            口径已变更：
+            {stale.map((c) => `${c.name || c.key || c.definitionId}（${c.message || c.status}）`).join("；")}
+          </span>
+          <button
+            type="button"
+            onClick={() => setDetailsOpen(true)}
+            className="shrink-0 text-[11px] font-medium text-amber-900 underline decoration-amber-400 underline-offset-2 hover:text-amber-950"
+          >
+            查看差异
+          </button>
+          {onAiUpdate && (
+            <button
+              type="button"
+              onClick={() => onAiUpdate(chart.id, chartStaleUpdatePrompt(chart, stale))}
+              className="inline-flex shrink-0 items-center gap-1 rounded border border-amber-300 bg-white/60 px-1.5 py-0.5 text-[11px] font-medium text-amber-900 hover:bg-white"
+              title="把口径变更摘要交给 AI 生成新版本（保存前由你发送确认）"
+            >
+              <Sparkles className="h-3 w-3" />
+              用 AI 更新
+            </button>
+          )}
         </div>
       )}
 

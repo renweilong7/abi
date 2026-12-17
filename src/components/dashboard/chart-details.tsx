@@ -162,9 +162,23 @@ export function ChartDetails({
                         <p className="mt-1 text-[11.5px] text-amber-700">当前状态：{current.status} · {current.message}</p>
                       )}
                       {r.snapshot?.definition && (
-                        <p className="mt-1 line-clamp-3 whitespace-pre-wrap text-[11.5px] leading-relaxed text-slate-500">
-                          {r.snapshot.definition}
-                        </p>
+                        <div className="mt-1.5 rounded-md border border-slate-200 bg-slate-50 p-2">
+                          <p className="text-[11px] font-medium text-slate-500">建图时定义（锁定）</p>
+                          <p className="mt-1 whitespace-pre-wrap text-[11.5px] leading-relaxed text-slate-600">
+                            {r.snapshot.definition}
+                          </p>
+                        </div>
+                      )}
+                      {current && current.status !== "ok" && current.currentDefinition && (
+                        <div className="mt-1.5 rounded-md border border-amber-200 bg-amber-50/70 p-2">
+                          <p className="text-[11px] font-medium text-amber-800">
+                            当前口径 v{current.currentVersion || "—"}
+                            {current.currentEffectiveFrom ? ` · 生效 ${timeText(current.currentEffectiveFrom)}` : ""}
+                          </p>
+                          <p className="mt-1 whitespace-pre-wrap text-[11.5px] leading-relaxed text-amber-900">
+                            {current.currentDefinition}
+                          </p>
+                        </div>
                       )}
                     </li>
                   );

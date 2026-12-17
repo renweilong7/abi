@@ -194,9 +194,15 @@ export type DefinitionChange = {
   definitionId: string;
   key?: string;
   name?: string;
+  /** 建图时锁定的版本 */
   version?: string;
   status: "ok" | "changed" | "disabled" | "deprecated" | "deleted";
   message?: string;
+  /** 当前口径内容（用于差异预览；已删除时不存在） */
+  currentDefinition?: string;
+  currentVersion?: string;
+  currentEffectiveFrom?: number;
+  currentInputs?: { alias: string; fieldId: string }[];
 };
 
 export type ChartDataResponse = {
