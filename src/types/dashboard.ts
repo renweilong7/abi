@@ -36,12 +36,30 @@ export type DateRangeFilterDef = BaseFilterDef & {
   timeZone?: string;
 };
 
+/** 动态候选：一条只读 SQL，按当前查看者的权限实时执行 */
+export type DynamicFilterOptions = {
+  sql: string;
+  valueColumn: string;
+};
+
+export type EnumOptions = string[] | DynamicFilterOptions;
+
+export function isDynamicFilterOptions(options: EnumOptions): options is DynamicFilterOptions {
+  return !Array.isArray(options);
+}
+
 export type EnumFilterDef = BaseFilterDef & {
   kind: "enum";
   operator?: "eq" | "in";
   defaultValue?: string | string[];
-  /** 枚举候选值（MVP 用静态候选；动态 distinct 是后续扩展） */
-  options: string[];
+  /** 静态候选值，或一条只读 distinct 查询 */
+  options: EnumOptions;
+};
+
+export type FilterOptionsResponse = {
+  key: string;
+  values: string[];
+  truncated?: boolean;
 };
 
 export type FilterDef = DateRangeFilterDef | EnumFilterDef;

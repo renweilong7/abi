@@ -109,9 +109,8 @@ type FilterDef = {
   /** false = 预先声明的可选筛选槽位：SQL 里已有占位符，但默认不出现在筛选条；用户可手动启用 */
   active?: boolean;            // 缺省 true
   defaultValue: FilterValue;   // 空数组/空串表示「全部」，仅条件筛选允许
-  /** 枚举值的来源：静态列表或一条受治理的 distinct 查询 */
-  options?: { values: { value: string; label?: string }[] }
-           | { sql: string; valueColumn: string; labelColumn?: string };
+  /** 枚举值的来源：静态候选数组，或一条受治理的 distinct 查询 */
+  options: string[] | { sql: string; valueColumn: string };
   /** 日期筛选 */
   timeZone?: string;           // 缺省跟随浏览器 IANA 时区
 };
@@ -152,7 +151,7 @@ filters: [
   { key: "date", kind: "date_range", label: "支付日期",
     expression: "o.paid_at", required: true, defaultValue: { preset: "last_30d" } },
   { key: "region", kind: "enum", label: "大区", expression: "o.region",
-    operator: "in", defaultValue: [], options: { sql: "..." } },
+    operator: "in", defaultValue: [], options: { sql: "SELECT DISTINCT region FROM ...", valueColumn: "region" } },
 ]
 ```
 
@@ -169,7 +168,8 @@ o.region IN ('华东', '华南')
 ```
 
 关键字面量按字段类型和方言转义（复用现有 `literalSql` 一类实现）；日期/数字只接受合法类型值；
-枚举值只接受声明选项（或 options 查询的结果）。**请求体里不存在任何 SQL 片段。**
+静态枚举只接受声明选项；动态枚举的候选由 options SQL 按权限实时查询，用户值仍只作为类型化字面量进入 SQL。
+**请求体里不存在任何 SQL 片段。**
 
 `{{b:time}}` 是 P2 的粒度切换：`buckets.day/week/month` 是 Agent 保存的三段**白名单表达式**，
 用户只能在其中选，服务端不接收任意表达式。MVP 先用固定的 `{{b:time}}` 表达式（如 `DATE_TRUNC('day', o.paid_at)`），
@@ -648,7 +648,7 @@ SQL 里可能带着当时的权限改写结果。因此**不能直接把已执�
 - `POST /api/dashboards/cards/[chartId]/data`：传入筛选值，返回列、行、警告、数据时间、
   **口径检查结果**（`ok/changed/disabled/deprecated/deleted` 及 old/new 版本）。
   筛选值校验在服务端；不走 GET 是为了避免把大参数/中文塞进 URL，也便于统一审计。
-- `GET /api/dashboards/cards/[chartId]/options?filter=region`：动态枚举值（保留受治理执行）。
+- `GET /api/dashboards/cards/[chartId]/options?key=region`：动态枚举值（保留受治理执行，按查看者权限）。
 - `PATCH /api/dashboards/items`：固定/取消固定（仅所有者）。
 - `PATCH /api/dashboards/layout`：整份布局批量保存，带 `layout_rev`；冲突返回 409。
 - `PATCH /api/charts/[id]`：用户手动编辑（标题、图表编码、筛选器配置/默认值），带 `baseVersion`；
@@ -735,11 +735,11 @@ SQL 里可能带着当时的权限改写结果。因此**不能直接把已执�
 - 图表详情抽屉：SQL 模板、筛选器、口径引用与假设、图表编码、最近查询状态、版本历史与恢复。
 - 版本历史：保存每次语义修改的 `chart_versions`；详情抽屉可查看并恢复历史版本，恢复会按当前数据源/权限重新校验并生成新版本。
 - 图表删除：用户可在「我的图表」删除；软删除保留版本/口径/运行记录供审计，同时从看板移除固定项。
+- 动态枚举候选：筛选器的 `options` 可为静态数组或 `{sql, valueColumn}`；创建时按创建者权限校验，加载时按查看者权限实时查询，候选 SQL 不支持筛选占位符。
 - 校验：`scripts/test-dashboard.ts`（需 `ABI_TEST_DB_URL`）与 `scripts/test-chart-limiter.ts`；`typecheck` / `lint` / `build` 通过。
 
 尚未实现（后续项，不阻塞当前 MVP）：
 
-- 动态枚举候选：当前由 Agent 用 `execute_sql` 查 DISTINCT 后写入静态 `options`；尚无 `optionsSql` 的运行时解析。
 - 从问数结果做成图表。
 - 数值/文本筛选器、看板级条件筛选、时间粒度切换 `{{b:time}}`。
 - 自动刷新、共享看板、定时快照（按设计不在本轮范围）。

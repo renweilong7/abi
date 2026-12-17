@@ -10,6 +10,7 @@ import { createClient } from "@libsql/client";
 import { rmSync } from "node:fs";
 import { setupTestSchema, cleanupTestSchema } from "./test-db";
 import { compileChartQuery, resolveDateRange, validateFilterPlaceholders } from "../src/server/dashboard/compile";
+import type { ChartQuery } from "../src/types/dashboard";
 
 const schema = await setupTestSchema("dashboard");
 const sqliteFile = `/tmp/abi-dashboard-test-${process.pid}.db`;
@@ -134,6 +135,7 @@ try {
     listChartVersionsForUser,
     restoreChartVersionForUser,
     deleteChartForUser,
+    getChartFilterOptionsForUser,
   } = await import("../src/server/dashboard/service");
   const { checkDefinitionRefs } = await import("../src/server/dashboard/definition-refs");
   const { ChartError } = await import("../src/server/dashboard/errors");
@@ -347,6 +349,35 @@ try {
   assert.equal(Number(deletedRow.rows[0]?.deleted_at) > 0, true);
   const keptVersions = await client.execute({ sql: "SELECT count(*) AS c FROM chart_versions WHERE chart_id = ?", args: [created.chartId] });
   assert.equal(Number(keptVersions.rows[0]?.c) >= 3, true);
+
+  /* ---------------------------------------------------------------- 动态筛选候选 */
+  console.log("[看板] 动态枚举候选");
+  const dynamicQuery: ChartQuery = {
+    sqlTemplate: query.sqlTemplate,
+    filters: query.filters.map((f) =>
+      f.key === "region" && f.kind === "enum"
+        ? { ...f, options: { sql: "SELECT DISTINCT region FROM orders ORDER BY 1", valueColumn: "region" } }
+        : f,
+    ),
+  };
+  const dynamicChart = await createChartForUser({
+    user,
+    actorType: "agent",
+    source: "agent",
+    input: {
+      title: "动态候选版本",
+      datasourceId: dsId,
+      query: dynamicQuery,
+      chart: { type: "bar", x: { field: "day", kind: "category" }, series: [{ field: "gmv" }] },
+    },
+  });
+  const filterOptions = await getChartFilterOptionsForUser({
+    user,
+    chartId: dynamicChart.chartId,
+    key: "region",
+  });
+  assert.deepEqual([...filterOptions.values].sort(), ["east", "west"]);
+  assert.equal(filterOptions.truncated, undefined);
 
   console.log(`[看板] 全部通过（schema=${schema}）`);
 } finally {

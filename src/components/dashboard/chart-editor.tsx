@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Plus, Save, Trash2, X } from "lucide-react";
 import { MultiSelect } from "@/components/ui/select";
 import { api } from "@/components/ui/toast";
@@ -11,6 +11,7 @@ import type {
   FilterDef,
   FilterValue,
 } from "@/types/dashboard";
+import { isDynamicFilterOptions } from "@/types/dashboard";
 
 const TYPE_LABEL: Record<ChartSpec["type"], string> = {
   line: "折线图",
@@ -96,6 +97,9 @@ export function ChartEditor({
   const [filters, setFilters] = useState<FilterDef[]>(() => normalizeFilters(chart));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [dynamicOptions, setDynamicOptions] = useState<Record<string, string[]>>({});
+  const [optionsLoading, setOptionsLoading] = useState(false);
+  const [optionsError, setOptionsError] = useState<string | null>(null);
 
   const columnLabels = useMemo(
     () => new Map((chart.chart.columns ?? []).map((c) => [c.field, c.label])),
@@ -123,6 +127,44 @@ export function ChartEditor({
     const types = new Map(chart.columns.map((c) => [c.name, c.type]));
     return fieldOptions.filter((f) => /INT|NUM|DEC|FLOAT|DOUBLE|REAL|MONEY/i.test(types.get(f) ?? ""));
   }, [chart.columns, fieldOptions]);
+
+  // 动态候选用于默认值下拉；编辑的是图表定义本身，候选查询按当前查看者权限执行
+  useEffect(() => {
+    const dynamicFilters = chart.query.filters.filter(
+      (f) => f.kind === "enum" && isDynamicFilterOptions(f.options),
+    );
+    if (dynamicFilters.length === 0) return;
+    const ctrl = new AbortController();
+    setOptionsLoading(true);
+    setOptionsError(null);
+    Promise.allSettled(
+      dynamicFilters.map(async (f) => {
+        if (f.kind !== "enum" || !isDynamicFilterOptions(f.options)) return [f.key, [] as string[]] as const;
+        const res = await fetch(
+          `/api/dashboards/cards/${encodeURIComponent(chart.id)}/options?key=${encodeURIComponent(f.key)}`,
+          { signal: ctrl.signal },
+        );
+        const body = (await res.json().catch(() => ({}))) as { values?: unknown; error?: string };
+        if (!res.ok) throw new Error(body.error || `加载选项失败（${res.status}）`);
+        return [f.key, Array.isArray(body.values) ? body.values.map(String) : []] as const;
+      }),
+    )
+      .then((results) => {
+        if (ctrl.signal.aborted) return;
+        const next: Record<string, string[]> = {};
+        let firstError: string | null = null;
+        for (const r of results) {
+          if (r.status === "fulfilled") next[r.value[0]] = r.value[1];
+          else if (!firstError) firstError = (r.reason as Error)?.message ?? "加载选项失败";
+        }
+        setDynamicOptions((prev) => ({ ...prev, ...next }));
+        if (firstError) setOptionsError(firstError);
+      })
+      .finally(() => {
+        if (!ctrl.signal.aborted) setOptionsLoading(false);
+      });
+    return () => ctrl.abort();
+  }, [chart.id, chart.version, chart.query.filters]);
 
   const switchType = (next: ChartSpec["type"]) => {
     setType(next);
@@ -446,6 +488,7 @@ export function ChartEditor({
               <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
                 只能修改已声明的筛选器：显示/隐藏、名称、默认值和枚举运算符。新增筛选字段、改表达式需要让 Agent 修改 SQL。
               </p>
+              {optionsError && <p className="mt-1 text-[11px] text-red-600">{optionsError}</p>}
             </div>
             {filters.length === 0 && <p className="text-[12px] text-slate-400">这张图表没有声明筛选器。</p>}
             <div className="space-y-3">
@@ -496,8 +539,19 @@ export function ChartEditor({
                       <MultiSelect
                         value={asList(f.defaultValue)}
                         onChange={(next) => updateFilter(f.key, { defaultValue: next })}
-                        options={f.options.map((v) => ({ value: v, label: v }))}
-                        placeholder="全部"
+                        options={
+                          isDynamicFilterOptions(f.options)
+                            ? (dynamicOptions[f.key] ?? []).map((v) => ({ value: v, label: v }))
+                            : f.options.map((v) => ({ value: v, label: v }))
+                        }
+                        placeholder={
+                          isDynamicFilterOptions(f.options) && !(f.key in dynamicOptions)
+                            ? optionsLoading
+                              ? "加载候选中…"
+                              : "候选加载失败"
+                            : "全部"
+                        }
+                        disabled={isDynamicFilterOptions(f.options) && !(f.key in dynamicOptions)}
                         searchable
                       />
                     </div>

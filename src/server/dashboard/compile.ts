@@ -124,7 +124,8 @@ function enumValues(raw: FilterValue | undefined, filter: Extract<FilterDef, { k
   if (raw == null) return [];
   const arr = Array.isArray(raw) ? raw : typeof raw === "string" ? [raw] : [];
   const clean = [...new Set(arr.map((v) => String(v)).filter((v) => v.length > 0))];
-  if (filter.options && filter.options.length > 0) {
+  // 静态候选做白名单校验；动态候选由 options SQL 实时产生，值只作为类型化字面量进入 SQL
+  if (Array.isArray(filter.options) && filter.options.length > 0) {
     const allowed = new Set(filter.options);
     const bad = clean.find((v) => !allowed.has(v));
     if (bad !== undefined) {

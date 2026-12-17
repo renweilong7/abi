@@ -42,7 +42,7 @@ const errorCodeMap: Record<string, ChartError["code"]> = {
   internal: "execution_failed",
 };
 
-function toChartError(e: unknown): ChartError {
+export function toChartError(e: unknown): ChartError {
   if (e instanceof ChartError) return e;
   if (e instanceof ToolError) {
     return new ChartError(e.message, errorCodeMap[e.code] ?? "execution_failed", e.suggestions);
@@ -278,4 +278,65 @@ export async function executeChart(params: {
       resolvedDates: compiled.resolvedDates,
     },
   };
+}
+
+
+export type ChartOptionsResult = { values: string[]; truncated: boolean };
+
+/**
+ * 动态枚举候选：一条只读 SQL，按查看者权限执行，返回去重后的字符串候选。
+ * 不支持筛选占位符（候选查询不依赖图表当前筛选值，避免递归与注入面）。
+ */
+export async function runChartOptionsQuery(params: {
+  user: SessionUser;
+  datasourceId: string;
+  sql: string;
+  valueColumn: string;
+  ctx?: ToolContext;
+}): Promise<ChartOptionsResult> {
+  if (params.sql.includes("{{") || params.sql.includes("}}")) {
+    throw new ChartError("筛选候选查询不支持 {{...}} 占位符", "invalid_definition", [
+      "候选查询应是一条独立的 SELECT DISTINCT ...",
+    ]);
+  }
+  const ctx = params.ctx ?? (await buildToolContext(params.user, { origin: "dashboard", enableAudit: false }));
+  let out;
+  try {
+    out = await executeSql(
+      {
+        datasourceId: params.datasourceId,
+        sql: params.sql,
+        maxRows: 500,
+        previewRows: 0,
+        purpose: "preview",
+        label: "dashboard-options",
+      },
+      ctx,
+      { chart: true },
+    );
+  } catch (e) {
+    throw toChartError(e);
+  }
+  if (out.status !== "success") {
+    throw new ChartError(out.error?.message ?? "读取筛选候选失败", "execution_failed", out.error?.hints ?? []);
+  }
+  if (!out.columns?.some((c) => c.name === params.valueColumn)) {
+    throw new ChartError(`筛选候选查询结果缺少列 ${params.valueColumn}`, "invalid_definition", [
+      "options.valueColumn 必须是候选 SQL 返回的列名",
+    ]);
+  }
+  if ((out.maskedColumns ?? []).includes(params.valueColumn)) {
+    throw new ChartError("筛选候选值字段对你已脱敏，无法生成下拉选项", "forbidden");
+  }
+  const values: string[] = [];
+  const seen = new Set<string>();
+  for (const row of out.rows ?? []) {
+    const v = row[params.valueColumn];
+    if (v == null) continue;
+    const s = String(v);
+    if (seen.has(s)) continue;
+    seen.add(s);
+    values.push(s);
+  }
+  return { values, truncated: out.isComplete === false };
 }

@@ -41,6 +41,19 @@ export const dateFilterSchema = z
   })
   .strict();
 
+export const dynamicFilterOptionsSchema = z
+  .object({
+    sql: z.string().min(1).max(20000).describe("单条只读查询，返回候选值；例如 SELECT DISTINCT region FROM orders ORDER BY 1"),
+    valueColumn: z.string().min(1).max(120).describe("结果中作为候选值的列名"),
+  })
+  .strict();
+
+export const enumOptionsSchema = z
+  .union([z.array(z.string().max(200)).min(1).max(500), dynamicFilterOptionsSchema])
+  .describe(
+    "候选值：静态字符串数组，或 {sql, valueColumn} 动态查询（按当前查看者权限实时执行；不支持 {{f:key}} 占位符）",
+  );
+
 export const enumFilterSchema = z
   .object({
     key: filterKey,
@@ -48,7 +61,7 @@ export const enumFilterSchema = z
     kind: z.literal("enum"),
     expression: z.string().min(1).max(500).describe("被筛选的 SQL 维度表达式，如 o.region"),
     operator: z.enum(["eq", "in"]).optional().describe("in（默认，多选）或 eq（单选）"),
-    options: z.array(z.string().max(200)).min(1).max(200).describe("候选取值：必须是真实存在的值，可先用 execute_sql 查 DISTINCT"),
+    options: enumOptionsSchema,
     required: z.boolean().optional(),
     active: z.boolean().optional(),
     defaultValue: enumValueSchema.optional().describe("默认值；空串/空数组表示全部"),

@@ -14,6 +14,7 @@ import type {
   FilterDef,
   FilterValue,
 } from "@/types/dashboard";
+import { isDynamicFilterOptions } from "@/types/dashboard";
 
 type EnumFilter = Extract<FilterDef, { kind: "enum" }>;
 
@@ -75,6 +76,9 @@ export function ChartCard({
   const [filterOpen, setFilterOpen] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [enumValues, setEnumValues] = useState<Record<string, string[]>>(() => defaultsOf(chart));
+  const [dynamicOptions, setDynamicOptions] = useState<Record<string, string[]>>({});
+  const [optionsLoading, setOptionsLoading] = useState(false);
+  const [optionsError, setOptionsError] = useState<string | null>(null);
 
   const enumFilters = useMemo(
     () => chart.query.filters.filter(isEnumFilter).filter((f) => f.active !== false),
@@ -89,8 +93,47 @@ export function ChartCard({
   useEffect(() => {
     setEnumValues(defaultsOf(chart));
     setFilterOpen(false);
+    setDynamicOptions({});
+    setOptionsError(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chart.id, chart.version]);
+
+  // 动态候选：只有打开筛选浮层时才查；查询按当前查看者权限执行
+  useEffect(() => {
+    if (!filterOpen) return;
+    const dynamicFilters = enumFilters.filter((f) => isDynamicFilterOptions(f.options));
+    if (dynamicFilters.length === 0) return;
+    const ctrl = new AbortController();
+    setOptionsLoading(true);
+    setOptionsError(null);
+    Promise.allSettled(
+      dynamicFilters.map(async (f) => {
+        if (!isDynamicFilterOptions(f.options)) return [f.key, [] as string[]] as const;
+        const res = await fetch(
+          `/api/dashboards/cards/${encodeURIComponent(chart.id)}/options?key=${encodeURIComponent(f.key)}`,
+          { signal: ctrl.signal },
+        );
+        const body = (await res.json().catch(() => ({}))) as { values?: unknown; error?: string };
+        if (!res.ok) throw new Error(body.error || `加载选项失败（${res.status}）`);
+        return [f.key, Array.isArray(body.values) ? body.values.map(String) : []] as const;
+      }),
+    )
+      .then((results) => {
+        if (ctrl.signal.aborted) return;
+        const next: Record<string, string[]> = {};
+        let firstError: string | null = null;
+        for (const r of results) {
+          if (r.status === "fulfilled") next[r.value[0]] = r.value[1];
+          else if (!firstError) firstError = (r.reason as Error)?.message ?? "加载选项失败";
+        }
+        setDynamicOptions((prev) => ({ ...prev, ...next }));
+        if (firstError) setOptionsError(firstError);
+      })
+      .finally(() => {
+        if (!ctrl.signal.aborted) setOptionsLoading(false);
+      });
+    return () => ctrl.abort();
+  }, [filterOpen, chart.id, chart.version, enumFilters]);
 
   const filters = useMemo(() => {
     const out: Record<string, FilterValue> = {};
@@ -236,19 +279,28 @@ export function ChartCard({
         <div className="absolute right-3 top-12 z-30 w-[280px] rounded-xl border border-slate-200 bg-white p-3 shadow-pop animate-fade-in">
           <p className="mb-2 text-[12px] font-medium text-slate-700">条件筛选</p>
           <div className="space-y-2.5">
-            {enumFilters.map((f) => (
-              <div key={f.key}>
-                <label className="label">{f.label}</label>
-                <MultiSelect
-                  value={enumValues[f.key] ?? []}
-                  onChange={(next) => setEnumValues((prev) => ({ ...prev, [f.key]: next }))}
-                  options={(f.options ?? []).map((v) => ({ value: v, label: v }))}
-                  placeholder="全部"
-                  ariaLabel={f.label}
-                />
-              </div>
-            ))}
+            {enumFilters.map((f) => {
+              const dynamic = isDynamicFilterOptions(f.options);
+              const options: string[] = isDynamicFilterOptions(f.options)
+                ? dynamicOptions[f.key] ?? []
+                : f.options;
+              const loadingThis = dynamic && !(f.key in dynamicOptions) && optionsLoading;
+              return (
+                <div key={f.key}>
+                  <label className="label">{f.label}</label>
+                  <MultiSelect
+                    value={enumValues[f.key] ?? []}
+                    onChange={(next) => setEnumValues((prev) => ({ ...prev, [f.key]: next }))}
+                    options={options.map((v) => ({ value: v, label: v }))}
+                    placeholder={loadingThis ? "加载候选中…" : "全部"}
+                    disabled={dynamic && !(f.key in dynamicOptions)}
+                    ariaLabel={f.label}
+                  />
+                </div>
+              );
+            })}
           </div>
+          {optionsError && <p className="mt-2 text-[11px] text-red-600">{optionsError}</p>}
           <p className="mt-2 text-[11px] text-slate-400">留空表示不筛选</p>
         </div>
       )}

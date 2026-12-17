@@ -5,6 +5,7 @@ import { createPortal } from "react-dom";
 import { RotateCcw, X } from "lucide-react";
 import { api } from "@/components/ui/toast";
 import type { ChartDataResponse, ChartVersionSummary, DashboardChart } from "@/types/dashboard";
+import { isDynamicFilterOptions } from "@/types/dashboard";
 
 function timeText(ts?: number): string {
   if (!ts) return "—";
@@ -167,6 +168,11 @@ export function ChartDetails({
                     </p>
                     <p className="mt-0.5 font-mono text-[11px] text-slate-500">{f.expression}</p>
                     <p className="mt-0.5 text-[11px] text-slate-400">默认值：{defaultText(f.defaultValue)}</p>
+                    {f.kind === "enum" && isDynamicFilterOptions(f.options) && (
+                      <p className="mt-0.5 break-words font-mono text-[10.5px] text-slate-400">
+                        候选 SQL：{f.options.sql}
+                      </p>
+                    )}
                   </li>
                 ))}
               </ul>

@@ -27,12 +27,14 @@ import type {
   ChartVersionSummary,
   DashboardPayload,
   DefinitionRef,
+  FilterOptionsResponse,
   FilterValue,
 } from "@/types/dashboard";
+import { isDynamicFilterOptions } from "@/types/dashboard";
 import { chartDefinitionInputSchema, chartQuerySchema, chartSpecSchema, filterDefSchema, chartEditInputSchema, layoutSaveSchema, type LayoutSaveInput, type ChartDefinitionInput, type ChartEditInput } from "./spec";
 import { ChartError } from "./errors";
 import { buildDefinitionRefs, checkDefinitionRefs } from "./definition-refs";
-import { executeChart } from "./execute";
+import { executeChart, runChartOptionsQuery } from "./execute";
 import { compileChartQuery } from "./compile";
 import { cachedChartData } from "./cache";
 import { acquireChartSlot } from "./limiter";
@@ -265,12 +267,26 @@ async function validateDefinition(params: {
   query: ChartQuery;
   chart: ChartSpec;
 }) {
-  return executeChart({
+  const ctx = await buildToolContext(params.user, { origin: "dashboard", enableAudit: false });
+  const result = await executeChart({
     user: params.user,
     chart: { id: "draft", datasourceId: params.datasourceId, query: params.query, chart: params.chart, version: 0 },
     timeZone: "UTC",
     log: false,
+    ctx,
   });
+  // 动态枚举候选也要真实跑一次（按创建者权限），避免保存一个一到下拉就报错的筛选器
+  for (const f of params.query.filters) {
+    if (f.kind !== "enum" || !isDynamicFilterOptions(f.options)) continue;
+    await runChartOptionsQuery({
+      user: params.user,
+      datasourceId: params.datasourceId,
+      sql: f.options.sql,
+      valueColumn: f.options.valueColumn,
+      ctx,
+    });
+  }
+  return result;
 }
 
 export async function createChartForUser(params: ChartWriteInput) {
@@ -873,4 +889,35 @@ export async function deleteChartForUser(params: { user: SessionUser; chartId: s
     detail: JSON.stringify({ title: row.title, removedFromDashboards: removedFrom }),
   }).catch(() => undefined);
   return getDashboardPayload(params.user);
+}
+
+
+/** 读取某个枚举筛选器的候选值（静态直接返回；动态按查看者权限执行 options SQL） */
+export async function getChartFilterOptionsForUser(params: {
+  user: SessionUser;
+  chartId: string;
+  key: string;
+}): Promise<FilterOptionsResponse> {
+  const row = await getChartForUser(params.user.id, params.chartId);
+  const query = parseQuery(row.queryJson);
+  const filter = query.filters.find((f) => f.key === params.key);
+  if (!filter) throw new ChartError("筛选器不存在", "not_found");
+  if (filter.kind !== "enum") throw new ChartError("该筛选器不是枚举筛选器", "invalid_filter");
+  if (!isDynamicFilterOptions(filter.options)) {
+    return { key: params.key, values: filter.options };
+  }
+  const ctx = await buildToolContext(params.user, { origin: "dashboard", enableAudit: false });
+  const release = await acquireChartSlot({ userId: params.user.id, datasourceId: row.datasourceId });
+  try {
+    const result = await runChartOptionsQuery({
+      user: params.user,
+      datasourceId: row.datasourceId,
+      sql: filter.options.sql,
+      valueColumn: filter.options.valueColumn,
+      ctx,
+    });
+    return { key: params.key, values: result.values, ...(result.truncated ? { truncated: true } : {}) };
+  } finally {
+    release();
+  }
 }
