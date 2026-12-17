@@ -4,7 +4,7 @@
  * 图表定义的执行与安全在 execute.ts / execute_sql.ts；这里只做持久化与所有权校验。
  */
 import { createHash } from "node:crypto";
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, ne, sql } from "drizzle-orm";
 import { db } from "@/server/db";
 import {
   chartDefinitionRefs,
@@ -32,6 +32,7 @@ import type {
   TimeGrain,
 } from "@/types/dashboard";
 import { isDynamicFilterOptions } from "@/types/dashboard";
+import { dashboardBindingInfo } from "@/lib/dashboard-filter-bindings";
 import { chartDefinitionInputSchema, chartQuerySchema, chartSpecSchema, filterDefSchema, chartEditInputSchema, layoutSaveSchema, type LayoutSaveInput, type ChartDefinitionInput, type ChartEditInput } from "./spec";
 import { ChartError } from "./errors";
 import { buildDefinitionRefs, checkDefinitionRefs } from "./definition-refs";
@@ -301,6 +302,62 @@ async function validateDefinition(params: {
   return result;
 }
 
+/**
+ * 看板级筛选绑定校验：同一 dashboardKey 的 kind/operator/静态 options 必须跨图表一致。
+ * 只做显式绑定的检查；不按同名自动合并。
+ */
+async function validateDashboardBindings(params: { userId: string; query: ChartQuery; chartId?: string }): Promise<void> {
+  const incoming = new Map<string, { signature: string; label: string }>();
+  for (const f of params.query.filters) {
+    if (!f.dashboardKey) continue;
+    if (f.kind === "enum" && isDynamicFilterOptions(f.options)) {
+      throw new ChartError(`看板级筛选「${f.label}」暂不支持动态候选`, "invalid_definition", [
+        "改为静态 options，或去掉该筛选器的 dashboardKey",
+      ]);
+    }
+    const info = dashboardBindingInfo(f);
+    if (!info) throw new ChartError(`筛选「${f.label}」不能绑定到看板级`, "invalid_definition");
+    const prev = incoming.get(info.key);
+    if (prev && prev.signature !== info.signature) {
+      throw new ChartError(`同一张图里的看板筛选分组「${info.key}」定义不一致`, "invalid_definition");
+    }
+    if (!prev) incoming.set(info.key, { signature: info.signature, label: f.label });
+  }
+  if (incoming.size === 0) return;
+
+  const rows = await db
+    .select({ id: charts.id, title: charts.title, queryJson: charts.queryJson })
+    .from(charts)
+    .where(
+      and(
+        eq(charts.userId, params.userId),
+        eq(charts.deletedAt, 0),
+        ...(params.chartId ? [ne(charts.id, params.chartId)] : []),
+      ),
+    );
+  for (const row of rows) {
+    let query: ChartQuery;
+    try {
+      query = parseQuery(row.queryJson);
+    } catch {
+      continue;
+    }
+    for (const f of query.filters) {
+      if (!f.dashboardKey) continue;
+      const info = dashboardBindingInfo(f);
+      if (!info) continue;
+      const ours = incoming.get(info.key);
+      if (!ours) continue;
+      if (ours.signature !== info.signature) {
+        throw new ChartError(
+          `看板级筛选「${ours.label}」与图表「${row.title}」的绑定不一致；同组筛选必须使用相同类型、运算符和选项`,
+          "invalid_definition",
+        );
+      }
+    }
+  }
+}
+
 export async function createChartForUser(params: ChartWriteInput) {
   const input = chartDefinitionInputSchema.parse(params.input);
   assertPhysicalDatasource(input.datasourceId);
@@ -314,6 +371,7 @@ export async function createChartForUser(params: ChartWriteInput) {
     ...(refs.length ? { definitionRefs: refs } : {}),
   };
 
+  await validateDashboardBindings({ userId: params.user.id, query: input.query });
   const result = await validateDefinition({
     user: params.user,
     datasourceId: input.datasourceId,
@@ -390,6 +448,7 @@ export async function updateChartForUser(params: ChartWriteInput & { chartId: st
     ...(refs.length ? { definitionRefs: refs } : {}),
   };
 
+  await validateDashboardBindings({ userId: params.user.id, query: input.query, chartId: params.chartId });
   const result = await validateDefinition({
     user: params.user,
     datasourceId: input.datasourceId,
@@ -687,6 +746,10 @@ export async function editChartForUser(params: {
       if (item.label !== undefined) merged.label = item.label;
       if (item.active !== undefined) merged.active = item.active;
       if (item.operator !== undefined) merged.operator = item.operator;
+      if (item.dashboardKey !== undefined) {
+        if (item.dashboardKey === null) delete merged.dashboardKey;
+        else merged.dashboardKey = item.dashboardKey;
+      }
       if (item.defaultValue !== undefined) {
         if (item.defaultValue === null) delete merged.defaultValue;
         else merged.defaultValue = item.defaultValue;

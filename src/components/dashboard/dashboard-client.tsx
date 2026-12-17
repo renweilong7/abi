@@ -14,13 +14,15 @@ import type { Layout } from "react-grid-layout";
 import { PageHeader } from "@/components/ui/primitives";
 import { api, useToast } from "@/components/ui/toast";
 import { cn } from "@/components/ui/cn";
-import type { DashboardPayload, DatePreset, DateRangeValue } from "@/types/dashboard";
+import type { DashboardPayload, DatePreset, DateRangeValue, FilterValue } from "@/types/dashboard";
 import { DATE_PRESETS } from "@/types/dashboard";
 import { chartBuildPromptFromSeed, takeChartBuildSeed } from "@/lib/chart-build-seed";
 import { DashboardGrid, buildLayoutItems, type GridLayoutItem } from "./dashboard-grid";
 import { ChartLibrary } from "./chart-library";
 import { ChartBuilder } from "./chart-builder";
 import { ChartEditor } from "./chart-editor";
+import { DashboardFilterBar } from "./dashboard-filter-bar";
+import { deriveDashboardFilterGroups } from "@/lib/dashboard-filter-bindings";
 
 const PRESET_LABEL: Record<DatePreset, string> = {
   today: "今天",
@@ -109,6 +111,8 @@ function DateRangeControl({
   );
 }
 
+type DashboardFilterState = Record<string, { signature: string; value: FilterValue }>;
+
 export function DashboardClient({
   initialPayload,
   canCreate,
@@ -129,6 +133,10 @@ export function DashboardClient({
   const [editorChartId, setEditorChartId] = useState<string | null>(null);
   const [savingLayout, setSavingLayout] = useState(false);
   const [layout, setLayout] = useState<GridLayoutItem[]>(() => buildLayoutItems(initialPayload.items, initialPayload.charts));
+  const [dashboardFilterState, setDashboardFilterState] = useState<DashboardFilterState>(() => {
+    const groups = deriveDashboardFilterGroups(initialPayload.charts, initialPayload.items);
+    return Object.fromEntries(groups.map((g) => [g.key, { signature: g.signature, value: g.defaultValue }]));
+  });
   const knownIds = useRef(new Set(initialPayload.charts.map((c) => c.id)));
   const seedChecked = useRef(false);
 
@@ -149,6 +157,31 @@ export function DashboardClient({
   useEffect(() => {
     setLayout(buildLayoutItems(payload.items, payload.charts));
   }, [payload]);
+
+  const dashboardFilterGroups = useMemo(
+    () => deriveDashboardFilterGroups(payload.charts, payload.items),
+    [payload.charts, payload.items],
+  );
+  const dashboardValues = useMemo(() => {
+    const out: Record<string, FilterValue> = {};
+    for (const g of dashboardFilterGroups) {
+      const cur = dashboardFilterState[g.key];
+      out[g.key] = cur && cur.signature === g.signature ? cur.value : g.defaultValue;
+    }
+    return out;
+  }, [dashboardFilterGroups, dashboardFilterState]);
+
+  // 分组变化（新固定/取消固定、改动绑定）时补齐/清掉状态；用户已选的值保持不变
+  useEffect(() => {
+    setDashboardFilterState((prev) => {
+      const out: DashboardFilterState = {};
+      for (const g of dashboardFilterGroups) {
+        const cur = prev[g.key];
+        out[g.key] = cur && cur.signature === g.signature ? cur : { signature: g.signature, value: g.defaultValue };
+      }
+      return out;
+    });
+  }, [dashboardFilterGroups]);
 
   // 从chat的「做成图表」跳转过来：读取一次 seed，打开 chart 建图工作区
   useEffect(() => {
@@ -262,6 +295,9 @@ export function DashboardClient({
     setBuilderTargetId(chartId);
     setBuilderOpen(true);
   }, []);
+  const changeDashboardFilter = useCallback((key: string, signature: string, value: FilterValue) => {
+    setDashboardFilterState((prev) => ({ ...prev, [key]: { signature, value } }));
+  }, []);
   const handleRestored = useCallback(() => {
     toast.push({ kind: "success", title: "已恢复历史版本" });
     void refreshDashboard().catch((e) => {
@@ -311,6 +347,8 @@ export function DashboardClient({
           <span className="ml-auto text-[11px] text-slate-400">对声明了时间字段的图表生效</span>
         </div>
       )}
+
+      <DashboardFilterBar groups={dashboardFilterGroups} values={dashboardValues} onChange={changeDashboardFilter} />
 
       {editing && (
         <div className="mb-4 rounded-lg border border-brand-200 bg-brand-50 px-3 py-2 text-[12px] text-brand-900">
@@ -370,6 +408,7 @@ export function DashboardClient({
           onEdit={openEditor}
           onAiEdit={canCreate ? openBuilderForChart : undefined}
           onRestored={handleRestored}
+          dashboardValues={dashboardValues}
         />
       )}
 

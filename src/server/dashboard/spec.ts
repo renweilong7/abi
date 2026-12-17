@@ -22,12 +22,19 @@ export const dateRangeValueSchema = z
 const enumValueSchema = z.union([z.string().max(200), z.array(z.string().max(200)).max(200)]);
 const finiteNumber = z.number().refine((n) => Number.isFinite(n), { message: "必须是有限数字" });
 const numberValueSchema = z.union([finiteNumber, z.array(finiteNumber)]).describe("单个数值，或 between 时的 [最小, 最大]");
-const filterValueSchema = z.union([dateRangeValueSchema, enumValueSchema, finiteNumber, z.array(finiteNumber)]);
+const filterValueSchema = z.union([dateRangeValueSchema, enumValueSchema, finiteNumber, z.array(finiteNumber), z.null()]);
 
 const filterKey = z
   .string()
   .regex(/^[A-Za-z][A-Za-z0-9_]{0,39}$/, "筛选 key 需以字母开头，仅含字母、数字、下划线")
   .describe("筛选器 key：SQL 模板里对应 {{f:key}}，每个 key 只能出现一次");
+
+const dashboardKey = z
+  .string()
+  .regex(/^[A-Za-z][A-Za-z0-9_]{0,39}$/, "看板筛选分组 key 需以字母开头，仅含字母、数字、下划线")
+  .describe(
+    "可选：显式绑定到看板级筛选分组。同 key 的已固定图表共享顶部筛选值；同组必须同 kind/operator（枚举还须同静态 options），日期筛选不支持",
+  );
 
 export const dateFilterSchema = z
   .object({
@@ -66,6 +73,7 @@ export const enumFilterSchema = z
     options: enumOptionsSchema,
     required: z.boolean().optional(),
     active: z.boolean().optional(),
+    dashboardKey: dashboardKey.optional(),
     defaultValue: enumValueSchema.optional().describe("默认值；空串/空数组表示全部"),
   })
   .strict();
@@ -79,6 +87,7 @@ export const numberFilterSchema = z
     operator: z.enum(["eq", "gt", "gte", "lt", "lte", "between"]).optional().describe("比较运算符；缺省 eq，between 需要 [最小, 最大]"),
     required: z.boolean().optional(),
     active: z.boolean().optional(),
+    dashboardKey: dashboardKey.optional(),
     defaultValue: numberValueSchema.optional(),
   })
   .strict()
@@ -102,6 +111,7 @@ export const textFilterSchema = z
     operator: z.enum(["contains", "eq"]).optional().describe("contains（默认，LIKE 包含）或 eq（等于）"),
     required: z.boolean().optional(),
     active: z.boolean().optional(),
+    dashboardKey: dashboardKey.optional(),
     defaultValue: z.string().max(1000).optional().describe("默认文本值；空串表示不筛选"),
   })
   .strict();
@@ -230,6 +240,8 @@ export const filterConfigPatchSchema = z
     active: z.boolean().optional(),
     /** null = 清除默认值 */
     defaultValue: filterValueSchema.nullable().optional(),
+    /** null = 解除看板级绑定 */
+    dashboardKey: dashboardKey.nullable().optional(),
     operator: z
       .enum(["eq", "in", "gt", "gte", "lt", "lte", "between", "contains"])
       .optional(),

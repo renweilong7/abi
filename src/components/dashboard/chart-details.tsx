@@ -188,6 +188,9 @@ export function ChartDetails({
                       </span>
                     </p>
                     <p className="mt-0.5 font-mono text-[11px] text-slate-500">{f.expression}</p>
+                    {f.dashboardKey && (
+                      <p className="mt-0.5 text-[11px] text-brand-700">看板筛选分组：{f.dashboardKey}</p>
+                    )}
                     <p className="mt-0.5 text-[11px] text-slate-400">默认值：{defaultText(f.defaultValue)}</p>
                     {f.kind === "enum" && isDynamicFilterOptions(f.options) && (
                       <p className="mt-0.5 break-words font-mono text-[10.5px] text-slate-400">

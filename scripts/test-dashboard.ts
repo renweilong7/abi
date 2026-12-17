@@ -11,6 +11,7 @@ import { rmSync } from "node:fs";
 import { setupTestSchema, cleanupTestSchema } from "./test-db";
 import { compileChartQuery, resolveDateRange, validateFilterPlaceholders } from "../src/server/dashboard/compile";
 import type { ChartQuery } from "../src/types/dashboard";
+import { deriveDashboardFilterGroups } from "../src/lib/dashboard-filter-bindings";
 
 const schema = await setupTestSchema("dashboard");
 const sqliteFile = `/tmp/abi-dashboard-test-${process.pid}.db`;
@@ -203,6 +204,11 @@ try {
   } = await import("../src/server/dashboard/service");
   const { checkDefinitionRefs } = await import("../src/server/dashboard/definition-refs");
   const { ChartError } = await import("../src/server/dashboard/errors");
+  const { chartDataRequestSchema } = await import("../src/server/dashboard/spec");
+  assert.equal(
+    chartDataRequestSchema.safeParse({ filters: { amount: null, region: [], region_text: "" } }).success,
+    true,
+  );
 
   /* ---------------------------------------------------------------- 建图 */
   console.log("[看板] 建图校验 + 保存");
@@ -551,6 +557,15 @@ try {
   assert.equal(clearedAmount?.kind, "number");
   if (clearedAmount?.kind === "number") assert.equal(clearedAmount.defaultValue, undefined);
 
+  // 显式空值必须覆盖筛选器默认值（卡片清空筛选后不能再回落到默认值）
+  const clearedRuntime = await executeChartForUser({
+    user,
+    chartId: numericChart.chartId,
+    filters: { amount: null, region_text: "" },
+    timeZone: "UTC",
+  });
+  assert.equal(clearedRuntime.rows.length, 2);
+
   /* ---------------------------------------------------------------- 时间粒度 */
   console.log("[看板] 时间粒度切换");
   const bucketChart = await createChartForUser({
@@ -603,6 +618,126 @@ try {
       },
     }),
   );
+
+  /* ---------------------------------------------------------------- 看板级条件筛选 */
+  console.log("[看板] 看板级条件筛选");
+  const sharedQuery: ChartQuery = {
+    sqlTemplate: "SELECT o.region, COUNT(*) AS cnt FROM orders o WHERE {{f:region}} GROUP BY 1 ORDER BY 1",
+    filters: [
+      {
+        key: "region",
+        label: "大区",
+        kind: "enum",
+        expression: "o.region",
+        operator: "in",
+        options: ["east", "west"],
+        dashboardKey: "region_shared",
+      },
+    ],
+  };
+  const sharedA = await createChartForUser({
+    user,
+    actorType: "agent",
+    source: "agent",
+    input: {
+      title: "共享筛选 A",
+      datasourceId: dsId,
+      query: sharedQuery,
+      chart: { type: "bar", x: { field: "region", kind: "category" }, series: [{ field: "cnt" }] },
+    },
+  });
+  const sharedB = await createChartForUser({
+    user,
+    actorType: "agent",
+    source: "agent",
+    input: {
+      title: "共享筛选 B",
+      datasourceId: dsId,
+      query: sharedQuery,
+      chart: { type: "bar", x: { field: "region", kind: "category" }, series: [{ field: "cnt" }] },
+    },
+  });
+  const inconsistentQuery: ChartQuery = {
+    ...sharedQuery,
+    filters: [
+      {
+        key: "region",
+        label: "大区",
+        kind: "enum",
+        expression: "o.region",
+        operator: "in",
+        options: ["east"],
+        dashboardKey: "region_shared",
+      },
+    ],
+  };
+  await assert.rejects(
+    () =>
+      createChartForUser({
+        user,
+        actorType: "agent",
+        source: "agent",
+        input: {
+          title: "不一致绑定",
+          datasourceId: dsId,
+          query: inconsistentQuery,
+          chart: { type: "bar", x: { field: "region", kind: "category" }, series: [{ field: "cnt" }] },
+        },
+      }),
+    (e: unknown) => e instanceof ChartError && e.code === "invalid_definition",
+  );
+  const kindMismatchQuery: ChartQuery = {
+    sqlTemplate: "SELECT o.region, COUNT(*) AS cnt FROM orders o WHERE {{f:region}} GROUP BY 1 ORDER BY 1",
+    filters: [
+      {
+        key: "region",
+        label: "大区",
+        kind: "text",
+        expression: "o.region",
+        operator: "contains",
+        dashboardKey: "region_shared",
+      },
+    ],
+  };
+  await assert.rejects(
+    () =>
+      createChartForUser({
+        user,
+        actorType: "agent",
+        source: "agent",
+        input: {
+          title: "类型不一致绑定",
+          datasourceId: dsId,
+          query: kindMismatchQuery,
+          chart: { type: "bar", x: { field: "region", kind: "category" }, series: [{ field: "cnt" }] },
+        },
+      }),
+    (e: unknown) => e instanceof ChartError && e.code === "invalid_definition",
+  );
+  const pinnedShared = await pinChart(user.id, sharedA.chartId);
+  const pinnedBoth = await pinChart(user.id, sharedB.chartId);
+  const sharedGroups = deriveDashboardFilterGroups(pinnedBoth.charts, pinnedBoth.items);
+  const sharedGroup = sharedGroups.find((g) => g.key === "region_shared");
+  assert.equal(sharedGroup?.kind, "enum");
+  assert.equal(sharedGroup?.operator, "in");
+  assert.deepEqual(sharedGroup?.options, ["east", "west"]);
+  assert.equal(sharedGroup?.chartIds.length, 2);
+  assert.equal(pinnedShared.items.some((i) => i.chartId === sharedA.chartId), true);
+
+  // 手动解除绑定：只影响当前卡片，分组中的另一张图仍保留
+  const unbound = await editChartForUser({
+    user,
+    chartId: sharedA.chartId,
+    input: { baseVersion: sharedA.version, filters: [{ key: "region", dashboardKey: null }] },
+  });
+  assert.equal(unbound.changedDefinition, true);
+  const unboundDetail = await getChartDetailForUser(user.id, sharedA.chartId);
+  assert.equal(unboundDetail.query.filters.find((f) => f.key === "region")?.dashboardKey, undefined);
+  const afterUnbind = await getDashboardPayload(user);
+  const groupAfterUnbind = deriveDashboardFilterGroups(afterUnbind.charts, afterUnbind.items).find(
+    (g) => g.key === "region_shared",
+  );
+  assert.equal(groupAfterUnbind?.chartIds.length, 1);
 
   console.log(`[看板] 全部通过（schema=${schema}）`);
 } finally {

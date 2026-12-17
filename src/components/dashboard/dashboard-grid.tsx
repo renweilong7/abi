@@ -5,7 +5,7 @@ import GridLayout, { useContainerWidth, verticalCompactor, type Layout, type Lay
 import "react-grid-layout/css/styles.css";
 import "react-resizable/css/styles.css";
 import { ChartCard } from "./chart-card";
-import type { DashboardChart, DashboardItem, DateRangeValue } from "@/types/dashboard";
+import type { DashboardChart, DashboardItem, DateRangeValue, FilterValue } from "@/types/dashboard";
 
 export type GridLayoutItem = LayoutItem & { minW?: number; minH?: number };
 
@@ -47,6 +47,7 @@ export function DashboardGrid({
   onEdit,
   onAiEdit,
   onRestored,
+  dashboardValues,
 }: {
   charts: DashboardChart[];
   items: DashboardItem[];
@@ -60,6 +61,7 @@ export function DashboardGrid({
   onEdit: (chartId: string) => void;
   onAiEdit?: (chartId: string) => void;
   onRestored?: () => void;
+  dashboardValues?: Record<string, FilterValue>;
 }) {
   const chartById = useMemo(() => new Map(charts.map((c) => [c.id, c])), [charts]);
   const { width, containerRef, mounted } = useContainerWidth({ measureBeforeMount: true });
@@ -89,6 +91,7 @@ export function DashboardGrid({
                   onEdit={onEdit}
                   onAiEdit={onAiEdit}
                   onRestored={onRestored}
+                  dashboardValues={dashboardValues}
                 />
               </div>
             );
@@ -127,6 +130,7 @@ export function DashboardGrid({
                   onEdit={onEdit}
                   onAiEdit={onAiEdit}
                   onRestored={onRestored}
+                  dashboardValues={dashboardValues}
                 />
               </div>
             );

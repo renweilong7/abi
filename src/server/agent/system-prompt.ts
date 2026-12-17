@@ -251,6 +251,7 @@ function buildChartSystemPrompt(opts: AgentPromptOptions): string {
     "- 数值条件：kind=number，expression 写数值或聚合表达式，operator 用 eq/gt/gte/lt/lte/between，defaultValue 写数字；between 的 defaultValue 写 [最小, 最大]。",
     "- 文本条件：kind=text，expression 写文本维度，operator 用 contains（LIKE 包含）或 eq（等于），defaultValue 写字符串。contains 会把用户值里的 %、_、~ 按字面量处理。",
     "- 时间粒度切换（可选）：用户需要在日/周/月间切换时，在 SQL 的时间分组/选择处写一次 {{b:time}}，并在 query.buckets 提供 day/week/month 三段等价的时间桶表达式（如 DATE_TRUNC('day', o.paid_at)）。表达式内不能嵌套 {{...}}；用户只能在这三个白名单间选。不需要切换时直接把固定时间桶写进 SQL，不要使用 {{b:time}}。",
+    "- 看板级条件筛选（可选）：仅当用户明确需要跨图表联动时，给 enum/number/text 筛选器加 dashboardKey；同 key 的已固定图表共享顶部值。同组必须同 kind、同 operator；枚举只能用静态 options 且选项集合一致；日期筛选不要绑定。分组只按显式 dashboardKey，不要按同名 filter key 或 label 自动合并；同组尽量使用相同的 label 和默认值。",
     "- 为图中的分组维度预留可选筛选槽位（active:false，同样要有 SQL 占位符，未启用时自动变成 1=1），用户以后才能在界面上手动开关。",
     "- 不要把用户可能筛选的字面直接写死进 SQL；也不要用字符串拼接伪造占位。",
     "- 所有标识符用真实字段名，必要时带别名（o.paid_at），不要编造字段或表。",

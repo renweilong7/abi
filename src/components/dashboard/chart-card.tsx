@@ -42,6 +42,19 @@ function asList(v: unknown): string[] {
   return [];
 }
 
+function runtimeNumber(raw: unknown, operator: string): number | number[] | null {
+  if (operator === "between") {
+    if (!Array.isArray(raw) || raw.length < 2) return null;
+    const a = typeof raw[0] === "number" ? raw[0] : Number(String(raw[0] ?? "").trim());
+    const b = typeof raw[1] === "number" ? raw[1] : Number(String(raw[1] ?? "").trim());
+    return Number.isFinite(a) && Number.isFinite(b) ? [a, b] : null;
+  }
+  const candidate = Array.isArray(raw) ? raw[0] : raw;
+  if (candidate == null || candidate === "") return null;
+  const n = typeof candidate === "number" ? candidate : Number(String(candidate).trim());
+  return Number.isFinite(n) ? n : null;
+}
+
 function initialFilterValues(chart: DashboardChart): Record<string, FilterDraft> {
   const out: Record<string, FilterDraft> = {};
   for (const f of chart.query.filters) {
@@ -76,6 +89,7 @@ export function ChartCard({
   onEdit,
   onAiEdit,
   onRestored,
+  dashboardValues,
 }: {
   chart: DashboardChart;
   dateValue: DateRangeValue | null;
@@ -85,6 +99,8 @@ export function ChartCard({
   onEdit?: (chartId: string) => void;
   onAiEdit?: (chartId: string) => void;
   onRestored?: () => void;
+  /** 看板级筛分组的值（按 dashboardKey 索引）；显式绑定到卡片的筛选器使用它 */
+  dashboardValues?: Record<string, FilterValue>;
 }) {
   const [data, setData] = useState<ChartDataResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -101,9 +117,13 @@ export function ChartCard({
   const [optionsLoading, setOptionsLoading] = useState(false);
   const [optionsError, setOptionsError] = useState<string | null>(null);
 
-  const activeFilters = useMemo(
+  const conditionFilters = useMemo(
     () => chart.query.filters.filter(isConditionFilter).filter((f) => f.active !== false),
     [chart.query.filters],
+  );
+  const localFilters = useMemo(
+    () => conditionFilters.filter((f) => !f.dashboardKey),
+    [conditionFilters],
   );
   const dateFilter = useMemo(
     () => chart.query.filters.find((f) => f.kind === "date_range" && f.active !== false),
@@ -125,7 +145,7 @@ export function ChartCard({
   // 动态候选：只有打开筛选浮层时才查；查询按当前查看者权限执行
   useEffect(() => {
     if (!filterOpen) return;
-    const dynamicFilters = activeFilters.filter(
+    const dynamicFilters = localFilters.filter(
       (f): f is EnumFilter => f.kind === "enum" && isDynamicFilterOptions(f.options),
     );
     if (dynamicFilters.length === 0) return;
@@ -159,43 +179,33 @@ export function ChartCard({
         if (!ctrl.signal.aborted) setOptionsLoading(false);
       });
     return () => ctrl.abort();
-  }, [filterOpen, chart.id, chart.version, activeFilters]);
+  }, [filterOpen, chart.id, chart.version, localFilters]);
 
   const filters = useMemo(() => {
     const out: Record<string, FilterValue> = {};
     if (dateFilter && dateValue) out[dateFilter.key] = dateValue;
-    for (const f of activeFilters) {
-      const raw = filterValues[f.key];
+    for (const f of conditionFilters) {
+      const bound = Boolean(f.dashboardKey);
+      const raw =
+        bound && dashboardValues && Object.prototype.hasOwnProperty.call(dashboardValues, f.dashboardKey!)
+          ? dashboardValues[f.dashboardKey!]
+          : bound
+            ? f.defaultValue
+            : filterValues[f.key];
       if (f.kind === "enum") {
-        const vals = asList(raw);
-        if (vals.length > 0) out[f.key] = vals;
+        // 显式空数组覆盖默认值；服务端会把它当成「不筛选」
+        out[f.key] = asList(raw);
         continue;
       }
       if (f.kind === "number") {
-        const op = f.operator ?? "eq";
-        if (op === "between") {
-          const arr = Array.isArray(raw) ? raw : [];
-          const a = String(arr[0] ?? "").trim();
-          const b = String(arr[1] ?? "").trim();
-          if (a !== "" && b !== "") {
-            const n1 = Number(a);
-            const n2 = Number(b);
-            if (Number.isFinite(n1) && Number.isFinite(n2)) out[f.key] = [n1, n2];
-          }
-        } else {
-          const s = Array.isArray(raw) ? "" : String(raw ?? "").trim();
-          if (s !== "") {
-            const n = Number(s);
-            if (Number.isFinite(n)) out[f.key] = n;
-          }
-        }
+        out[f.key] = runtimeNumber(raw, f.operator ?? "eq");
         continue;
       }
-      const s = Array.isArray(raw) ? "" : String(raw ?? "");
-      if (s !== "") out[f.key] = s;
+      out[f.key] =
+        typeof raw === "string" ? raw : raw == null || Array.isArray(raw) ? "" : String(raw);
     }
     return out;
-  }, [dateFilter, dateValue, activeFilters, filterValues]);
+  }, [dateFilter, dateValue, conditionFilters, filterValues, dashboardValues]);
 
   const filterKey = JSON.stringify(filters);
 
@@ -275,7 +285,7 @@ export function ChartCard({
             {[chart.datasourceName, dateFilter && `时间：${dateFilter.label}`].filter(Boolean).join(" · ")}
           </p>
         </div>
-        {(activeFilters.length > 0 || hasBuckets) && (
+        {(localFilters.length > 0 || hasBuckets) && (
           <button
             type="button"
             aria-label={hasBuckets ? "筛选与时间粒度" : "条件筛选"}
@@ -332,7 +342,7 @@ export function ChartCard({
         </button>
       </div>
 
-      {filterOpen && (activeFilters.length > 0 || hasBuckets) && (
+      {filterOpen && (localFilters.length > 0 || hasBuckets) && (
         <div className="absolute right-3 top-12 z-30 w-[280px] rounded-xl border border-slate-200 bg-white p-3 shadow-pop animate-fade-in">
           <p className="mb-2 text-[12px] font-medium text-slate-700">
             {hasBuckets ? "筛选与时间粒度" : "条件筛选"}
@@ -353,7 +363,7 @@ export function ChartCard({
             </div>
           )}
           <div className="space-y-2.5">
-            {activeFilters.map((f) => {
+            {localFilters.map((f) => {
               const raw = filterValues[f.key];
               if (f.kind === "enum") {
                 const dynamic = isDynamicFilterOptions(f.options);
@@ -453,7 +463,7 @@ export function ChartCard({
             })}
           </div>
           {optionsError && <p className="mt-2 text-[11px] text-red-600">{optionsError}</p>}
-          {activeFilters.length > 0 && <p className="mt-2 text-[11px] text-slate-400">留空表示不筛选</p>}
+          {localFilters.length > 0 && <p className="mt-2 text-[11px] text-slate-400">留空表示不筛选</p>}
         </div>
       )}
 

@@ -283,6 +283,10 @@ export function ChartEditor({
         patch.active = f.active !== false;
         changed = true;
       }
+      if (f.kind !== "date_range" && (f.dashboardKey ?? "").trim() !== (original.dashboardKey ?? "").trim()) {
+        patch.dashboardKey = (f.dashboardKey ?? "").trim() || null;
+        changed = true;
+      }
       if (f.kind === "enum" && original.kind === "enum") {
         if ((f.operator ?? "in") !== (original.operator ?? "in")) {
           patch.operator = f.operator ?? "in";
@@ -642,6 +646,17 @@ export function ChartEditor({
                       </div>
                     )}
                   </div>
+                  {f.kind !== "date_range" && !(f.kind === "enum" && isDynamicFilterOptions(f.options)) && (
+                    <div className="mt-2">
+                      <label className="label">看板筛选分组（可选）</label>
+                      <input
+                        className="input h-8 text-[12px]"
+                        placeholder="留空=仅本卡片；同 key 的已固定图表共享顶部筛选值"
+                        value={f.dashboardKey ?? ""}
+                        onChange={(e) => updateFilter(f.key, { dashboardKey: e.target.value || undefined })}
+                      />
+                    </div>
+                  )}
                   {f.kind === "enum" && (
                     <div className="mt-2">
                       <label className="label">默认值（留空 = 全部）</label>

@@ -26,6 +26,8 @@ type BaseFilterDef = {
   required?: boolean;
   /** false = 预声明的筛选槽位，默认不显示；目前先保留给手动编辑 */
   active?: boolean;
+  /** 显式绑定到看板级筛选分组；同组图表共享顶部筛选值 */
+  dashboardKey?: string;
 };
 
 export type DateRangeFilterDef = BaseFilterDef & {
