@@ -1,16 +1,18 @@
 """
 ABI 代码沙箱服务（自托管）
 
-职责：给内置 Agent 提供一个**隔离的 Python 执行环境**，并把工作区里的文件
-上传 / 下载给 ABI 应用。服务本身只做三件事：
+职责：给内置 Agent 提供**隔离的会话容器**（每个会话一个容器），托管 Pi RPC 常驻
+worker，并把工作区里的文件上传 / 下载给 ABI 应用。服务本身只做四件事：
 
   1. 按会话创建一个**独立的 Docker 容器**（每个会话一个容器）
-  2. 在该容器里执行 Python / 读写工作区文件
-  3. 按空闲 TTL 回收容器
+  2. 在该容器里执行 Python / 读写工作区文件 / 托管 Pi RPC worker
+  3. 按空闲 TTL 回收容器（持久工作区卷保留）
+  4. 通过 WebSocket 把 app 与容器内 Pi worker 的 JSONL stdin/stdout 连通
 
 安全边界（都落在 child container 的配置里）：
 
-  - network_mode = none        无任何网络（不能连平台库、数据源或外网）
+  - 执行型 child 默认 network_mode=none；Pi worker 可按 SANDBOX_AGENT_NETWORK
+    接入 internal app 网络（仅到 app，无外网 / 平台库）
   - read_only = true           根文件系统只读；/workspace 是持久卷、/tmp 是 tmpfs
   - user = 1000:1000           非 root
   - cap_drop = ALL             去掉全部 Linux capabilities
@@ -31,6 +33,10 @@ API（Bearer 鉴权，`SANDBOX_TOKEN`）：
   GET    /v1/sessions/{id}/files            列出工作区文件
   DELETE /v1/sessions/{id}                  销毁会话容器（保留工作区卷）
   DELETE /v1/workspaces/{key}               删除会话的工作区卷
+  POST   /v1/sessions/{id}/agent/start      启动/复用会话内 Pi RPC worker
+  PUT    /v1/sessions/{id}/agent/config     写入 Pi agent-dir 配置
+  DELETE /v1/sessions/{id}/agent            停止 Pi worker
+  WS     /v1/sessions/{id}/agent/rpc        双向转发 Pi RPC JSONL
   GET    /healthz                           健康检查（无需鉴权）
 """
 

@@ -262,3 +262,87 @@ export async function deleteSandboxWorkspace(
     wrapNetworkError(e);
   }
 }
+
+/* ------------------------------------------------------------------ Pi Agent worker */
+
+export type SandboxAgentStartResult = {
+  status: "started" | "running";
+  execId: string;
+  fingerprint?: string | null;
+};
+
+/** 启动 / 复用会话内的 Pi RPC worker */
+export async function startSandboxAgent(
+  cfg: SandboxConfig,
+  sessionId: string,
+  body: {
+    command: string[];
+    env?: Record<string, string>;
+    fingerprint?: string;
+  },
+  opts: RequestOptions = {},
+): Promise<SandboxAgentStartResult> {
+  try {
+    const res = await sandboxFetch(
+      cfg,
+      `/v1/sessions/${encodeURIComponent(sessionId)}/agent/start`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      },
+      { ...opts, timeoutMs: 60_000 },
+    );
+    return await parseJson<SandboxAgentStartResult>(res);
+  } catch (e) {
+    wrapNetworkError(e);
+  }
+}
+
+/** 写入 Pi agent-dir 配置（SYSTEM.md / mcp.json / models.json 等） */
+export async function putSandboxAgentConfig(
+  cfg: SandboxConfig,
+  sessionId: string,
+  files: Record<string, string>,
+  opts: RequestOptions = {},
+): Promise<void> {
+  try {
+    const res = await sandboxFetch(
+      cfg,
+      `/v1/sessions/${encodeURIComponent(sessionId)}/agent/config`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ files }),
+      },
+      { ...opts, timeoutMs: 120_000 },
+    );
+    await throwIfError(res);
+  } catch (e) {
+    wrapNetworkError(e);
+  }
+}
+
+export async function stopSandboxAgent(
+  cfg: SandboxConfig,
+  sessionId: string,
+  opts: RequestOptions = {},
+): Promise<void> {
+  try {
+    const res = await sandboxFetch(
+      cfg,
+      `/v1/sessions/${encodeURIComponent(sessionId)}/agent`,
+      { method: "DELETE" },
+      { ...opts, timeoutMs: 30_000 },
+    );
+    await throwIfError(res);
+  } catch (e) {
+    wrapNetworkError(e);
+  }
+}
+
+/** 沙箱服务内部 Agent RPC 的 WebSocket 地址（Bearer 头由调用方设置） */
+export function sandboxAgentRpcUrl(cfg: SandboxConfig, sessionId: string): string {
+  const wsBase = cfg.url.replace(/^http:/i, "ws:").replace(/^https:/i, "wss:");
+  return `${wsBase}/v1/sessions/${encodeURIComponent(sessionId)}/agent/rpc`;
+}

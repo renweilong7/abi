@@ -79,9 +79,15 @@ npm run db:workspace        # 创建 writer / runner 两个低权限角色并打
 
 ### 3.1 让 Agent 继续用 Python 分析、生成报表
 
-导出之外，还可以让内置 Agent 把结果送进隔离沙箱：`sandbox_load_data(runId)` → `sandbox_run_python`
-→ `sandbox_publish_artifact(path)`，产物在回答下方预览 / 下载。数据仍然经过上面同一套权限与脱敏；
-`full` 模式沿用 20 万行导出上限；权限入口是 `sandbox:use`（数据范围沿用现有 `ask:use` 授权）。部署、隔离边界和权限说明见
+内置 Agent 默认在隔离沙箱里运行 Pi RPC worker（`ABI_AGENT_WORKER=1`）：平台数据仍通过
+`execute_sql` 获取，需要进一步分析时用 `sandbox_load_data(runId)` 把结果加载到 `/workspace` 的 CSV，
+在沙箱里直接用 Pi 的 bash / 文件工具与 Python 分析，再用 `sandbox_publish_artifact(path)` 发布；
+产物在回答下方预览 / 下载。数据仍然经过上面同一套权限与脱敏；`full` 模式沿用 20 万行导出上限。
+`ask_user` 由 Pi 扩展 UI 提供，问题卡与继续执行仍走原来的 `/api/conversations/turn/answer`。
+
+代码执行能力只对 ask 模式 + `sandbox:use` 用户开放；治理模式也使用同一套 Pi worker，但只拿治理工具，
+不开放 SQL / 本地代码。没有配置沙箱或设置 `ABI_AGENT_WORKER=0` 时会回退旧的 app 内运行时，
+旧路径使用 `sandbox_run_python` 平台工具。部署、隔离边界、内部 token / LLM 代理和权限说明见
 [sandbox.md](sandbox.md)。
 
 ---

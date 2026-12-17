@@ -17,20 +17,20 @@ import { availableGovernTools, type GovernTool } from "@/server/agent/govern-too
 import { sandboxLoadDataTool, sandboxPublishArtifactTool } from "@/server/agent/sandbox-tools";
 import { isSandboxConfigured } from "@/server/sandbox/config";
 import type { ProposalToolApi } from "@/server/agent/propose-governance";
-import type { ProposalSession } from "@/server/govern/proposal-broker";
 import type { ToolContext } from "@/server/tools/context";
 
 export type AgentToolProfile = {
   tools: ToolDef<any, any>[];
 };
 
-function wrapGovernTool(def: GovernTool, ctx: Pick<ToolContext, "user">, api: ProposalToolApi): ToolDef<any, any> {
-  // wrapper 的 ctx 参数在真正调用时才拿到（内含数据库/权限上下文）
+function wrapGovernTool(def: GovernTool, getApi: () => ProposalToolApi | undefined): ToolDef<any, any> {
+  // wrapper 在真正调用时才取本轮 proposal API；这样 tools/list 在 worker 空闲时
+  // 也能给出稳定完整的工具列表，而实际执行仍由当前轮次决定有没有提案通道。
   return {
     name: def.name,
     description: def.description,
     input: def.input,
-    handler: (input, toolCtx) => def.handler(input, toolCtx, api),
+    handler: (input, toolCtx) => def.handler(input, toolCtx, getApi()),
   } as ToolDef<any, any>;
 }
 
@@ -45,23 +45,17 @@ function sandboxDataTools(user: SessionUser): ToolDef<any, any>[] {
 export function buildAgentToolProfile(params: {
   user: SessionUser;
   mode: "ask" | "govern";
-  proposalSession?: ProposalSession | null;
-  emitProposal?: (proposalId: string) => void;
+  /** 治理工具执行时按当前活跃轮次解析提案通道；tools/list 阶段不要求存在 */
+  getProposalApi?: () => ProposalToolApi | undefined;
 }): AgentToolProfile {
   if (params.mode === "ask") {
     return { tools: [...ALL_TOOLS, ...sandboxDataTools(params.user)] };
   }
 
   const tools: ToolDef<any, any>[] = [governInspectTool as unknown as ToolDef<any, any>];
-  // 只有当前轮次确实有提案会话时才暴露写工具；否则模型看到一个永远不可用的工具
-  if (params.proposalSession && params.emitProposal) {
-    const api: ProposalToolApi = {
-      session: params.proposalSession,
-      emitProposal: params.emitProposal,
-    };
-    for (const def of availableGovernTools({ user: params.user })) {
-      tools.push(wrapGovernTool(def, { user: params.user }, api));
-    }
+  const getApi = params.getProposalApi ?? (() => undefined);
+  for (const def of availableGovernTools({ user: params.user })) {
+    tools.push(wrapGovernTool(def, getApi));
   }
   return { tools };
 }

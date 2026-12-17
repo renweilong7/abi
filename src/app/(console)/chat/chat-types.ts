@@ -429,6 +429,13 @@ export const TOOL_LABEL: Record<string, string> = {
   sandbox_run_python: "运行 Python 分析",
   sandbox_publish_artifact: "发布产物",
   export_data: "导出文件",
+  bash: "运行沙箱命令",
+  read: "读取文件",
+  write: "写入文件",
+  edit: "修改文件",
+  grep: "检索文件",
+  find: "查找文件",
+  ls: "列出文件",
   ask_user: "向用户提问",
   govern_inspect: "探查治理资产",
   // 资源族工具（P0）；propose_governance 仅历史回放用

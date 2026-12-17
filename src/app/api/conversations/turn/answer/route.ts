@@ -21,6 +21,7 @@ import { z } from "zod";
 import { getPendingQuestion, submitAnswer } from "@/server/agent/ask-user";
 import { getRunningTurn, unregisterRunningTurn } from "@/server/agent/turn-registry";
 import { getLiveSession } from "@/server/agent/turn-session";
+import { isPiWorkerLive } from "@/server/agent/pi-worker-live";
 import { finishTurn, getConversation, getTurn, normalizeMode } from "@/server/agent/turns";
 import { resumeTurnStream } from "@/server/agent/turn-runner";
 
@@ -63,7 +64,7 @@ export async function POST(req: NextRequest) {
      */
     console.warn(
       `[turn/answer] 410 无进行中的轮次 conversation=${conversationId} turn=${turnId} ` +
-        `running=${running ? running.turnId : "none"} live=${Boolean(getLiveSession(turnId))} ` +
+        `running=${running ? running.turnId : "none"} live=${Boolean(getLiveSession(turnId) || isPiWorkerLive(turnId))} ` +
         `pending=${getPendingQuestion(conversationId)?.id ?? "none"}`,
     );
     const message = "这一轮的执行已经中断（服务可能重启过），请重新提问";
@@ -82,7 +83,7 @@ export async function POST(req: NextRequest) {
   if (!accepted) {
     // 已经不在等这个答案：可能超时了、被另一个标签页答掉了，或者这一轮已经结束
     const stillPending = Boolean(getPendingQuestion(conversationId));
-    const stillLive = Boolean(getLiveSession(turnId));
+    const stillLive = Boolean(getLiveSession(turnId) || isPiWorkerLive(turnId));
     console.warn(
       `[turn/answer] 409 答复未被接受 conversation=${conversationId} turn=${turnId} question=${questionId} ` +
         `running=${running.turnId} pending=${getPendingQuestion(conversationId)?.id ?? "none"} live=${stillLive}`,
@@ -105,7 +106,7 @@ export async function POST(req: NextRequest) {
    * 正是修复前「模型重复提问 + 成果互相覆盖 + 轮次卡在 running」的根因。
    * 前端继续读它已经挂着的流即可（`GET /turn?stream=1` 或最初提问那条流）。
    */
-  if (getLiveSession(turnId)) {
+  if (getLiveSession(turnId) || isPiWorkerLive(turnId)) {
     return Response.json({ accepted: true, resuming: true });
   }
 

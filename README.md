@@ -28,7 +28,9 @@ docker compose exec app npm run admin:create -- --email you@example.com
 
 > 角色 `abi` 与数据库 `abi` 只在 Postgres 数据卷**首次初始化**时创建；之后修改 `.env` 里的 `ABI_DB_PASSWORD` 不会自动改已有角色密码，需要 `ALTER ROLE` 或删除数据卷重建（`docker compose down -v` 会清掉平台库数据卷）。
 >
-> **代码沙箱（可选）**：Compose 默认会起 `sandbox` 服务；设置 `ABI_SANDBOX_TOKEN` 后，内置 Agent 可以运行 Python 做深度分析、生成图表/HTML/PDF/Excel 报表并发布为可下载产物。不设置 token 时该能力关闭，问数与治理不受影响。部署、隔离边界与限制见 [docs/sandbox.md](docs/sandbox.md)。
+> **代码沙箱 / Pi worker**：Compose 默认会起 `sandbox` 服务；设置 `ABI_SANDBOX_TOKEN` 后，内置 Agent
+> 默认在沙箱里跑 Pi RPC worker（`ABI_AGENT_WORKER=1`），可用沙箱里的 Python 做深度分析、生成图表/HTML/PDF/Excel 报表并发布为可下载产物。
+> 不设置 token 或设 `ABI_AGENT_WORKER=0` 时回退旧运行时；问数与治理照常可用。部署、隔离边界与限制见 [docs/sandbox.md](docs/sandbox.md)。
 
 ### 方式二：本地直跑
 
@@ -57,7 +59,8 @@ npm run db:workspace
 
 未配置时单轮问答照常可用，但结果只落库不落盘，翻页、导出、`abi://` 引用中间结果都不可用。Docker Compose 会自动完成这一步，详见 [docs/usage.md](docs/usage.md) §2。
 
-**代码沙箱（可选）**：本地直跑时可以先 `docker compose up -d --build sandbox`，再设置 `ABI_SANDBOX_URL=http://127.0.0.1:8090` 与 `ABI_SANDBOX_TOKEN`；沙箱服务需要挂载 Docker socket，详见 [docs/sandbox.md](docs/sandbox.md)。
+**代码沙箱 / Pi worker**：本地直跑时可以先 `docker compose up -d --build sandbox`，再设置 `ABI_SANDBOX_URL=http://127.0.0.1:8090`、`ABI_SANDBOX_TOKEN` 与可达的 `ABI_AGENT_APP_URL`；
+沙箱服务需要挂载 Docker socket；只重建 sandbox 而 app 仍是旧镜像时不会启用新 worker。详见 [docs/sandbox.md](docs/sandbox.md)。
 
 > 另外，模型配置是**全局共享**的（没有按用户隔离），多人共用一个实例时请想清楚由谁配置 Key。
 

@@ -9,6 +9,6 @@
 | [overview.md](overview.md) | 功能地图（治理 / 问数 / 权限）、安全设计、后续规划 |
 | [architecture.md](architecture.md) | 技术选型、目录结构、API 一览 |
 | [usage.md](usage.md) | 数据持久化、结果工作区、导出、MCP 接入、验证与已知限制 |
-| [sandbox.md](sandbox.md) | 代码沙箱：Python 分析、隔离模型、产物下载、部署与限制 |
+| [sandbox.md](sandbox.md) | 沙箱内 Pi worker、内部 MCP / LLM 代理、隔离、产物下载、部署与限制 |
 
 其他设计文档只在本地保留，不进入 Git。

@@ -8,7 +8,8 @@
  *
  * 产物直接落 `turns` 表（见 `agent/turns.ts` 的 `finishTurn`），供会话回放使用。
  */
-import { runAgent } from "./sdk";
+import { runAgent, type AgentEvent } from "./sdk";
+import { runPiWorker, shouldUsePiWorker } from "./pi-worker";
 import { parseFinalAnswer } from "@/lib/answer-text";
 import {
   TaskFolder,
@@ -109,7 +110,7 @@ export async function runTask(params: RunTaskParams): Promise<RunTaskResult> {
   }
 
   try {
-    const run = await runAgent({
+    const agentParams = {
       user: params.user,
       conversationId: params.conversationId ?? null,
       // 轮次 ID 一起下发：execute_sql 的台账据此按轮分组（资产面板）
@@ -121,8 +122,14 @@ export async function runTask(params: RunTaskParams): Promise<RunTaskResult> {
       captureFullTrace: true,
       ...(params.resumeMessages ? { resumeMessages: params.resumeMessages } : {}),
       signal: abortSignal,
-      onEvent: (e) => void folder.push(e),
-    });
+      onEvent: (e: AgentEvent) => void folder.push(e),
+    };
+    // 跨进程续跑仍走旧运行时：它有 agent_messages 恢复机制；Pi worker 的
+    // 活跃轮次目前不跨 app 重启恢复（但 Pi session 文件本身在持久卷里）。
+    const run =
+      shouldUsePiWorker() && !params.resumeMessages
+        ? await runPiWorker(agentParams)
+        : await runAgent(agentParams);
 
     // 模型名在运行时才确定：回填到轨迹的模型 span（轨迹面板要显示是哪个模型在推）
     folder.setModelName(run.modelId);

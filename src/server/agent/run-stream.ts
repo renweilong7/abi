@@ -388,6 +388,13 @@ const TOOL_PHASE: Record<string, StepPhase> = {
   sandbox_run_python: "analyze",
   sandbox_publish_artifact: "deliver",
   export_data: "deliver",
+  bash: "analyze",
+  read: "inspect",
+  write: "deliver",
+  edit: "deliver",
+  grep: "inspect",
+  find: "inspect",
+  ls: "inspect",
 };
 
 const PHASE_TEXT: Record<StepPhase, { title: string; note: string }> = {
@@ -415,6 +422,13 @@ export const STEP_LABEL: Record<string, string> = {
   sandbox_run_python: "运行 Python 分析",
   sandbox_publish_artifact: "发布产物",
   export_data: "导出文件",
+  bash: "运行沙箱命令",
+  read: "读取文件",
+  write: "写入文件",
+  edit: "修改文件",
+  grep: "检索文件",
+  find: "查找文件",
+  ls: "列出文件",
   ask_user: "向用户提问",
   govern_inspect: "探查治理资产",
   propose_governance: "生成治理提案",
@@ -429,7 +443,14 @@ export const STEP_LABEL: Record<string, string> = {
  * export_data 必须独立：它是「数据离开平台」的动作，用户有权在时间线上看到每一次导出，
  * 而不是发现某个资料步骤旁边多了个 ×3。
  */
-const STANDALONE = new Set(["search_assets", "execute_sql", "export_data", "sandbox_run_python", "sandbox_publish_artifact"]);
+const STANDALONE = new Set([
+  "search_assets",
+  "execute_sql",
+  "export_data",
+  "sandbox_run_python",
+  "sandbox_publish_artifact",
+  "bash",
+]);
 
 export function isStandalone(tool: string): boolean {
   return STANDALONE.has(tool);
@@ -1340,6 +1361,14 @@ function summarizeArgs(tool: string, args: unknown): string {
   }
   if (tool === "sandbox_publish_artifact") {
     return `发布 ${String(a.path ?? "产物")}`;
+  }
+  if (tool === "bash") {
+    const cmd = typeof a.command === "string" ? a.command.trim().split("\n")[0] : "";
+    return cmd ? `$ ${cmd.slice(0, 100)}` : "运行沙箱命令";
+  }
+  if (tool === "read" || tool === "write" || tool === "edit") {
+    const path = typeof a.path === "string" ? a.path : "";
+    return path ? `${STEP_LABEL[tool] ?? tool} ${path}` : (STEP_LABEL[tool] ?? tool);
   }
   if (typeof a.query === "string") return `检索「${a.query}」`;
   // tableId 可能是 internal id（obj_xxx），Agent 也会直接给物理表名；只展示像表名的那个

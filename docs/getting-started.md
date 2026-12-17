@@ -30,7 +30,7 @@ ABI 把**数据治理的结论**变成**问数时的运行时上下文**：
 
 > 这些配置都可以热生效，改完直接再问一次即可验证。
 >
-> 可选：如果需要 Agent 在查询结果上继续用 Python 分析、生成自定义图表 / 报表，部署时设置 `ABI_SANDBOX_TOKEN`，并在「用户与角色」里授予 `sandbox:use` 权限。见 [sandbox.md](sandbox.md)。
+> 可选：如果需要 Agent 在查询结果上继续用 Python 分析、生成自定义图表 / 报表，部署时设置 `ABI_SANDBOX_TOKEN`，并在「用户与角色」里授予 `sandbox:use` 权限。设置后内置 Agent 默认在沙箱内运行 Pi RPC worker；见 [sandbox.md](sandbox.md)。
 >
 > 时间有限时，最小闭环是：接入并扫描一个库 → 给最常问的几张表填中文名/描述/业务域 → 写几条最常问的业务口径 → 给问数账号授权 → 在检索召回调试里验证。
 
