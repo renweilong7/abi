@@ -12,6 +12,7 @@ import { groupAssets } from "../src/app/(console)/chat/asset-grouping";
 import type { ConversationAsset } from "../src/app/(console)/chat/asset-grouping";
 import { displayFilename, exportNotes, isAggregated, rowsLabel, safeDownloadHref } from "../src/app/(console)/chat/export-logic";
 import { chartBuildPromptFromSeed } from "../src/lib/chart-build-seed";
+import { chartRepairPrompt } from "../src/lib/chart-repair";
 
 let passed = 0;
 let failed = 0;
@@ -260,6 +261,13 @@ test("只有 maskedColumns 没有对应 warning 时，补一条脱敏说明", ()
 test("聚合口径被显式识别（文件是汇总，不是逐行明细）", () => {
   assert.equal(isAggregated({ aggregated: true }), true);
   assert.equal(isAggregated({ aggregated: false }), false);
+});
+
+test("AI 修复提示词携带错误", () => {
+  const prompt = chartRepairPrompt("错误".repeat(2000));
+  assert.ok(prompt.length < 1500, `repair prompt too long: ${prompt.length}`);
+  assert.match(prompt, /错误信息/);
+  assert.match(prompt, /update_chart/);
 });
 
 test("从问数结果交接建图的提示词", () => {

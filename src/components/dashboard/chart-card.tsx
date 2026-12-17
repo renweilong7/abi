@@ -88,6 +88,7 @@ export function ChartCard({
   onUnpin,
   onEdit,
   onAiEdit,
+  onAiRepair,
   onRestored,
   dashboardValues,
 }: {
@@ -98,6 +99,8 @@ export function ChartCard({
   onUnpin: (chartId: string) => void;
   onEdit?: (chartId: string) => void;
   onAiEdit?: (chartId: string) => void;
+  /** 运行时失败：把错误信息交给 AI 修改工作区 */
+  onAiRepair?: (chartId: string, error: string) => void;
   onRestored?: () => void;
   /** 看板级筛分组的值（按 dashboardKey 索引）；显式绑定到卡片的筛选器使用它 */
   dashboardValues?: Record<string, FilterValue>;
@@ -247,8 +250,14 @@ export function ChartCard({
       }),
     )
       .then(async (res) => {
-        const body = (await res.json().catch(() => ({}))) as ChartDataResponse & { error?: string };
-        if (!res.ok) throw new Error(body.error || `查询失败（${res.status}）`);
+        const body = (await res.json().catch(() => ({}))) as ChartDataResponse & {
+          error?: string;
+          hints?: string[];
+        };
+        if (!res.ok) {
+          const hints = Array.isArray(body.hints) && body.hints.length > 0 ? `\n${body.hints.join("\n")}` : "";
+          throw new Error(`${body.error || `查询失败（${res.status}）`}${hints}`);
+        }
         return body;
       })
       .then((body) => {
@@ -477,10 +486,23 @@ export function ChartCard({
       <div className="relative min-h-0 flex-1 px-3 pb-3 pt-2">
         {error ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 text-center">
-            <p className="text-[12.5px] text-red-600">{error}</p>
-            <button type="button" onClick={refresh} className="btn-secondary btn-sm no-drag">
-              重试
-            </button>
+            <p className="max-h-28 overflow-y-auto whitespace-pre-wrap text-[12.5px] text-red-600">{error}</p>
+            <div className="flex items-center gap-2">
+              <button type="button" onClick={refresh} className="btn-secondary btn-sm no-drag">
+                重试
+              </button>
+              {onAiRepair && (
+                <button
+                  type="button"
+                  onClick={() => onAiRepair(chart.id, error)}
+                  className="btn-secondary btn-sm no-drag"
+                  title="把最近错误交给 AI 修改图表定义"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  让 AI 修复
+                </button>
+              )}
+            </div>
           </div>
         ) : loading && !data ? (
           <div className="flex h-full flex-col justify-center gap-2">

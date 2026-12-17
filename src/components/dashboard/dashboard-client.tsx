@@ -17,6 +17,7 @@ import { cn } from "@/components/ui/cn";
 import type { DashboardPayload, DatePreset, DateRangeValue, FilterValue } from "@/types/dashboard";
 import { DATE_PRESETS } from "@/types/dashboard";
 import { chartBuildPromptFromSeed, takeChartBuildSeed } from "@/lib/chart-build-seed";
+import { chartRepairPrompt } from "@/lib/chart-repair";
 import { DashboardGrid, buildLayoutItems, type GridLayoutItem } from "./dashboard-grid";
 import { ChartLibrary } from "./chart-library";
 import { ChartBuilder } from "./chart-builder";
@@ -295,6 +296,13 @@ export function DashboardClient({
     setBuilderTargetId(chartId);
     setBuilderOpen(true);
   }, []);
+  const openBuilderForRepair = useCallback((chartId: string, error: string) => {
+    setLibraryOpen(false);
+    setEditorChartId(null);
+    setBuilderTargetId(chartId);
+    setBuilderInitialPrompt(chartRepairPrompt(error));
+    setBuilderOpen(true);
+  }, []);
   const changeDashboardFilter = useCallback((key: string, signature: string, value: FilterValue) => {
     setDashboardFilterState((prev) => ({ ...prev, [key]: { signature, value } }));
   }, []);
@@ -407,6 +415,7 @@ export function DashboardClient({
           onUnpin={(id) => void togglePin(id)}
           onEdit={openEditor}
           onAiEdit={canCreate ? openBuilderForChart : undefined}
+          onAiRepair={canCreate ? openBuilderForRepair : undefined}
           onRestored={handleRestored}
           dashboardValues={dashboardValues}
         />
