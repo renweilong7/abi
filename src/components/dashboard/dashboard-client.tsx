@@ -119,11 +119,15 @@ export function DashboardClient({
   initialPayload,
   canCreate,
   canAsk,
+  mode = "dashboard",
 }: {
   initialPayload: DashboardPayload;
   canCreate: boolean;
   canAsk: boolean;
+  /** library = 图表库独立页；不渲染看板网格 */
+  mode?: "dashboard" | "library";
 }) {
+  const libraryOnly = mode === "library";
   const toast = useToast();
   const [payload, setPayload] = useState(initialPayload);
   const [dateValue, setDateValue] = useState<DateRangeValue>({ preset: "last_30d" });
@@ -337,9 +341,14 @@ export function DashboardClient({
   return (
     <div>
       <PageHeader
-        title="我的看板"
-        description="把经常看的指标固定在这里。图表由 AI 按你的描述生成，也支持手动筛选与布局。所有查询按你当前的权限执行。"
+        title={libraryOnly ? "图表库" : "我的看板"}
+        description={
+          libraryOnly
+            ? "管理你的自定义图表：预览、固定、编辑或用 AI 修改。预览使用当前权限与你选的日期范围。"
+            : "把经常看的指标固定在这里。图表由 AI 按你的描述生成，也支持手动筛选与布局。所有查询按你当前的权限执行。"
+        }
         actions={
+          libraryOnly ? undefined : (
           <>
             {canCreate && (
               <button type="button" onClick={openBuilderNew} className="btn-primary">
@@ -365,6 +374,7 @@ export function DashboardClient({
               </button>
             )}
           </>
+          )
         }
       />
 
@@ -372,19 +382,37 @@ export function DashboardClient({
         <div className="mb-4 flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2">
           <CalendarDays className="h-4 w-4 shrink-0 text-slate-400" />
           <DateRangeControl value={dateValue} onChange={setDateValue} />
-          <span className="ml-auto text-[11px] text-slate-400">对声明了时间字段的图表生效</span>
+          <span className="ml-auto text-[11px] text-slate-400">
+            {libraryOnly ? "仅影响预览的日期范围" : "对声明了时间字段的图表生效"}
+          </span>
         </div>
       )}
 
-      <DashboardFilterBar groups={dashboardFilterGroups} values={dashboardValues} onChange={changeDashboardFilter} />
+      {!libraryOnly && (
+        <DashboardFilterBar groups={dashboardFilterGroups} values={dashboardValues} onChange={changeDashboardFilter} />
+      )}
 
-      {editing && (
+      {!libraryOnly && editing && (
         <div className="mb-4 rounded-lg border border-brand-200 bg-brand-50 px-3 py-2 text-[12px] text-brand-900">
           拖动卡片标题栏移动，拖动右下角缩放；松手后自动保存整份布局。调整布局不会重新查询数据。
         </div>
       )}
 
-      {!hasItems ? (
+      {libraryOnly ? (
+        <ChartLibrary
+          embedded
+          open
+          charts={payload.charts}
+          onClose={() => setLibraryOpen(false)}
+          onTogglePin={togglePin}
+          onEdit={openEditor}
+          onAiEdit={canCreate ? openBuilderForChart : undefined}
+          onDelete={deleteChart}
+          onPreview={openPreview}
+          canCreate={canCreate}
+          onCreate={openBuilderNew}
+        />
+      ) : !hasItems ? (
         <section className="card">
           <div className="flex flex-col items-center justify-center px-6 py-16 text-center">
             <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-xl bg-brand-50 text-brand-700">
@@ -453,18 +481,20 @@ export function DashboardClient({
         />
       )}
 
-      <ChartLibrary
-        open={libraryOpen}
-        charts={payload.charts}
-        onClose={() => setLibraryOpen(false)}
-        onTogglePin={togglePin}
-        onEdit={openEditor}
-        onAiEdit={canCreate ? openBuilderForChart : undefined}
-        onDelete={deleteChart}
-        onPreview={openPreview}
-        canCreate={canCreate}
-        onCreate={openBuilderNew}
-      />
+      {!libraryOnly && (
+        <ChartLibrary
+          open={libraryOpen}
+          charts={payload.charts}
+          onClose={() => setLibraryOpen(false)}
+          onTogglePin={togglePin}
+          onEdit={openEditor}
+          onAiEdit={canCreate ? openBuilderForChart : undefined}
+          onDelete={deleteChart}
+          onPreview={openPreview}
+          canCreate={canCreate}
+          onCreate={openBuilderNew}
+        />
+      )}
 
       {editorChart && (
         <ChartEditor
