@@ -76,9 +76,6 @@ export function buildPiSystemPrompt(params: {
     scope: params.scope ?? null,
     today: todayString(),
     hasHistory: params.hasHistory ?? false,
-    // Pi 的本地代码能力由本文件的 LOCAL_CODE_SECTION 单独描述；原沙箱节依赖
-    // sandbox_run_python 平台工具，已不适合新的 worker 架构。
-    sandboxEnabled: false,
   });
 
   let prompt = prefixToolNames(base, platformToolNames(params.user));

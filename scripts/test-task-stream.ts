@@ -625,42 +625,13 @@ test("空输出给出明确文案（不是空字符串）", async () => {
 
 console.log("\n[发给模型的工具返回：紧凑 JSON]");
 
-await test("工具结果不缩进（缩进会白烧 token）", async () => {
-  const { adaptTool } = await import("../src/server/agent/pi-tools");
-  const { getToolDef } = await import("../src/server/tools/registry");
-  // 用假上下文：这个工具只要 schema，不会真的执行
-  const ctx = { user: {}, accessPlan: async () => ({}), driver: async () => ({}), audit: () => {} } as never;
-  const tool = adaptTool(getToolDef("list_datasources")!, ctx);
-  const payload = { datasources: [{ id: "d1", name: "a" }, { id: "d2", name: "b" }] };
-  // 直接测序列化规则：缩进版会有换行，紧凑版没有
-  const compact = JSON.stringify(payload);
-  const pretty = JSON.stringify(payload, null, 2);
-  assert.ok(!compact.includes("\n"), "紧凑 JSON 不应含换行");
-  assert.ok(compact.length < pretty.length, "紧凑应比缩进短");
-  void tool;
-});
-
-await test("紧凑 JSON 解析后与原对象完全一致（不丢字段）", async () => {
-  const payload = {
-    tables: Array.from({ length: 10 }, (_, i) => ({ objectId: `o${i}`, name: `t${i}`, matchReasons: [{ kind: "name", text: "x" }] })),
-    unmatchedTokens: ["a", "b"],
-  };
-  const compact = JSON.stringify(payload);
-  assert.deepEqual(JSON.parse(compact), payload);
-  assert.equal(compact.length < JSON.stringify(payload, null, 2).length, true);
-});
-
-await test("pi-tools 的返回文本不含换行缩进（回归：曾用 null,2 撑大 72%）", async () => {
-  // 读源码断言：防止有人把 JSON.stringify(data) 改回 JSON.stringify(data, null, 2)
-  //
-  // 注意：必须先剥掉注释再匹配。注释里为了说明「此前用 JSON.stringify(data, null, 2)」
-  // 本来就含有这段文本，直接正则会命中它而误报（曾因此让本用例假失败）。
+await test("MCP 工具返回文本仍使用紧凑 JSON（不缩进）", async () => {
   const { readFileSync } = await import("node:fs");
   const { join } = await import("node:path");
-  const raw = readFileSync(join(import.meta.dirname, "..", "src/server/agent/pi-tools.ts"), "utf8");
+  const raw = readFileSync(join(import.meta.dirname, "..", "src/server/mcp/server.ts"), "utf8");
   const src = raw.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
   const calls = src.match(/JSON\.stringify\([^)]*\)/g) ?? [];
-  const pretty = calls.filter((c) => c.includes("null, 2") && c.includes("data"));
+  const pretty = calls.filter((c) => c.includes("null, 2") && c.includes("result.data"));
   assert.equal(pretty.length, 0, `工具返回不应缩进，发现：${pretty.join("; ")}`);
 });
 

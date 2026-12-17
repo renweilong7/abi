@@ -79,16 +79,15 @@ npm run db:workspace        # 创建 writer / runner 两个低权限角色并打
 
 ### 3.1 让 Agent 继续用 Python 分析、生成报表
 
-内置 Agent 默认在隔离沙箱里运行 Pi RPC worker（`ABI_AGENT_WORKER=1`）：平台数据仍通过
+内置 Agent 在隔离沙箱里运行 Pi RPC worker：平台数据仍通过
 `execute_sql` 获取，需要进一步分析时用 `sandbox_load_data(runId)` 把结果加载到 `/workspace` 的 CSV，
 在沙箱里直接用 Pi 的 bash / 文件工具与 Python 分析，再用 `sandbox_publish_artifact(path)` 发布；
 产物在回答下方预览 / 下载。数据仍然经过上面同一套权限与脱敏；`full` 模式沿用 20 万行导出上限。
 `ask_user` 由 Pi 扩展 UI 提供，问题卡与继续执行仍走原来的 `/api/conversations/turn/answer`。
 
 代码执行能力只对 ask 模式 + `sandbox:use` 用户开放；治理模式也使用同一套 Pi worker，但只拿治理工具，
-不开放 SQL / 本地代码。没有配置沙箱或设置 `ABI_AGENT_WORKER=0` 时会回退旧的 app 内运行时，
-旧路径使用 `sandbox_run_python` 平台工具。部署、隔离边界、内部 token / LLM 代理和权限说明见
-[sandbox.md](sandbox.md)。
+不开放 SQL / 本地代码。旧 app 内 Pi SDK 运行时已删除；未配置沙箱时内置 Agent 无法运行。
+部署、隔离边界、内部 token / LLM 代理和权限说明见 [sandbox.md](sandbox.md)。
 
 ---
 
@@ -119,22 +118,22 @@ ABI_MCP_TOKEN=abi_pat_xxx npm run mcp:stdio
 ```bash
 # DB 用例需要一个测试用 PostgreSQL（每个脚本建自己的 schema，不会碰平台库 public）
 ABI_TEST_DB_URL=postgres://postgres:<pw>@127.0.0.1:5432/abi_test npm test
-# 28 组单元测试，覆盖：
+# 27 组单元测试，覆盖：
                 #   SQL 闸门 / AST / 行级过滤 / 列级遮蔽 / 授权匹配
                 #   检索词表与元数据搜索 · 业务口径召回 · 表级默认筛选改写与宽表下推
                 #   业务粒度 · 结果工作区 · 导出 · 会话与轮次持久化 · 个人令牌 · 设置
                 #   Agent 事件折叠与轨迹 · ask_user 状态机 · 前端会话流帧解析
-npm run test:agent   # 端到端 Agent 测试（需要可用的大模型）
+# 端到端 Pi worker 验证需要 Docker Compose + 真实模型；步骤见 docs/sandbox.md §6
 ```
 
 **当前测试没有覆盖的范围**（上线前需自行补验）：
 
 - 并发：未做多用户并发压测，也未验证同一数据源被多个会话同时问数时的表现；
 - 数据量：仅在千行量级的测试库上验证，未在百万行以上的真实表上验证执行耗时与内存；
-- 外部依赖：真实大模型的调用成功率、模型输出的鲁棒性只有 `test:agent` 一条端到端用例；
+- 外部依赖：真实大模型的调用成功率、模型输出的鲁棒性需要 Compose + 真实模型按 [sandbox.md](sandbox.md) §6 手工验证；
 - 部署形态：平台元数据库使用 PostgreSQL，Docker Compose 部署可用；但轮次/提问/提案的等待状态仍在进程内存里，**多实例横向扩容（需要 sticky routing 或外置状态）未验证**；
 - 数据源：MySQL / PostgreSQL / ClickHouse 的连接与扫描由对应驱动实现，但上述测试以 SQLite 测试库为主。
 
-> 单元测试脚本数量以 `package.json` 的 `test` 字段为准（`scripts/test-*.ts`，其中 `test-agent-e2e.ts` 不在 `npm test` 里）。
+> 单元测试脚本数量以 `package.json` 的 `test` 字段为准（`scripts/test-*.ts`）。
 
 ---

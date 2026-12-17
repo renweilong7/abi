@@ -16,7 +16,7 @@ import { governInspectTool } from "@/server/tools/govern-inspect";
 import { availableGovernTools, type GovernTool } from "@/server/agent/govern-tools";
 import { sandboxLoadDataTool, sandboxPublishArtifactTool } from "@/server/agent/sandbox-tools";
 import { isSandboxConfigured } from "@/server/sandbox/config";
-import type { ProposalToolApi } from "@/server/agent/propose-governance";
+import type { ProposalToolApi } from "@/server/govern/proposal-api";
 import type { ToolContext } from "@/server/tools/context";
 
 export type AgentToolProfile = {

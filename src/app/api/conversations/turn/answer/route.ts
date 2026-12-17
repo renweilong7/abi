@@ -4,10 +4,9 @@
  *   POST /api/conversations/turn/answer
  *   { conversationId, turnId, questionId, answer }
  *
- * 为什么不是一个普通 JSON 接口：
- *   用户答完之后模型会接着往下查（可能好几十秒），这些进度必须继续推给同一个界面。
- *   所以这里把答复交给等待中的 `ask_user`，然后立刻返回一轮「继续执行」的 SSE 流
- *   （不带 `turn_start`：对用户来说这仍是同一轮的中间过程，不是新的一轮）。
+ * 用户答完之后模型会接着往下查，进度继续推在**原来那条 SSE** 上。
+ * 本接口只负责把答复交给等待中的 ask_user / Pi extension UI，然后返回 accepted；
+ * 不新开一条流，也不重跑这一轮。
  *
  * 错误语义：
  *   - 404 会话 / 轮次不存在
@@ -20,10 +19,8 @@ import { fail } from "@/server/http";
 import { z } from "zod";
 import { getPendingQuestion, submitAnswer } from "@/server/agent/ask-user";
 import { getRunningTurn, unregisterRunningTurn } from "@/server/agent/turn-registry";
-import { getLiveSession } from "@/server/agent/turn-session";
 import { isPiWorkerLive } from "@/server/agent/pi-worker-live";
-import { finishTurn, getConversation, getTurn, normalizeMode } from "@/server/agent/turns";
-import { resumeTurnStream } from "@/server/agent/turn-runner";
+import { finishTurn, getConversation, getTurn } from "@/server/agent/turns";
 
 export const maxDuration = 300;
 export const dynamic = "force-dynamic";
@@ -46,8 +43,7 @@ export async function POST(req: NextRequest) {
   if (!parsed.success) return fail(400, parsed.error.issues[0]?.message ?? "参数不合法");
   const { conversationId, turnId, questionId, answer } = parsed.data;
 
-  const conv = await getConversation(conversationId, user.id);
-  if (!conv) return fail(404, "会话不存在");
+  if (!(await getConversation(conversationId, user.id))) return fail(404, "会话不存在");
   const turn = await getTurn(turnId, user.id);
   if (!turn || turn.conversationId !== conversationId) return fail(404, "轮次不存在");
 
@@ -64,7 +60,7 @@ export async function POST(req: NextRequest) {
      */
     console.warn(
       `[turn/answer] 410 无进行中的轮次 conversation=${conversationId} turn=${turnId} ` +
-        `running=${running ? running.turnId : "none"} live=${Boolean(getLiveSession(turnId) || isPiWorkerLive(turnId))} ` +
+        `running=${running ? running.turnId : "none"} live=${Boolean(isPiWorkerLive(turnId))} ` +
         `pending=${getPendingQuestion(conversationId)?.id ?? "none"}`,
     );
     const message = "这一轮的执行已经中断（服务可能重启过），请重新提问";
@@ -83,7 +79,7 @@ export async function POST(req: NextRequest) {
   if (!accepted) {
     // 已经不在等这个答案：可能超时了、被另一个标签页答掉了，或者这一轮已经结束
     const stillPending = Boolean(getPendingQuestion(conversationId));
-    const stillLive = Boolean(getLiveSession(turnId) || isPiWorkerLive(turnId));
+    const stillLive = Boolean(isPiWorkerLive(turnId));
     console.warn(
       `[turn/answer] 409 答复未被接受 conversation=${conversationId} turn=${turnId} question=${questionId} ` +
         `running=${running.turnId} pending=${getPendingQuestion(conversationId)?.id ?? "none"} live=${stillLive}`,
@@ -100,35 +96,16 @@ export async function POST(req: NextRequest) {
   }
 
   /**
-   * 进程内还有活的 session ⇒ 答复已被吸收，原 `prompt()` 继续跑。
-   *
-   * 这里**绝对不能**再跑 `runTask`：那会建出第二个 session 与本轮抢上下文，
-   * 正是修复前「模型重复提问 + 成果互相覆盖 + 轮次卡在 running」的根因。
-   * 前端继续读它已经挂着的流即可（`GET /turn?stream=1` 或最初提问那条流）。
+   * 答复已被等待中的 Pi worker 吸收；前端继续读它已经挂着的 SSE 即可。
+   * 旧 app 内 SDK 的续跑路径已彻底删除；app 重启后没有活跃 worker 的轮次不能接续。
    */
-  if (getLiveSession(turnId) || isPiWorkerLive(turnId)) {
-    return Response.json({ accepted: true, resuming: true });
+  if (isPiWorkerLive(turnId)) {
+    return Response.json({ accepted: true });
   }
 
-  /**
-   * 进程重启过：内存里的 session 与等待都已消失，这一轮无法从当前上下文继续。
-   *
-   * 用落库的消息重建 session 续跑（慢路径）。注意**不再返回执行流**：
-   * 执行由这个请求内部驱动，事件进总线，前端通过 `?stream=1` 跟。
-   */
-  const stream = await resumeTurnStream({
-    userId: user.id,
-    turnId,
-    conversationId,
-    user,
-    signal: req.signal,
-    // 续跑沿用会话的模式：治理轮次不能因为「续跑」突然拿到问数工具
-    mode: normalizeMode(conv.mode),
-    hasLiveSession: false,
-  });
-
-  if (!stream) return fail(410, "这一轮的执行已经中断（服务可能重启过），请重新提问");
-  return stream;
+  const message = "这一轮的执行已经中断（服务可能重启过），请重新提问";
+  await persistOrphanedTurn(turnId, conversationId, message);
+  return fail(410, message);
 }
 
 /**

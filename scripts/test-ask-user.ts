@@ -5,7 +5,6 @@
  *
  * 覆盖：
  *   - **不进 MCP**：`ALL_TOOLS` / tools/list 里没有 ask_user（外部 Agent 自带提问能力，暴露会冲突）
- *   - 工具只有内置 Agent 注册：`abiToolsExtension` 在 ctx.ask 缺失时不注册 ask_user
  *   - 状态机：提问 → 答复 / 超时 / 中止 / 本轮结束 / 无人可问 / 连续提问上限 / 并发只允许一个
  *   - 答复幂等：同一个问题第二次提交返回 false
  *   - 提示词里写了「能查到的不问」
@@ -23,9 +22,7 @@ import {
   type AskSink,
   type QuestionEvent,
 } from "../src/server/agent/ask-user";
-import { adaptAskUserTool, abiToolsExtension } from "../src/server/agent/pi-tools";
 import { buildAgentSystemPrompt } from "../src/server/agent/system-prompt";
-import type { ToolContext } from "../src/server/tools/context";
 import type { SessionUser } from "../src/server/auth";
 
 let passed = 0;
@@ -73,30 +70,6 @@ await test("tools/list 的描述里没有 ask_user 的 schema", () => {
   for (const name of ["list_datasources", "execute_sql", "export_data"]) {
     assert.ok(described.includes(name), `MCP 丢了 ${name}`);
   }
-});
-
-await test("没有提问通道时，Pi 扩展不注册 ask_user", () => {
-  const registered: string[] = [];
-  const pi = { registerTool: (t: { name: string }) => registered.push(t.name) } as never;
-  const ctx = { user: asUser } as ToolContext; // 无 ask
-  abiToolsExtension(ctx)(pi);
-  assert.equal(registered.includes("ask_user"), false);
-  assert.ok(registered.length >= 8, "ABI 数据工具应当仍然全部注册");
-});
-
-await test("有提问通道时，Pi 扩展额外注册 ask_user", () => {
-  const registered: string[] = [];
-  const pi = { registerTool: (t: { name: string }) => registered.push(t.name) } as never;
-  const ctx = { user: asUser, ask: async () => ({ status: "unanswered" as const, reason: "unavailable" as const, message: "" }) };
-  abiToolsExtension(ctx as unknown as ToolContext)(pi);
-  assert.ok(registered.includes("ask_user"));
-});
-
-await test("ask_user 工具的入参 schema 能转成 JSON Schema（Pi 侧不会不可用）", () => {
-  const tool = adaptAskUserTool({ user: asUser } as ToolContext);
-  const schema = tool.parameters as { properties?: Record<string, unknown> };
-  assert.ok(schema.properties?.question, "缺少 question 参数");
-  assert.ok(schema.properties?.options, "缺少 options 参数");
 });
 
 /* ================================================================== 状态机 */

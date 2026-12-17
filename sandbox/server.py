@@ -5,7 +5,7 @@ ABI 代码沙箱服务（自托管）
 worker，并把工作区里的文件上传 / 下载给 ABI 应用。服务本身只做四件事：
 
   1. 按会话创建一个**独立的 Docker 容器**（每个会话一个容器）
-  2. 在该容器里执行 Python / 读写工作区文件 / 托管 Pi RPC worker
+  2. 在该容器里托管 Pi RPC worker / 读写工作区文件
   3. 按空闲 TTL 回收容器（持久工作区卷保留）
   4. 通过 WebSocket 把 app 与容器内 Pi worker 的 JSONL stdin/stdout 连通
 
@@ -27,7 +27,6 @@ worker，并把工作区里的文件上传 / 下载给 ABI 应用。服务本身
 API（Bearer 鉴权，`SANDBOX_TOKEN`）：
 
   POST   /v1/sessions                       创建会话（body: {workspaceKey}）
-  POST   /v1/sessions/{id}/python           执行 Python 代码
   PUT    /v1/sessions/{id}/files?path=...   上传文件（原始 body）
   GET    /v1/sessions/{id}/files?path=...   下载文件
   GET    /v1/sessions/{id}/files            列出工作区文件
@@ -72,9 +71,6 @@ SESSION_TTL_SECONDS = int(os.environ.get("SANDBOX_SESSION_TTL_SECONDS", str(30 *
 MAX_SESSION_LIFETIME_SECONDS = int(os.environ.get("SANDBOX_MAX_SESSION_LIFETIME_SECONDS", str(2 * 60 * 60)))
 MAX_UPLOAD_BYTES = int(os.environ.get("SANDBOX_MAX_UPLOAD_BYTES", str(128 * 1024 * 1024)))
 MAX_DOWNLOAD_BYTES = int(os.environ.get("SANDBOX_MAX_DOWNLOAD_BYTES", str(25 * 1024 * 1024)))
-MAX_EXEC_TIMEOUT_SECONDS = int(os.environ.get("SANDBOX_MAX_EXEC_TIMEOUT_SECONDS", "120"))
-MAX_CODE_BYTES = int(os.environ.get("SANDBOX_MAX_CODE_BYTES", str(200 * 1024)))
-MAX_OUTPUT_BYTES = int(os.environ.get("SANDBOX_MAX_OUTPUT_BYTES", str(256 * 1024)))
 MAX_WORKSPACE_FILES = int(os.environ.get("SANDBOX_MAX_WORKSPACE_FILES", "200"))
 
 WORKSPACE = "/workspace"
@@ -460,11 +456,6 @@ class SandboxManager:
             stdout, stderr = output, b""
         return int(code or 0), stdout or b"", stderr or b""
 
-    def _mkdirs(self, session: SandboxSession, rel_path: str) -> None:
-        parent = posixpath.dirname(rel_path)
-        if parent:
-            self._exec(session, ["mkdir", "-p", parent])
-
     def _exec_with_stdin(self, session: SandboxSession, cmd: list[str], chunks) -> int:
         """用 docker exec 的 stdin 写入容器（read_only rootfs 下 archive API 不可用）。"""
         container = self._container(session)
@@ -651,82 +642,6 @@ class SandboxManager:
             raise ValueError("文件过大")
         return data
 
-    # ---- 执行 ----
-
-    def exec_python(self, session: SandboxSession, code: str, timeout_seconds: int) -> dict[str, Any]:
-        container = self._container(session)
-        name = f".abi/exec-{secrets.token_hex(8)}.py"
-        started = time.time()
-        timed_out = False
-        output_truncated = False
-        try:
-            self._mkdirs(session, name)
-            self.put_bytes(session, name, code.encode("utf-8"))
-            cmd = [
-                "timeout",
-                "-s",
-                "KILL",
-                f"{timeout_seconds}s",
-                "python3",
-                "-B",
-                "-s",
-                name,
-            ]
-            exec_id = self.client.api.exec_create(
-                container.id,
-                cmd,
-                workdir=WORKSPACE,
-                user=f"{SANDBOX_UID}:{SANDBOX_GID}",
-                environment={
-                    "PATH": "/usr/local/bin:/usr/bin:/bin",
-                    "HOME": "/tmp",
-                    "TMPDIR": "/tmp",
-                    "MPLCONFIGDIR": "/tmp/mpl",
-                    "MPLBACKEND": "Agg",
-                    "PYTHONPATH": WORKSPACE,
-                    "PYTHONDONTWRITEBYTECODE": "1",
-                    "PYTHONUNBUFFERED": "1",
-                    "PYTHONIOENCODING": "utf-8",
-                    "LANG": "C.UTF-8",
-                    "LC_ALL": "C.UTF-8",
-                },
-            )["Id"]
-            out_buf = bytearray()
-            err_buf = bytearray()
-            stream = self.client.api.exec_start(exec_id, stream=True, demux=True)
-            for stdout, stderr in stream:
-                if stdout:
-                    if len(out_buf) < MAX_OUTPUT_BYTES:
-                        out_buf.extend(stdout[: MAX_OUTPUT_BYTES - len(out_buf)])
-                    if len(out_buf) >= MAX_OUTPUT_BYTES:
-                        output_truncated = True
-                if stderr:
-                    if len(err_buf) < MAX_OUTPUT_BYTES:
-                        err_buf.extend(stderr[: MAX_OUTPUT_BYTES - len(err_buf)])
-                    if len(err_buf) >= MAX_OUTPUT_BYTES:
-                        output_truncated = True
-            info = self.client.api.exec_inspect(exec_id)
-            exit_code = int(info.get("ExitCode") if info.get("ExitCode") is not None else -1)
-            if exit_code in (124, 137):
-                timed_out = True
-            return {
-                "exitCode": exit_code,
-                "stdout": bytes(out_buf).decode("utf-8", "replace"),
-                "stderr": bytes(err_buf).decode("utf-8", "replace"),
-                "timedOut": timed_out,
-                "outputTruncated": output_truncated,
-                "durationMs": int((time.time() - started) * 1000),
-            }
-        finally:
-            try:
-                # 临时脚本由 sandbox 用户创建，也用 sandbox 用户删除
-                self._container(session).exec_run(
-                    ["rm", "-f", name],
-                    user=f"{SANDBOX_UID}:{SANDBOX_GID}",
-                    workdir=WORKSPACE,
-                )
-            except Exception:
-                pass
 
 
 # ------------------------------------------------------------------ 全局管理器 / 生命周期
@@ -861,43 +776,6 @@ async def _get_session(sid: str) -> SandboxSession:
         return _manager().get_session(sid)
     except KeyError:
         raise HTTPException(status_code=404, detail="沙箱会话不存在（可能已过期）")
-
-
-@app.post("/v1/sessions/{sid}/python", dependencies=[Depends(_require_token)])
-async def run_python(sid: str, body: dict[str, Any]):
-    code = body.get("code")
-    if not isinstance(code, str) or not code.strip():
-        raise HTTPException(status_code=400, detail="code 不能为空")
-    if len(code.encode("utf-8")) > MAX_CODE_BYTES:
-        raise HTTPException(status_code=413, detail="代码过长")
-    try:
-        timeout_seconds = int(body.get("timeoutMs") or 30_000) // 1000
-    except (TypeError, ValueError):
-        timeout_seconds = 30
-    timeout_seconds = max(1, min(MAX_EXEC_TIMEOUT_SECONDS, timeout_seconds))
-
-    session = await _get_session(sid)
-    async with session.lock:
-        session.touch()
-        try:
-            result = await asyncio.wait_for(
-                asyncio.to_thread(_manager().exec_python, session, code, timeout_seconds),
-                timeout=timeout_seconds + 20,
-            )
-        except asyncio.TimeoutError:
-            # 容器内 timeout 已经兜了一层；进程若仍不返回，直接销毁容器保证资源释放
-            await asyncio.to_thread(_manager().remove_container, sid)
-            raise HTTPException(status_code=504, detail="沙箱执行超时，会话已销毁")
-        except (NotFound, DockerException) as e:
-            raise HTTPException(status_code=502, detail=f"沙箱执行失败：{str(e)[:300]}")
-        except Exception as e:
-            raise HTTPException(status_code=502, detail=f"沙箱执行失败：{str(e)[:300]}")
-        try:
-            files = await asyncio.to_thread(_manager().list_files, session)
-        except Exception:
-            files = []
-        session.touch()
-        return {**result, "files": files}
 
 
 @app.put("/v1/sessions/{sid}/files", dependencies=[Depends(_require_token)])

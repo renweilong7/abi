@@ -21,13 +21,14 @@ Next.js 16 (App Router) + React 19 + TypeScript
 └── 存储         PostgreSQL（平台元数据库 + 独立结果工作区 database）+ Drizzle ORM；业务数据始终留在源库
 ```
 
-工具定义只在一处：`server/tools/` 里的 `ToolDef`。MCP（`server/mcp`）与内置 Agent（`server/agent/pi-tools.ts`）
-都从 `ALL_TOOLS` 取同一份实现，不会出现「MCP 能用的工具 Agent 用不了」。
+工具定义只在一处：`server/tools/` 里的 `ToolDef`。公开 MCP（`server/mcp`）与内置 Agent 的
+内部 MCP profile（`/api/agent/mcp`）都从 `ALL_TOOLS` 取同一份实现，不会出现「MCP 能用的工具
+Agent 用不了」；内部 profile 另加数据/产物桥与治理工具。
 
 内置 Agent 默认运行在沙箱里的 Pi CLI RPC worker 中，平台工具通过内部 `/api/agent/mcp` 接回 app；
 公开 `/api/mcp` 不变。内部工具包括数据 / 产物桥（`sandbox_load_data` / `sandbox_publish_artifact`）与治理工具；
 `ask_user` 由沙箱镜像里的 Pi 扩展提供，通过 RPC `extension_ui_request` 桥回现有问题卡。
-旧运行时回退路径仍保留 `sandbox_run_python`。代码执行、鉴权、LLM 代理与隔离边界见
+旧的 app 内 Pi SDK 运行时与 `sandbox_run_python` 平台工具已经删除。代码执行、鉴权、LLM 代理与隔离边界见
 [sandbox.md](sandbox.md)。
 
 ---

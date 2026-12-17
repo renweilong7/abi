@@ -28,16 +28,6 @@ export type SandboxFile = {
   size: number;
 };
 
-export type SandboxExecResult = {
-  exitCode: number;
-  stdout: string;
-  stderr: string;
-  timedOut: boolean;
-  outputTruncated: boolean;
-  durationMs: number;
-  files: SandboxFile[];
-};
-
 type RequestOptions = {
   signal?: AbortSignal;
   timeoutMs?: number;
@@ -122,30 +112,6 @@ export async function createSandboxSession(
       { ...opts, timeoutMs: 30_000 },
     );
     return await parseJson<SandboxSessionInfo>(res);
-  } catch (e) {
-    wrapNetworkError(e);
-  }
-}
-
-export async function runSandboxPython(
-  cfg: SandboxConfig,
-  sessionId: string,
-  code: string,
-  timeoutMs: number,
-  opts: RequestOptions = {},
-): Promise<SandboxExecResult> {
-  try {
-    const res = await sandboxFetch(
-      cfg,
-      `/v1/sessions/${encodeURIComponent(sessionId)}/python`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ code, timeoutMs }),
-      },
-      { ...opts, timeoutMs: Math.min(cfg.maxExecTimeoutMs, Math.max(1000, timeoutMs)) + 20_000 },
-    );
-    return await parseJson<SandboxExecResult>(res);
   } catch (e) {
     wrapNetworkError(e);
   }

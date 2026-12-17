@@ -12,7 +12,7 @@ import { authenticateAgentIdentity } from "@/server/mcp/agent-auth";
 import { buildAgentToolProfile } from "@/server/mcp/agent-tools";
 import { handleRpc } from "@/server/mcp/server";
 import { getRunningTurn } from "@/server/agent/turn-registry";
-import type { ProposalToolApi } from "@/server/agent/propose-governance";
+import type { ProposalToolApi } from "@/server/govern/proposal-api";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 900;

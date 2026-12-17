@@ -95,8 +95,8 @@
 | `ask_user` | **最后手段**：需求有歧义 / 口径有多种合理做法 / 代价很高需确认。平台查得到的一律不问 |
 
 内置 Agent 默认在沙箱里运行 Pi RPC worker：平台工具走内部 MCP，模型可用沙箱里的 Python / bash
-（ask + `sandbox:use`）；治理模式也使用同一套 worker，但只有治理工具。旧运行时回退时仍保留
-`sandbox_run_python` 等沙箱工具。`ask_user` 通过 Pi 扩展 UI 接回现有问题卡。隔离、数据边界与部署见
+（ask + `sandbox:use`）；治理模式也使用同一套 worker，但只有治理工具。旧的 app 内运行时已删除。
+`ask_user` 通过 Pi 扩展 UI 接回现有问题卡。隔离、数据边界与部署见
 [sandbox.md](sandbox.md)。
 
 **执行过程是可见的**：每一步工具调用都实时推给前端（服务端 SSE），界面上有一条「实时活动条」

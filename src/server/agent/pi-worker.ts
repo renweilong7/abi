@@ -14,7 +14,7 @@
 import { createHash } from "node:crypto";
 import WebSocket, { type RawData } from "ws";
 import { resolveLlm } from "@/server/llm/client";
-import { getSandboxConfig, isSandboxConfigured } from "@/server/sandbox/config";
+import { getSandboxConfig } from "@/server/sandbox/config";
 import {
   SandboxError,
   putSandboxAgentConfig,
@@ -34,7 +34,7 @@ import {
   type RunAgentParams,
   type RunAgentResult,
   type ToolRunDetail,
-} from "./sdk";
+} from "./agent-contract";
 import { buildPiSystemPrompt, localCodeEnabledFor } from "./pi-prompt";
 import {
   askUser,
@@ -61,11 +61,6 @@ const TOOL_EXCLUDE_FOR_NO_LOCAL = "read,bash,edit,write,grep,find,ls,powershell"
 type TokenEntry = { token: string; mode: ConversationMode };
 type GlobalPiTokens = { __abiPiAgentTokens?: Map<string, TokenEntry> };
 const globalForPiTokens = globalThis as unknown as GlobalPiTokens;
-
-/** 功能开关：默认关闭，设置 ABI_AGENT_WORKER=1 后启用新运行时 */
-export function shouldUsePiWorker(): boolean {
-  return process.env.ABI_AGENT_WORKER === "1" && isSandboxConfigured();
-}
 
 function appBaseUrl(): string {
   return (process.env.ABI_AGENT_APP_URL ?? "http://app:3000").trim().replace(/\/+$/, "");

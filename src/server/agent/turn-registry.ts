@@ -12,7 +12,7 @@
 import type { SessionUser } from "@/server/auth";
 import type { ProposalSession } from "@/server/govern/proposal-broker";
 import type { AskUserSession } from "./ask-user";
-import type { AgentEvent } from "./sdk";
+import type { AgentEvent } from "./agent-contract";
 import { finishTurn } from "./turns";
 import type { TaskInput, TaskOutcome, TaskPhase, TaskStatus, TaskStep, TraceItem } from "./run-stream";
 
@@ -71,7 +71,7 @@ const running = new Map<string, RunningTurn>();
  */
 const byTurn = new Map<string, RunningTurn>();
 
-/** 本轮输入快照（`resuming` 时用来重建 `TaskInput`） */
+/** 本轮输入快照（用于重连 / 排查时的状态回放） */
 export type TurnInputSnapshot = TaskInput;
 
 export type TurnStreamInfo = {

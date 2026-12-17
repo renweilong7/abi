@@ -6,7 +6,7 @@
 #
 # 首次启动前在项目根目录准备 .env（至少要有 POSTGRES_PASSWORD、ABI_DB_PASSWORD、
 # ABI_SECRET）。workspace_writer / workspace_runner 共用 ABI_DB_PASSWORD。
-# 需要内置 Agent 的 Python 分析时再设置 ABI_SANDBOX_TOKEN；不设置则自动关闭该能力。
+# 内置 Agent 的沙箱 Pi worker 需要 ABI_SANDBOX_TOKEN；不设置时 compose 直接报错。
 services:
   postgres:
     image: postgres:16-alpine
@@ -60,16 +60,13 @@ services:
       ABI_LLM_MODEL: ${ABI_LLM_MODEL:-}
       ABI_LLM_MAX_TOKENS: ${ABI_LLM_MAX_TOKENS:-}
       ABI_DB_POOL_MAX: ${ABI_DB_POOL_MAX:-10}
-      # 代码沙箱（内置 Agent 的 Python 分析）：不配置 token 时应用自动关闭该能力
+      # 内置 Agent 的沙箱 Pi worker（token 必填）
       ABI_SANDBOX_URL: ${ABI_SANDBOX_URL:-http://sandbox:8080}
-      ABI_SANDBOX_TOKEN: ${ABI_SANDBOX_TOKEN:-}
+      ABI_SANDBOX_TOKEN: ${ABI_SANDBOX_TOKEN:?请设置 ABI_SANDBOX_TOKEN（内置 Agent 的沙箱 Pi worker 需要）}
       ABI_SANDBOX_SESSION_TTL_SECONDS: ${ABI_SANDBOX_SESSION_TTL_SECONDS:-1800}
-      ABI_SANDBOX_EXEC_TIMEOUT_MS: ${ABI_SANDBOX_EXEC_TIMEOUT_MS:-30000}
-      ABI_SANDBOX_MAX_EXEC_TIMEOUT_MS: ${ABI_SANDBOX_MAX_EXEC_TIMEOUT_MS:-120000}
       ABI_SANDBOX_MAX_INPUT_BYTES: ${ABI_SANDBOX_MAX_INPUT_BYTES:-134217728}
       ABI_ARTIFACT_MAX_BYTES: ${ABI_ARTIFACT_MAX_BYTES:-26214400}
-      # Pi worker 运行时（沙箱内 Pi CLI + 内部 MCP）；设为 0 可回退旧的 app 内 SDK 运行时
-      ABI_AGENT_WORKER: ${ABI_AGENT_WORKER:-1}
+      # Pi worker 运行时（沙箱内 Pi CLI + 内部 MCP）
       ABI_AGENT_APP_URL: ${ABI_AGENT_APP_URL:-http://app:3000}
       ABI_AGENT_TOKEN_TTL_SECONDS: ${ABI_AGENT_TOKEN_TTL_SECONDS:-10800}
     networks:
@@ -100,10 +97,9 @@ services:
       context: ./sandbox
     image: abi-sandbox:local
     environment:
-      SANDBOX_TOKEN: ${ABI_SANDBOX_TOKEN:-}
+      SANDBOX_TOKEN: ${ABI_SANDBOX_TOKEN:?请设置 ABI_SANDBOX_TOKEN（内置 Agent 的沙箱 Pi worker 需要）}
       SANDBOX_IMAGE: abi-sandbox:local
       SANDBOX_SESSION_TTL_SECONDS: ${ABI_SANDBOX_SESSION_TTL_SECONDS:-1800}
-      SANDBOX_MAX_EXEC_TIMEOUT_SECONDS: ${ABI_SANDBOX_MAX_EXEC_TIMEOUT_SECONDS:-120}
       SANDBOX_MAX_UPLOAD_BYTES: ${ABI_SANDBOX_MAX_INPUT_BYTES:-134217728}
       SANDBOX_MAX_DOWNLOAD_BYTES: ${ABI_ARTIFACT_MAX_BYTES:-26214400}
       SANDBOX_MAX_SESSIONS: ${ABI_SANDBOX_MAX_SESSIONS:-8}

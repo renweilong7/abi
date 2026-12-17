@@ -1,11 +1,11 @@
 /**
  * 内置 Agent 的代码沙箱工具
  *
- * 三个工具只做「编排」：把已授权的查询结果送进沙箱、执行 Python、把工作区文件
- * 发布成平台产物。真正的隔离在独立 sandbox 服务里（见 sandbox/server.py）。
+ * 两个平台工具只做「编排」：把已授权的查询结果送进沙箱、把工作区文件发布成平台产物。
+ * 代码执行（Python / bash）已经由沙箱内 Pi worker 的本地工具完成，不再有平台侧的
+ * `sandbox_run_python`。真正的隔离在独立 sandbox 服务里（见 sandbox/server.py）。
  *
- * 刻意**不放进 `ALL_TOOLS`**：代码执行是内置 Agent 增强能力，MCP 外部 Agent
- * 是否需要由后续单独设计；先不扩大 MCP 的暴露面。
+ * 刻意**不放进 `ALL_TOOLS`**：只通过内部 Agent MCP profile 暴露给内置 worker。
  */
 import { z } from "zod";
 import { can } from "@/server/auth";
@@ -13,19 +13,15 @@ import { ToolError, type ToolContext } from "@/server/tools/context";
 import { artifactUsageForTurn, publishArtifact } from "@/server/artifacts/store";
 import { basenameOfPath, isHtmlMime, isPreviewableMime, mimeForFilename, sanitizeArtifactFilename } from "@/server/artifacts/mime";
 import { getSandboxConfig } from "@/server/sandbox/config";
-import { downloadSandboxFile, runSandboxPython, type SandboxExecResult } from "@/server/sandbox/client";
+import { downloadSandboxFile } from "@/server/sandbox/client";
 import { loadRunData } from "@/server/sandbox/data";
 import {
-  destroySandboxContainer,
   markSandboxSessionMissing,
   normalizeSandboxError,
   withSandboxSessionRecovery,
 } from "@/server/sandbox/session";
 import type { ToolExecutionOptions } from "@/server/tools/registry";
 
-/** 一次工具返回给模型的输出上限：防止 print(df) 把上下文撑爆 */
-const MAX_TOOL_STDOUT_CHARS = 20_000;
-const MAX_TOOL_STDERR_CHARS = 12_000;
 const MAX_ARTIFACTS_PER_TURN = 20;
 
 function requireSandboxPermission(ctx: ToolContext): void {
@@ -52,11 +48,6 @@ function normalizeWorkspacePath(raw: string): string {
   }
   if (parts[0] === ".abi") throw new ToolError("不能发布内部路径 .abi", "invalid_input");
   return parts.join("/");
-}
-
-function clip(text: string, max: number): { text: string; truncated: boolean } {
-  if (text.length <= max) return { text, truncated: false };
-  return { text: `${text.slice(0, max)}\n…（已截断，原长 ${text.length} 字符）`, truncated: true };
 }
 
 /* ------------------------------------------------------------------ sandbox_load_data */
@@ -111,95 +102,6 @@ export const sandboxLoadDataTool = {
   },
 };
 
-/* ------------------------------------------------------------------ sandbox_run_python */
-
-export const sandboxRunPythonInput = z
-  .object({
-    code: z
-      .string()
-      .min(1)
-      .describe(
-        "要执行的 Python 3 代码（在 /workspace 下以非 root 用户运行）。" +
-          "用 pandas / numpy / matplotlib / openpyxl / python-pptx / reportlab 等已预装库；" +
-          "需要图表时保存到文件（例如 outputs/chart.png），不要把图片二进制打印出来。",
-      ),
-    timeoutMs: z
-      .number()
-      .int()
-      .min(1000)
-      .max(120_000)
-      .optional()
-      .describe("可选：执行超时（毫秒），默认 30000，最大 120000"),
-  })
-  .strict();
-
-export type SandboxRunPythonInput = z.infer<typeof sandboxRunPythonInput>;
-
-export const sandboxRunPythonTool = {
-  name: "sandbox_run_python",
-  description:
-    "在当前会话的隔离沙箱里执行一段 Python 3 代码，用于数据分析、计算和生成图表/报表文件。" +
-    "工作目录是 /workspace；同一会话的多次调用共享文件（上一轮保存的脚本/图表/CSV 下一轮还在），容器被回收/服务重启后也会挂回同一持久卷，可反复迭代。" +
-    "首先用 sandbox_load_data 把查询结果加载成 CSV，再用 pandas 读取；不要自己构造数据或假设沙箱能访问数据库。" +
-    "沙箱没有外网、没有平台密钥，不能 pip install；可用的库包括 pandas / numpy / matplotlib / seaborn / scipy / scikit-learn / openpyxl / xlsxwriter / python-pptx / reportlab / jinja2 / pyarrow。" +
-    "生成文件后用 sandbox_publish_artifact 发布给用户下载；图表文件建议放 outputs/ 目录。" +
-    "中文图表请设置：plt.rcParams['font.sans-serif'] = ['Noto Sans CJK SC', 'DejaVu Sans']; plt.rcParams['axes.unicode_minus'] = False；" +
-    "生成中文 PDF 可用 reportlab 的 UnicodeCIDFont('STSong-Light')，HTML 报表请内联 CSS/图片（data URI）。" +
-    "stdout/stderr 只用于给模型看的摘要，**不要 print 整张表或整份数据**（终端输出上限 256KB，超出会截断）；需要保存结果请写文件。" +
-    "返回非 0 退出码时看 stderr 修正后重试；超时会终止进程。",
-  input: sandboxRunPythonInput,
-  mutates: false,
-  handler: async (input: SandboxRunPythonInput, ctx: ToolContext, opts?: ToolExecutionOptions) => {
-    requireSandboxPermission(ctx);
-    const cfg = getSandboxConfig()!;
-    const scope = { userId: ctx.user.id, conversationId: ctx.conversationId ?? null, turnId: ctx.turnId ?? null };
-    const timeoutMs = Math.min(cfg.maxExecTimeoutMs, Math.max(1000, input.timeoutMs ?? cfg.execTimeoutMs));
-    let result: SandboxExecResult;
-    try {
-      // 容器被回收/服务重启时，自动按同一工作区重建容器并重试一次；文件不会丢
-      result = await withSandboxSessionRecovery(scope, (sessionId) =>
-        runSandboxPython(cfg, sessionId, input.code, timeoutMs, { signal: opts?.signal }),
-      );
-    } catch (e) {
-      if (opts?.signal?.aborted) {
-        // 用户点了停止：请求已经取消，但沙箱里的进程可能还在跑；销毁会话让容器立即退出
-        await destroySandboxContainer(scope).catch(() => undefined);
-        throw new ToolError("已停止执行，沙箱容器已销毁；下一次调用会挂回同一持久工作区", "execution_failed");
-      }
-      const err = normalizeSandboxError(e);
-      // 404/410 = 会话没了；504 = 服务端硬超时后主动销毁了容器
-      if (err.status === 404 || err.status === 410 || err.status === 504) markSandboxSessionMissing(scope);
-      throw new ToolError(err.message, "execution_failed", [
-        "容器已回收时系统会自动重试并挂回同一工作区；若仍失败，请检查沙箱服务是否可用",
-      ]);
-    }
-
-    const stdout = clip(result.stdout, MAX_TOOL_STDOUT_CHARS);
-    const stderr = clip(result.stderr, MAX_TOOL_STDERR_CHARS);
-    const notes: string[] = [];
-    if (stdout.truncated) notes.push(`stdout 超过 ${MAX_TOOL_STDOUT_CHARS} 字符，已截断；完整内容请让代码写入文件后发布`);
-    if (stderr.truncated) notes.push(`stderr 超过 ${MAX_TOOL_STDERR_CHARS} 字符，已截断`);
-    if (result.outputTruncated) notes.push("沙箱服务的终端输出超过保留上限，部分输出已丢弃");
-    if (result.timedOut) notes.push("执行超时，进程已被终止；请缩小数据量或拆分步骤");
-
-    return {
-      status: result.exitCode === 0 ? "success" : "error",
-      exitCode: result.exitCode,
-      stdout: stdout.text,
-      stderr: stderr.text,
-      timedOut: result.timedOut,
-      durationMs: result.durationMs,
-      files: result.files.slice(0, 100),
-      fileCount: result.files.length,
-      notes,
-      message:
-        result.exitCode === 0
-          ? "Python 执行完成。需要交付给用户下载的文件，请调用 sandbox_publish_artifact。"
-          : "Python 执行失败，请根据 stderr 修改脚本后重试。",
-    };
-  },
-};
-
 /* ------------------------------------------------------------------ sandbox_publish_artifact */
 
 export const sandboxPublishArtifactInput = z
@@ -251,14 +153,14 @@ export const sandboxPublishArtifactTool = {
       }
       if (err.status === 422) {
         throw new ToolError(`沙箱工作区里找不到文件 ${path}`, "not_found", [
-          "确认 path 是 sandbox_run_python 实际写出的文件（可以用 Python os.listdir 查看）",
+          "确认 path 是 Pi 在 /workspace 里实际写出的文件（可以在 bash 里用 ls 查看）",
         ]);
       }
       if (err.status === 413) {
         throw new ToolError(err.message, "invalid_input", ["产物超过大小上限；请聚合/压缩，或改用 export_data 导出 CSV"]);
       }
       throw new ToolError(`读取沙箱文件失败：${err.message}`, "execution_failed", [
-        "确认 path 是 sandbox_run_python 实际写出的文件（可以用 Python os.listdir 查看）",
+        "确认 path 是 Pi 在 /workspace 里实际写出的文件（可以在 bash 里用 ls 查看）",
       ]);
     }
 
