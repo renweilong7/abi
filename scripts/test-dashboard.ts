@@ -362,6 +362,33 @@ try {
   assert.equal(typeof toolResult.chartId, "string");
   assert.equal((toolResult.preview?.rowCount ?? 0) > 0, true);
 
+  const { executeSql } = await import("../src/server/tools/execute-sql");
+  const { chartRunContextTool } = await import("../src/server/agent/chart-tools");
+  const chatRun = await executeSql(
+    {
+      datasourceId: dsId,
+      sql: "SELECT o.region, COUNT(*) AS cnt FROM orders o GROUP BY o.region ORDER BY 1",
+      previewRows: 20,
+      purpose: "preview",
+      label: "问数结果",
+    },
+    toolCtx,
+  );
+  assert.equal(chatRun.status, "success");
+  const runContext = (await chartRunContextTool.handler({ runId: chatRun.runId }, toolCtx)) as {
+    runId: string;
+    datasourceId: string;
+    inputSql: string;
+    columns: { name: string; type: string }[];
+    totalRows: number;
+  };
+  assert.equal(runContext.runId, chatRun.runId);
+  assert.equal(runContext.datasourceId, dsId);
+  assert.match(runContext.inputSql, /SELECT o\.region, COUNT\(\*\) AS cnt/);
+  assert.equal(runContext.columns.some((c) => c.name === "cnt"), true);
+  assert.equal(runContext.totalRows, 2);
+  await assert.rejects(() => chartRunContextTool.handler({ runId: "run_missing" }, toolCtx), /不存在/);
+
   /* ---------------------------------------------------------------- 删除 */
   console.log("[看板] 软删除图表");
   const beforeDelete = await getDashboardPayload(user);

@@ -16,6 +16,7 @@ import { api, useToast } from "@/components/ui/toast";
 import { cn } from "@/components/ui/cn";
 import type { DashboardPayload, DatePreset, DateRangeValue } from "@/types/dashboard";
 import { DATE_PRESETS } from "@/types/dashboard";
+import { chartBuildPromptFromSeed, takeChartBuildSeed } from "@/lib/chart-build-seed";
 import { DashboardGrid, buildLayoutItems, type GridLayoutItem } from "./dashboard-grid";
 import { ChartLibrary } from "./chart-library";
 import { ChartBuilder } from "./chart-builder";
@@ -124,10 +125,12 @@ export function DashboardClient({
   const [libraryOpen, setLibraryOpen] = useState(false);
   const [builderOpen, setBuilderOpen] = useState(false);
   const [builderTargetId, setBuilderTargetId] = useState<string | null>(null);
+  const [builderInitialPrompt, setBuilderInitialPrompt] = useState<string | undefined>(undefined);
   const [editorChartId, setEditorChartId] = useState<string | null>(null);
   const [savingLayout, setSavingLayout] = useState(false);
   const [layout, setLayout] = useState<GridLayoutItem[]>(() => buildLayoutItems(initialPayload.items, initialPayload.charts));
   const knownIds = useRef(new Set(initialPayload.charts.map((c) => c.id)));
+  const seedChecked = useRef(false);
 
   const timeZone = useState(() => {
     try {
@@ -146,6 +149,25 @@ export function DashboardClient({
   useEffect(() => {
     setLayout(buildLayoutItems(payload.items, payload.charts));
   }, [payload]);
+
+  // 从chat的「做成图表」跳转过来：读取一次 seed，打开 chart 建图工作区
+  useEffect(() => {
+    if (seedChecked.current) return;
+    seedChecked.current = true;
+    if (!canCreate) return;
+    const seed = takeChartBuildSeed();
+    if (!seed) return;
+    setLibraryOpen(false);
+    setEditorChartId(null);
+    setBuilderTargetId(null);
+    setBuilderInitialPrompt(chartBuildPromptFromSeed(seed));
+    setBuilderOpen(true);
+    toast.push({
+      kind: "info",
+      title: "已带入问数结果",
+      description: "请确认描述后发送；AI 会通过 get_query_run 读取原始 SQL 并重新提炼筛选条件。",
+    });
+  }, [canCreate, toast]);
 
   const refreshDashboard = useCallback(async (): Promise<DashboardPayload> => {
     const next = await api<DashboardPayload>("/api/dashboards/default");
@@ -218,6 +240,7 @@ export function DashboardClient({
     setLibraryOpen(false);
     setEditorChartId(null);
     setBuilderTargetId(null);
+    setBuilderInitialPrompt(undefined);
     setBuilderOpen(true);
   }, []);
   const deleteChart = useCallback(
@@ -235,6 +258,7 @@ export function DashboardClient({
   const openBuilderForChart = useCallback((chartId: string) => {
     setLibraryOpen(false);
     setEditorChartId(null);
+    setBuilderInitialPrompt(undefined);
     setBuilderTargetId(chartId);
     setBuilderOpen(true);
   }, []);
@@ -379,13 +403,16 @@ export function DashboardClient({
       <ChartBuilder
         open={builderOpen}
         targetChart={builderTarget}
+        initialPrompt={builderInitialPrompt}
         onClose={() => {
           setBuilderOpen(false);
           setBuilderTargetId(null);
+          setBuilderInitialPrompt(undefined);
         }}
         onOpenLibrary={() => {
           setBuilderOpen(false);
           setBuilderTargetId(null);
+          setBuilderInitialPrompt(undefined);
           setLibraryOpen(true);
         }}
         onTurnFinished={() => {

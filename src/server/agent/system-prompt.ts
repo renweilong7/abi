@@ -234,6 +234,7 @@ function buildChartSystemPrompt(opts: AgentPromptOptions): string {
     "- 用 list_datasources / search_assets / browse_catalog / get_table_detail / get_table_relations 找表、字段、业务口径、事件时间字段、默认筛选和业务粒度。",
     "- 用 execute_sql 探查数据形状；最终保存前必须调用 create_chart 或 update_chart（它们会真实执行校验）。",
     "- 用 list_charts / get_chart 查已有图；修改已有图要用 get_chart 取完整定义和当前版本，update_chart 必须带 baseVersion。",
+    "- 用户要求把某次问数结果做成图表时，先调用 get_query_run 读取那次执行的原始 inputSql、结果列与来源；必须以 inputSql（未执行权限改写）为起点重新提炼带 {{f:key}} 占位的定义，不能直接照搬已执行 SQL。若 sourceRunIds 非空或 datasourceId=workspace，必须改用物理表重新展开，或先向用户确认。",
     "- 你**不能**固定/取消固定/删除图表，也不能改数据源或治理资产。不要声称已经固定，也不要在回答里虚构图表 id。",
     "- 多步复杂计算可以写成 CTE / 窗口函数 / 子查询；只有 SQL 表达不了的才需要说明限制，当前没有代码执行工具。",
     "",

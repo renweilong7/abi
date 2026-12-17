@@ -11,6 +11,7 @@ import { assetStatus, canPageMore, evidenceTableKey, formatExpiry, shownRatio } 
 import { groupAssets } from "../src/app/(console)/chat/asset-grouping";
 import type { ConversationAsset } from "../src/app/(console)/chat/asset-grouping";
 import { displayFilename, exportNotes, isAggregated, rowsLabel, safeDownloadHref } from "../src/app/(console)/chat/export-logic";
+import { chartBuildPromptFromSeed } from "../src/lib/chart-build-seed";
 
 let passed = 0;
 let failed = 0;
@@ -152,6 +153,7 @@ console.log("\n[groupAssets · 按轮分组]");
  */
 const asset = (over: Partial<ConversationAsset>): ConversationAsset => ({
   runId: "run_x",
+  datasourceId: "",
   label: "",
   columns: [],
   totalRows: 1,
@@ -258,6 +260,20 @@ test("只有 maskedColumns 没有对应 warning 时，补一条脱敏说明", ()
 test("聚合口径被显式识别（文件是汇总，不是逐行明细）", () => {
   assert.equal(isAggregated({ aggregated: true }), true);
   assert.equal(isAggregated({ aggregated: false }), false);
+});
+
+test("从问数结果交接建图的提示词", () => {
+  const prompt = chartBuildPromptFromSeed({
+    runId: "run_x",
+    question: "长".repeat(2000),
+    datasourceId: "ds_x",
+    label: "标".repeat(500),
+    columns: Array.from({ length: 50 }, (_, i) => ({ name: `column_${i}_${"x".repeat(80)}`, type: "TEXT" })),
+  });
+  assert.ok(prompt.length <= 2000, `prompt too long: ${prompt.length}`);
+  assert.match(prompt, /run_x/);
+  assert.match(prompt, /get_query_run/);
+  assert.match(prompt, /不要自动固定/);
 });
 
 console.log(`\n${failed === 0 ? "全部通过" : "有失败"}：${passed} passed, ${failed} failed`);

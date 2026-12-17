@@ -737,10 +737,10 @@ SQL 里可能带着当时的权限改写结果。因此**不能直接把已执�
 - 图表删除：用户可在「我的图表」删除；软删除保留版本/口径/运行记录供审计，同时从看板移除固定项。
 - 动态枚举候选：筛选器的 `options` 可为静态数组或 `{sql, valueColumn}`；创建时按创建者权限校验，加载时按查看者权限实时查询，候选 SQL 不支持筛选占位符。
 - 数值/文本筛选：`number` 支持 eq/gt/gte/lt/lte/between（区间），`text` 支持 eq/contains（LIKE，`%`/`_`/`~` 按字面量转义）；看板与手动编辑均可配置运行时值、默认值和运算符。
+- 从问数结果建图：会话资产卡点「做成图表」把 runId 交给 chart 模式；`get_query_run` 返回原始 `inputSql`/结果列/来源。Agent 必须重新提炼带占位的定义，自动识别 workspace 来源并改用物理表；不自动固定。
 - 校验：`scripts/test-dashboard.ts`（需 `ABI_TEST_DB_URL`）与 `scripts/test-chart-limiter.ts`；`typecheck` / `lint` / `build` 通过。
 
 尚未实现（后续项，不阻塞当前 MVP）：
 
-- 从问数结果做成图表。
 - 看板级条件筛选、时间粒度切换 `{{b:time}}`。
 - 自动刷新、共享看板、定时快照（按设计不在本轮范围）。

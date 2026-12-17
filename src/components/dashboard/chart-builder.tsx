@@ -63,16 +63,23 @@ export function ChartBuilder({
   const { turns, conversationId, running, pendingQuestion, ask, answer, stop, reset } = useConversationStream();
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  /** 每次打开最多把外部 seed 填进输入框一次，避免用户编辑时被 props 覆盖 */
+  const appliedPromptRef = useRef<string | undefined>(undefined);
 
   useEffect(() => {
     if (!open) return;
+    if (initialPrompt !== undefined && appliedPromptRef.current !== initialPrompt) {
+      setInput(initialPrompt);
+      appliedPromptRef.current = initialPrompt;
+    }
     inputRef.current?.focus();
-  }, [open]);
+  }, [open, initialPrompt]);
 
   useEffect(() => {
     if (!open) {
       reset();
-      setInput(initialPrompt ?? "");
+      setInput("");
+      appliedPromptRef.current = undefined;
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);

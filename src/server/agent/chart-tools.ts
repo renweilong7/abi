@@ -5,9 +5,13 @@
  * 工具只做参数校验与错误翻译；真正的执行/校验/落库在 dashboard/service.ts。
  */
 import { z } from "zod";
+import { and, eq } from "drizzle-orm";
+import { db } from "@/server/db";
+import { queryRuns, turns } from "@/server/db/schema";
 import { ToolError } from "@/server/tools/context";
 import type { ToolDef } from "@/server/tools/registry";
 import { ChartError } from "@/server/dashboard/errors";
+import { parseJson } from "@/lib/utils";
 import {
   chartCreateToolInputSchema,
   chartUpdateToolInputSchema,
@@ -143,9 +147,44 @@ export const chartGetTool: ToolDef<{ chartId: string }, unknown> = {
   },
 };
 
+/** 把一次问数结果作为上下文交给 chart 模式（只返回用户的原始 inputSql，不返回执行后 SQL） */
+export const chartRunContextTool: ToolDef<{ runId: string }, unknown> = {
+  name: "get_query_run",
+  description:
+    "读取一次问数执行的原始 inputSql、结果列、数据源与来源 runId（只限当前用户自己的成功执行）。" +
+    "用于把问数结果重新提炼成图表定义：必须基于原始 inputSql，而不是执行后的 guardedSql；" +
+    "若 sourceRunIds 非空或 datasourceId=workspace，说明原查询用了中间结果，需要改用物理表重新展开。",
+  input: z.object({ runId: z.string().min(1).max(80).describe("问数结果 runId（会话资产面板里的 runId）") }).strict(),
+  handler: async (input, ctx) => {
+    const [row] = await db
+      .select()
+      .from(queryRuns)
+      .where(and(eq(queryRuns.id, input.runId), eq(queryRuns.userId, ctx.user.id), eq(queryRuns.status, "success")))
+      .limit(1);
+    if (!row) throw new ToolError("查询结果不存在或不属于当前用户", "not_found");
+    const [turn] = row.turnId
+      ? await db.select({ question: turns.question }).from(turns).where(eq(turns.id, row.turnId)).limit(1)
+      : [];
+    return {
+      runId: row.id,
+      label: row.label,
+      question: turn?.question ?? "",
+      datasourceId: row.datasourceId ?? "",
+      sourceRunIds: parseJson<string[]>(row.sourceRunIds, []),
+      columns: parseJson<{ name: string; type: string }[]>(row.columnsJson, []),
+      maskedColumns: parseJson<string[]>(row.maskedColumns, []),
+      totalRows: row.rowCount,
+      isComplete: row.isComplete === 1,
+      inputSql: row.sqlText.slice(0, 8000),
+      createdAt: new Date(row.createdAt * 1000).toISOString(),
+    };
+  },
+};
+
 export const CHART_TOOLS: ToolDef<any, any>[] = [
   chartListTool,
   chartGetTool,
+  chartRunContextTool,
   chartCreateTool,
   chartUpdateTool,
 ];
