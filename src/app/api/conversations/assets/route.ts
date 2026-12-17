@@ -17,7 +17,7 @@
  *
  * ## 前提：query_runs.conversation_id
  *
- * 必须由 `runTask({ conversationId })` → `runAgent` → `buildToolContext` 一路透传；
+ * 必须由 `runTask({ conversationId })` → `runPiWorker` → 内部 MCP `buildToolContext` 一路透传；
  * 这里按 conversation_id 查。历史数据里没有 conversation_id 的行属于修复前的记录，
  * 无法归属到会话（只能靠 runId 单独访问），这是已知限制。
  *

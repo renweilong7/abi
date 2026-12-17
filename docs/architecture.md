@@ -15,18 +15,21 @@ Next.js 16 (App Router) + React 19 + TypeScript
 │   ├── 权限     RBAC + 数据集授权 + 行列级数据范围
 │   ├── 连接器   ClickHouse / MySQL / PostgreSQL / SQLite（池化）
 │   ├── 治理     扫描 · 画像 · 字段实体 · 标签 · 质量执行器
-│   ├── Agent    Pi SDK 工具循环 · 会话/轮次 · SSE 流 · ask_user
+│   ├── Agent    app 控制面 · 沙箱内 Pi RPC worker · 会话/轮次 · SSE 流 · ask_user 桥接
 │   ├── 执行     检索召回 → 工具调用 → SQL 闸门 → 权限改写 → 只读执行 → 落盘
-│   └── 沙箱     内置 Agent 的 Python 分析 / 报表 → 隔离容器（独立 sandbox 服务）→ 产物
+│   └── 沙箱     会话级 Pi worker + Python 分析 / 报表 → 隔离容器（独立 sandbox 服务）→ 产物
 └── 存储         PostgreSQL（平台元数据库 + 独立结果工作区 database）+ Drizzle ORM；业务数据始终留在源库
 ```
 
-工具定义只在一处：`server/tools/` 里的 `ToolDef`。MCP（`server/mcp`）与内置 Agent（`server/agent/pi-tools.ts`）
-都从 `ALL_TOOLS` 取同一份实现，不会出现「MCP 能用的工具 Agent 用不了」。
+工具定义只在一处：`server/tools/` 里的 `ToolDef`。公开 MCP（`server/mcp`）与内置 Agent 的
+内部 MCP profile（`/api/agent/mcp`）都从 `ALL_TOOLS` 取同一份实现，不会出现「MCP 能用的工具
+Agent 用不了」；内部 profile 另加数据/产物桥与治理工具。
 
-内置 Agent 另有一组**只给内置侧**的扩展工具：`ask_user`（向用户提问）、治理工具，以及代码沙箱的
-`sandbox_load_data` / `sandbox_run_python` / `sandbox_publish_artifact`。它们不进入 `ALL_TOOLS`，
-不会通过 `/api/mcp` 暴露给外部 Agent。代码执行隔离在独立 sandbox 服务创建的容器里，见 [sandbox.md](sandbox.md)。
+内置 Agent 默认运行在沙箱里的 Pi CLI RPC worker 中，平台工具通过内部 `/api/agent/mcp` 接回 app；
+公开 `/api/mcp` 不变。内部工具包括数据 / 产物桥（`sandbox_load_data` / `sandbox_publish_artifact`）与治理工具；
+`ask_user` 由沙箱镜像里的 Pi 扩展提供，通过 RPC `extension_ui_request` 桥回现有问题卡。
+旧的 app 内 Pi SDK 运行时与 `sandbox_run_python` 平台工具已经删除。代码执行、鉴权、LLM 代理与隔离边界见
+[sandbox.md](sandbox.md)。
 
 ---
 
@@ -59,9 +62,9 @@ src/
     ├── govern/               扫描、画像与分类、结构化条件、表级默认筛选、业务粒度、字段标签、业务域、业务口径
     ├── fields/               字段实体：扫描同步与读取（只有原生字段；业务语义见 govern/business-definitions.ts）
     ├── policy/               数据范围与默认筛选的 SQL 改写、数据集授权
-    ├── agent/                Agent 运行时（系统提示词、轮次登记、SSE 流、ask_user、sandbox 工具）
+    ├── agent/                Agent 控制面（系统提示词、Pi worker runner、事件映射、轮次登记、SSE、ask_user）
     ├── artifacts/            Agent 产物（MIME / 预览判定 / 落库）
-    ├── sandbox/              沙箱客户端、会话登记、查询结果 → 沙箱 CSV
+    ├── sandbox/              沙箱客户端、会话登记、agent config / RPC、查询结果 → 沙箱 CSV
     ├── tools/                8 个 MCP 工具（注册表 / 上下文 / 权限判定）
     ├── mcp/                  MCP Server（JSON-RPC）+ Bearer 鉴权
     ├── workspace/            结果工作区（PG 连接池、结果落盘与读页、GC）
@@ -69,7 +72,7 @@ src/
     ├── sql/                  SQL 闸门、方言修复、库名限定、错误重试
     ├── search/               中文分词与词表匹配
     └── llm/                  OpenAI 兼容客户端
-sandbox/                      独立沙箱服务（FastAPI + Docker SDK）+ child 容器镜像
+sandbox/                      独立沙箱服务（FastAPI + Docker SDK）+ child 镜像（Node / Pi / Python）
 scripts/
 ├── create-admin.ts           创建 / 重置平台管理员
 ├── mcp-stdio.ts              MCP stdio 传输（本地命令行集成）
@@ -112,5 +115,7 @@ docs/                         README 引用的项目文档（INDEX / overview / 
 | GET | `/api/query-runs/[runId]/export` · `/export/preview` | 流式 CSV 导出 / 下载前提示 |
 | POST | `/api/cron/gc` | 结果工作区过期表清理（需 `settings:write`） |
 | **POST** | **`/api/mcp`** | **MCP 端点（外部 Agent 接入，Bearer token 鉴权）** |
+| POST/GET | `/api/agent/mcp` | 内部 Agent MCP profile（会话级 agent token + 当前轮次门禁） |
+| POST | `/api/agent/llm/[...path]` | 内部 LLM 代理（Pi worker 使用；平台 Key 不下发沙箱） |
 
 ---

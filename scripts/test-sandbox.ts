@@ -27,6 +27,9 @@ import {
 import { sandboxCsvChunk, sandboxCsvEscape, sandboxCsvHeader } from "../src/server/sandbox/csv";
 import { fullCsvStream } from "../src/server/sandbox/data";
 import { sandboxWorkspaceKey } from "../src/server/sandbox/session";
+import { AGENT_TOKEN_PREFIX, createAgentToken, verifyAgentToken } from "../src/server/agent/agent-token";
+import { buildPiSystemPrompt } from "../src/server/agent/pi-prompt";
+import { buildAgentToolProfile } from "../src/server/mcp/agent-tools";
 import type { ExportTarget } from "../src/server/export/session";
 
 let passed = 0;
@@ -211,6 +214,27 @@ test("同一用户同一会话得到稳定 key；不同会话/用户不同", () 
   );
 });
 
+console.log("\n[agent token · 沙箱内 Pi worker 的短时能力令牌]");
+
+test("签发后可验证，且绑定用户 / 会话 / 模式", () => {
+  const t = createAgentToken({ userId: "u1", conversationId: "conv_1", mode: "ask" });
+  assert.ok(t.startsWith(AGENT_TOKEN_PREFIX));
+  const c = verifyAgentToken(t);
+  assert.ok(c);
+  assert.equal(c.sub, "u1");
+  assert.equal(c.conv, "conv_1");
+  assert.equal(c.mode, "ask");
+  assert.ok(c.exp > Math.floor(Date.now() / 1000));
+});
+
+test("篡改签名 / 过期 / 错误前缀都会被拒绝", () => {
+  const t = createAgentToken({ userId: "u1", conversationId: "conv_1", mode: "govern" });
+  assert.ok(verifyAgentToken(`${t.slice(0, -1)}x`) === null);
+  assert.ok(verifyAgentToken(t.replace(AGENT_TOKEN_PREFIX, "abi_pat_")) === null);
+  const expired = createAgentToken({ userId: "u1", conversationId: "conv_1", mode: "ask", ttlSeconds: -1 });
+  assert.equal(verifyAgentToken(expired), null);
+});
+
 console.log("\n[toTaskArtifact · 工具返回到前端]");
 
 test("合法返回被折叠成 TaskArtifact", () => {
@@ -242,6 +266,8 @@ test("run_python 独立成行且属于 analyze 阶段", () => {
   assert.equal(isStandalone("sandbox_run_python"), true);
   assert.equal(isStandalone("sandbox_publish_artifact"), true);
   assert.equal(isStandalone("sandbox_load_data"), false);
+  assert.equal(phaseOf("bash"), "analyze");
+  assert.equal(isStandalone("bash"), true);
 });
 
 test("工具摘要包含行数/文件名，不把 JSON 全量塞给用户", () => {
@@ -273,6 +299,90 @@ await atest("产物进入 outcome.artifacts，同路径重复发布覆盖且序�
   assert.equal(last.outcome.artifacts?.[0].artifactId, "art_new");
   assert.equal(last.outcome.artifacts?.[0].index, 1);
   assert.equal(folder.accumulated.artifacts?.length, 1);
+});
+
+console.log("\n[Pi worker · 系统提示词]");
+
+test("平台工具名统一加 mcp__abi__ 前缀；sandbox:use 才出现本地代码节", () => {
+  const oldUrl = process.env.ABI_SANDBOX_URL;
+  const oldToken = process.env.ABI_SANDBOX_TOKEN;
+  process.env.ABI_SANDBOX_URL = "http://sandbox";
+  process.env.ABI_SANDBOX_TOKEN = "test";
+  try {
+    const withSandbox = {
+      id: "u1",
+      email: "u1@example.com",
+      name: "测试",
+      isAdmin: false,
+      roleIds: [],
+      permissions: ["ask:use", "sandbox:use"],
+    } as never;
+    const ask = buildPiSystemPrompt({ user: withSandbox, mode: "ask" });
+    assert.ok(ask.includes("mcp__abi__execute_sql"));
+    assert.ok(!/(?<!mcp__abi__)execute_sql/.test(ask));
+    assert.ok(ask.includes("## 本地代码与产物"));
+    assert.ok(ask.includes("mcp__abi__sandbox_publish_artifact"));
+
+    const withoutSandbox = { ...(withSandbox as Record<string, unknown>), permissions: ["ask:use"] } as never;
+    const askNoSandbox = buildPiSystemPrompt({ user: withoutSandbox, mode: "ask" });
+    assert.ok(!askNoSandbox.includes("## 本地代码与产物"));
+
+    const govern = buildPiSystemPrompt({ user: withSandbox, mode: "govern" });
+    assert.ok(govern.includes("mcp__abi__govern_inspect"));
+    assert.ok(!govern.includes("## 本地代码与产物"));
+  } finally {
+    if (oldUrl === undefined) delete process.env.ABI_SANDBOX_URL;
+    else process.env.ABI_SANDBOX_URL = oldUrl;
+    if (oldToken === undefined) delete process.env.ABI_SANDBOX_TOKEN;
+    else process.env.ABI_SANDBOX_TOKEN = oldToken;
+  }
+});
+
+test("内部 MCP 工具池：ask 带数据桥、govern 带治理工具，且都不暴露 ask_user / run_python", () => {
+  const oldUrl = process.env.ABI_SANDBOX_URL;
+  const oldToken = process.env.ABI_SANDBOX_TOKEN;
+  process.env.ABI_SANDBOX_URL = "http://sandbox";
+  process.env.ABI_SANDBOX_TOKEN = "test";
+  try {
+    const askUser = {
+      id: "u1",
+      email: "u1@example.com",
+      name: "测试",
+      isAdmin: false,
+      roleIds: [],
+      permissions: ["ask:use", "sandbox:use"],
+    } as never;
+    const ask = buildAgentToolProfile({ user: askUser, mode: "ask" }).tools.map((t) => t.name);
+    assert.ok(ask.includes("execute_sql"));
+    assert.ok(ask.includes("sandbox_load_data"));
+    assert.ok(ask.includes("sandbox_publish_artifact"));
+    assert.ok(!ask.includes("sandbox_run_python"));
+    assert.ok(!ask.includes("ask_user"));
+    assert.ok(!ask.includes("govern_inspect"));
+
+    const askNoSandbox = {
+      ...(askUser as Record<string, unknown>),
+      permissions: ["ask:use"],
+    } as never;
+    const askTools = buildAgentToolProfile({ user: askNoSandbox, mode: "ask" }).tools.map((t) => t.name);
+    assert.ok(!askTools.includes("sandbox_load_data"));
+
+    const governUser = {
+      ...(askUser as Record<string, unknown>),
+      permissions: ["ask:use", "catalog:write"],
+    } as never;
+    const govern = buildAgentToolProfile({ user: governUser, mode: "govern" }).tools.map((t) => t.name);
+    assert.ok(govern.includes("govern_inspect"));
+    assert.ok(govern.includes("govern_submit"));
+    assert.ok(!govern.includes("execute_sql"));
+    assert.ok(!govern.includes("sandbox_load_data"));
+    assert.ok(!govern.includes("ask_user"));
+  } finally {
+    if (oldUrl === undefined) delete process.env.ABI_SANDBOX_URL;
+    else process.env.ABI_SANDBOX_URL = oldUrl;
+    if (oldToken === undefined) delete process.env.ABI_SANDBOX_TOKEN;
+    else process.env.ABI_SANDBOX_TOKEN = oldToken;
+  }
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

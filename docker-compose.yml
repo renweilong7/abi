@@ -6,7 +6,7 @@
 #
 # 首次启动前在项目根目录准备 .env（至少要有 POSTGRES_PASSWORD、ABI_DB_PASSWORD、
 # ABI_SECRET）。workspace_writer / workspace_runner 共用 ABI_DB_PASSWORD。
-# 需要内置 Agent 的 Python 分析时再设置 ABI_SANDBOX_TOKEN；不设置则自动关闭该能力。
+# 内置 Agent 的沙箱 Pi worker 需要 ABI_SANDBOX_TOKEN；不设置时 compose 直接报错。
 services:
   postgres:
     image: postgres:16-alpine
@@ -60,14 +60,15 @@ services:
       ABI_LLM_MODEL: ${ABI_LLM_MODEL:-}
       ABI_LLM_MAX_TOKENS: ${ABI_LLM_MAX_TOKENS:-}
       ABI_DB_POOL_MAX: ${ABI_DB_POOL_MAX:-10}
-      # 代码沙箱（内置 Agent 的 Python 分析）：不配置 token 时应用自动关闭该能力
+      # 内置 Agent 的沙箱 Pi worker（token 必填）
       ABI_SANDBOX_URL: ${ABI_SANDBOX_URL:-http://sandbox:8080}
-      ABI_SANDBOX_TOKEN: ${ABI_SANDBOX_TOKEN:-}
+      ABI_SANDBOX_TOKEN: ${ABI_SANDBOX_TOKEN:?请设置 ABI_SANDBOX_TOKEN（内置 Agent 的沙箱 Pi worker 需要）}
       ABI_SANDBOX_SESSION_TTL_SECONDS: ${ABI_SANDBOX_SESSION_TTL_SECONDS:-1800}
-      ABI_SANDBOX_EXEC_TIMEOUT_MS: ${ABI_SANDBOX_EXEC_TIMEOUT_MS:-30000}
-      ABI_SANDBOX_MAX_EXEC_TIMEOUT_MS: ${ABI_SANDBOX_MAX_EXEC_TIMEOUT_MS:-120000}
       ABI_SANDBOX_MAX_INPUT_BYTES: ${ABI_SANDBOX_MAX_INPUT_BYTES:-134217728}
       ABI_ARTIFACT_MAX_BYTES: ${ABI_ARTIFACT_MAX_BYTES:-26214400}
+      # Pi worker 运行时（沙箱内 Pi CLI + 内部 MCP）
+      ABI_AGENT_APP_URL: ${ABI_AGENT_APP_URL:-http://app:3000}
+      ABI_AGENT_TOKEN_TTL_SECONDS: ${ABI_AGENT_TOKEN_TTL_SECONDS:-10800}
     networks:
       - default
       - sandboxnet
@@ -83,7 +84,8 @@ services:
   # 代码沙箱服务
   #
   # 它挂在只有 app 能访问的 internal 网络 sandboxnet 上，不加入平台库网络；
-  # 通过挂载 docker.sock 为每个会话启动一个 child container（无网络、只读根、非 root）。
+  # 通过挂载 docker.sock 为每个会话启动一个 child container（只读根、非 root；执行型默认无网络，
+  # Pi worker 由 SANDBOX_AGENT_NETWORK 接入 internal app 网络，只到 app）。
   # 用户代码只在 child 里执行，本服务自身不执行任何模型生成的代码。
   # 另挂一个非 internal 的 sandboxpub 网络，仅用于宿主机回环端口发布（Docker 不为
   # internal 网络发布端口）；它不连接 postgres。
@@ -95,14 +97,16 @@ services:
       context: ./sandbox
     image: abi-sandbox:local
     environment:
-      SANDBOX_TOKEN: ${ABI_SANDBOX_TOKEN:-}
+      SANDBOX_TOKEN: ${ABI_SANDBOX_TOKEN:?请设置 ABI_SANDBOX_TOKEN（内置 Agent 的沙箱 Pi worker 需要）}
       SANDBOX_IMAGE: abi-sandbox:local
       SANDBOX_SESSION_TTL_SECONDS: ${ABI_SANDBOX_SESSION_TTL_SECONDS:-1800}
-      SANDBOX_MAX_EXEC_TIMEOUT_SECONDS: ${ABI_SANDBOX_MAX_EXEC_TIMEOUT_SECONDS:-120}
       SANDBOX_MAX_UPLOAD_BYTES: ${ABI_SANDBOX_MAX_INPUT_BYTES:-134217728}
       SANDBOX_MAX_DOWNLOAD_BYTES: ${ABI_ARTIFACT_MAX_BYTES:-26214400}
       SANDBOX_MAX_SESSIONS: ${ABI_SANDBOX_MAX_SESSIONS:-8}
-      SANDBOX_MAX_SESSION_LIFETIME_SECONDS: ${ABI_SANDBOX_MAX_SESSION_LIFETIME_SECONDS:-7200}
+      SANDBOX_MAX_SESSION_LIFETIME_SECONDS: ${SANDBOX_MAX_SESSION_LIFETIME_SECONDS:-7200}
+      # child 容器接入 internal 网络，供沙箱内 Pi worker 调 app 的内部 MCP / LLM 代理
+      # （只接 app + sandbox，不接默认网络 / 外网；网络名随 compose 项目名变化）
+      SANDBOX_AGENT_NETWORK: ${SANDBOX_AGENT_NETWORK:-abi_sandboxnet}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     networks:

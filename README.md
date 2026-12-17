@@ -4,7 +4,7 @@
 
 ## How · 5 分钟跑起来
 
-**部署形态**：一个 Next 应用 + 一个 PostgreSQL；可选一个独立的代码沙箱服务（Compose 默认包含）。PostgreSQL 里放两个独立 database：
+**部署形态**：一个 Next 应用 + 一个 PostgreSQL + 一个独立的代码沙箱服务（内置 Agent 的 Pi worker 必需；Compose 默认包含）。PostgreSQL 里放两个独立 database：
 
 - `abi`：平台元数据库（用户、权限、治理资产、会话、审计、提案）
 - `mcp_workspace`：结果工作区（多步分析、结果翻页、导出）
@@ -17,8 +17,7 @@
 cp .env.example .env
 # 编辑 .env，至少填写：
 #   POSTGRES_PASSWORD / ABI_DB_PASSWORD / ABI_SECRET
-# 需要内置 Agent 的 Python 分析/报表能力时再填：
-#   ABI_SANDBOX_TOKEN="$(openssl rand -hex 32)"
+#   ABI_SANDBOX_TOKEN="$(openssl rand -hex 32)"   # 内置 Agent 的沙箱 Pi worker 必需
 docker compose up -d --build
 # 创建管理员（省略 --password 会生成随机密码并只打印一次）：
 docker compose exec app npm run admin:create -- --email you@example.com
@@ -28,7 +27,9 @@ docker compose exec app npm run admin:create -- --email you@example.com
 
 > 角色 `abi` 与数据库 `abi` 只在 Postgres 数据卷**首次初始化**时创建；之后修改 `.env` 里的 `ABI_DB_PASSWORD` 不会自动改已有角色密码，需要 `ALTER ROLE` 或删除数据卷重建（`docker compose down -v` 会清掉平台库数据卷）。
 >
-> **代码沙箱（可选）**：Compose 默认会起 `sandbox` 服务；设置 `ABI_SANDBOX_TOKEN` 后，内置 Agent 可以运行 Python 做深度分析、生成图表/HTML/PDF/Excel 报表并发布为可下载产物。不设置 token 时该能力关闭，问数与治理不受影响。部署、隔离边界与限制见 [docs/sandbox.md](docs/sandbox.md)。
+> **代码沙箱 / Pi worker**：内置 Agent 的 ask / govern 都运行在沙箱 Pi RPC worker 里，旧 app 内运行时已删除；
+> Compose 会起 `sandbox` 服务，`ABI_SANDBOX_TOKEN` 必填。设置后可用沙箱里的 Python 做深度分析、生成图表/HTML/PDF/Excel 报表并发布为可下载产物。
+> 部署、隔离边界与限制见 [docs/sandbox.md](docs/sandbox.md)。
 
 ### 方式二：本地直跑
 
@@ -57,7 +58,8 @@ npm run db:workspace
 
 未配置时单轮问答照常可用，但结果只落库不落盘，翻页、导出、`abi://` 引用中间结果都不可用。Docker Compose 会自动完成这一步，详见 [docs/usage.md](docs/usage.md) §2。
 
-**代码沙箱（可选）**：本地直跑时可以先 `docker compose up -d --build sandbox`，再设置 `ABI_SANDBOX_URL=http://127.0.0.1:8090` 与 `ABI_SANDBOX_TOKEN`；沙箱服务需要挂载 Docker socket，详见 [docs/sandbox.md](docs/sandbox.md)。
+**代码沙箱 / Pi worker**：本地直跑时可以先 `docker compose up -d --build sandbox`，再设置 `ABI_SANDBOX_URL=http://127.0.0.1:8090`、`ABI_SANDBOX_TOKEN` 与可达的 `ABI_AGENT_APP_URL`；
+沙箱服务需要挂载 Docker socket；只重建 sandbox 而 app 仍是旧镜像时不会启用新 worker。详见 [docs/sandbox.md](docs/sandbox.md)。
 
 > 另外，模型配置是**全局共享**的（没有按用户隔离），多人共用一个实例时请想清楚由谁配置 Key。
 
@@ -91,7 +93,7 @@ npm start             # 生产运行
 npm run admin:create -- --email you@example.com  # 创建管理员
 npm run db:workspace  # 初始化结果工作区（本地直跑可选）
 npm run db:reset      # ⚠ 清库重建，所有配置丢失
-ABI_TEST_DB_URL=postgres://postgres:<pw>@127.0.0.1:5432/abi_test npm test  # 28 组单元测试（DB 用例用独立 schema）
+ABI_TEST_DB_URL=postgres://postgres:<pw>@127.0.0.1:5432/abi_test npm test  # 27 组单元测试（DB 用例用独立 schema）
 npm run typecheck     # 类型检查
 npm run lint          # ESLint
 ```
@@ -247,4 +249,4 @@ ABI 目前处于**开发者预览**阶段，正在快速迭代，**后续版本�
 基于 [Apache License 2.0](LICENSE) 开源，版权所有 © 2026 任卫龙。
 
 选择 Apache-2.0 的原因：允许商业使用、修改、再分发；包含**明确的专利授权条款**；与依赖的
-Next.js / React / Drizzle / Pi SDK 等许可证兼容。二次分发需保留版权与许可声明、注明修改过的文件。
+Next.js / React / Drizzle / Pi CLI 等许可证兼容。二次分发需保留版权与许可声明、注明修改过的文件。

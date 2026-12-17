@@ -15,10 +15,6 @@ export type SandboxConfig = {
   token: string;
   /** 沙箱会话空闲多久后被回收（秒） */
   sessionTtlSeconds: number;
-  /** 单次 Python 执行的默认超时（ms） */
-  execTimeoutMs: number;
-  /** 单次 Python 执行允许的最大超时（ms） */
-  maxExecTimeoutMs: number;
   /** 送入沙箱的 CSV 上限（字节） */
   maxInputBytes: number;
   /** 产物落库 / 下载上限（字节） */
@@ -38,15 +34,10 @@ export function getSandboxConfig(): SandboxConfig | null {
   const token = (process.env.ABI_SANDBOX_TOKEN ?? "").trim();
   if (!url || !token) return null;
 
-  const execTimeoutMs = envInt("ABI_SANDBOX_EXEC_TIMEOUT_MS", 30_000);
-  const maxExecTimeoutMs = Math.max(execTimeoutMs, envInt("ABI_SANDBOX_MAX_EXEC_TIMEOUT_MS", 120_000));
-
   return {
     url,
     token,
     sessionTtlSeconds: envInt("ABI_SANDBOX_SESSION_TTL_SECONDS", 30 * 60),
-    execTimeoutMs,
-    maxExecTimeoutMs,
     maxInputBytes: envInt("ABI_SANDBOX_MAX_INPUT_BYTES", 128 * 1024 * 1024),
     maxArtifactBytes: envInt("ABI_ARTIFACT_MAX_BYTES", 25 * 1024 * 1024),
   };

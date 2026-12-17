@@ -5,7 +5,7 @@
  * 但底层仍然是同一份提案：`govern_*` 暂存 → `govern_submit` 冻结 → 人工审批 →
  * `applyProposal` 一个事务应用。
  *
- * 这个文件只依赖工具层与提案服务，不依赖 Pi SDK；Pi 的注册/适配在 `pi-tools.ts`。
+ * 这个文件只依赖工具层与提案服务，不依赖具体 Agent 运行时；Pi worker 通过内部 MCP 调用。
  */
 import type { z } from "zod";
 import type { ToolContext } from "@/server/tools/context";
@@ -23,7 +23,7 @@ import {
   waitForProposal,
   type ProposalOutcome,
 } from "@/server/govern/proposal-broker";
-import { MAX_PROPOSALS_PER_RUN, type ProposalToolApi } from "./propose-governance";
+import { MAX_PROPOSALS_PER_RUN, type ProposalToolApi } from "@/server/govern/proposal-api";
 import {
   columnToolInput,
   definitionToolInput,
@@ -307,7 +307,7 @@ export const governSubmitTool: GovernTool = {
 };
 
 /** 按当前用户权限可用的治理写工具（govern_inspect / ask_user 另行注册） */
-export function availableGovernTools(ctx: ToolContext): GovernTool[] {
+export function availableGovernTools(ctx: Pick<ToolContext, "user">): GovernTool[] {
   const out: GovernTool[] = [];
   if (can(ctx.user, "catalog:write")) {
     out.push(governDomainTool, governTableTool, governColumnTool, governTagTool, governRelationTool);

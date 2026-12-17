@@ -2,13 +2,14 @@
  * 任务运行：Agent + 折叠器 → 任务台事件流
  *
  * 这是任务台 UI 的唯一后端入口。职责：
- *   1. 调 `runAgent` 跑一轮（工具、权限、审计都在那层已就绪）
+ *   1. 调沙箱内的 Pi worker 跑一轮（工具、权限、审计都在 app 侧工具层就绪）
  *   2. 把细粒度事件喂给 `TaskFolder` 折叠成步骤 / 阶段
  *   3. 结束时把 Agent 的结构化答案与工具产物合成为 `TaskOutcome`
  *
  * 产物直接落 `turns` 表（见 `agent/turns.ts` 的 `finishTurn`），供会话回放使用。
  */
-import { runAgent } from "./sdk";
+import type { AgentEvent } from "./agent-contract";
+import { runPiWorker } from "./pi-worker";
 import { parseFinalAnswer } from "@/lib/answer-text";
 import {
   TaskFolder,
@@ -41,15 +42,6 @@ export type RunTaskParams = {
   signal?: AbortSignal;
   /** 事件出口（HTTP 层写 SSE，测试里收集数组） */
   emit: (event: TaskStreamEvent) => void;
-  /**
-   * 这一轮被重新打开继续跑（用户回答完 `ask_user` 之后）。
-   *
-   * 重连时任务已经在跑，前端**不该**再出现一个「新一轮」卡片：不重发 task_start，
-   * 直接接着推后续步骤与最终 done。
-   */
-  resuming?: boolean;
-  /** 跨进程恢复续跑时用来重建 session 的对话原文 */
-  resumeMessages?: unknown[];
 };
 
 export type RunTaskResult = {
@@ -99,17 +91,15 @@ export async function runTask(params: RunTaskParams): Promise<RunTaskResult> {
    */
   const abortSignal = turnState.abort?.signal ?? params.signal;
 
-  if (!params.resuming) {
-    params.emit({
-      type: "task_start",
-      taskId: params.taskId,
-      input: params.input,
-      startedAt,
-    });
-  }
+  params.emit({
+    type: "task_start",
+    taskId: params.taskId,
+    input: params.input,
+    startedAt,
+  });
 
   try {
-    const run = await runAgent({
+    const agentParams = {
       user: params.user,
       conversationId: params.conversationId ?? null,
       // 轮次 ID 一起下发：execute_sql 的台账据此按轮分组（资产面板）
@@ -119,10 +109,10 @@ export async function runTask(params: RunTaskParams): Promise<RunTaskResult> {
       mode: params.input.mode ?? "ask",
       history: params.history,
       captureFullTrace: true,
-      ...(params.resumeMessages ? { resumeMessages: params.resumeMessages } : {}),
       signal: abortSignal,
-      onEvent: (e) => void folder.push(e),
-    });
+      onEvent: (e: AgentEvent) => void folder.push(e),
+    };
+    const run = await runPiWorker(agentParams);
 
     // 模型名在运行时才确定：回填到轨迹的模型 span（轨迹面板要显示是哪个模型在推）
     folder.setModelName(run.modelId);
@@ -143,7 +133,7 @@ export async function runTask(params: RunTaskParams): Promise<RunTaskResult> {
     folder.settleTrace();
     folder.finalize(outcome);
     /**
-     * 耗时取「本轮总时长」而不是 `run.durationMs`（= runAgent 内部计时，从解析模型配置之后
+     * 耗时取「本轮总时长」而不是 `run.durationMs`（= worker 内部计时，从解析模型配置之后
      * 才起算）：后者只覆盖 Agent 主体，注册、读历史、取数据源都在外面。
      * 前端结束瞬间把秒表从本地时钟切成 durationMs，两者基准不一致会看到时间倒退。
      */
@@ -185,8 +175,8 @@ export async function runTask(params: RunTaskParams): Promise<RunTaskResult> {
     /**
      * 本轮结束：还没被回答的问题就地失效。
      *
-     * 正常路径下 `runAgent` 在 prompt 返回时就已经释放；这里兜住「runAgent 自己抛异常」
-     * 的情况（模型未配置、构造会话失败）—— 那种时候不会有 prompt 返回可等。
+     * 正常路径下 worker 在结束时会释放；这里兜住「worker 自己抛异常」的情况
+     * （模型未配置、沙箱不可用等）—— 那种时候不会有 prompt 返回可等。
      * 不释放的话，等待中的 `ask_user` 会永远挂着，下一次提问还会被它挡住。
      */
     if (params.conversationId) closeAskSession(getAskSession(params.conversationId));
@@ -224,7 +214,7 @@ function buildOutcome(
   const answer = parseFinalAnswer(agentText);
 
   /**
-   * 结果集以**工具产物**为准。`toolDetail` 是 runAgent 记住的「最近一次 execute_sql」，
+   * 结果集以**工具产物**为准。`toolDetail` 是 worker 记住的「最近一次 execute_sql」，
    * 在 absorb 没拿到（例如结果被截断成 preview）时用它兜底，避免有数据却显示空表。
    */
   const dataset =

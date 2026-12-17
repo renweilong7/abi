@@ -11,9 +11,10 @@
  * 传输层只支持 Streamable HTTP 的 POST（无 SSE 流式），这在实现 MCP 的
  * 各类客户端里都可用；stdio 集成走 `scripts/mcp-stdio.ts`，两者共用本模块的 `handleRpc`。
  */
-import { describeTools, getToolDef, runTool, zodToJsonSchema } from "@/server/tools/registry";
+import { ALL_TOOLS, describeTools, getToolDef, runTool, zodToJsonSchema, type ToolDef } from "@/server/tools/registry";
 import { buildToolContext } from "@/server/tools/context-builder";
 import type { SessionUser } from "@/server/auth";
+import type { ToolAuditEntry } from "@/server/tools/context";
 
 /** 支持的协议版本（客户端请求哪个就回哪个；都不匹配时回我们最新的） */
 const PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -45,7 +46,14 @@ export type McpSessionMeta = {
    * 调用方凭证信息（写进审计）。
    * 外部 Agent 往往共用一个 PAT，出问题时必须能定位到「是哪个令牌在用」。
    */
-  credential?: { kind: "pat" | "session"; patName?: string; patLast4?: string } | null;
+  credential?: { kind: "pat" | "session" | "agent"; patName?: string; patLast4?: string } | null;
+  /** 内部 Agent MCP profile：工具池、来源与轮次上下文由调用方注入 */
+  origin?: "mcp" | "agent";
+  conversationId?: string | null;
+  turnId?: string | null;
+  toolset?: ToolDef<any, any>[];
+  instructions?: string;
+  onToolAudit?: (entry: ToolAuditEntry) => void;
 };
 
 /**
@@ -78,7 +86,7 @@ async function handleOne(payload: unknown, meta: McpSessionMeta): Promise<JsonRp
   try {
     switch (req.method) {
       case "initialize":
-        return isNotification ? null : { jsonrpc: "2.0", id, result: initializeResult(req.params) };
+        return isNotification ? null : { jsonrpc: "2.0", id, result: initializeResult(req.params, meta.instructions) };
 
       case "notifications/initialized":
       case "notifications/cancelled":
@@ -89,7 +97,7 @@ async function handleOne(payload: unknown, meta: McpSessionMeta): Promise<JsonRp
         return isNotification ? null : { jsonrpc: "2.0", id, result: {} };
 
       case "tools/list":
-        return isNotification ? null : { jsonrpc: "2.0", id, result: { tools: describeTools() } };
+        return isNotification ? null : { jsonrpc: "2.0", id, result: { tools: describeToolset(meta.toolset) } };
 
       case "tools/call": {
         if (isNotification) return null;
@@ -122,7 +130,7 @@ function toRequest(payload: unknown): JsonRpcRequest | null {
 }
 
 /** initialize 的返回体。导出给测试断言 instructions 的口径（不规定调用顺序）。 */
-export function initializeResult(params: Record<string, unknown> | undefined) {
+export function initializeResult(params: Record<string, unknown> | undefined, instructions?: string) {
   const requested = typeof params?.protocolVersion === "string" ? params.protocolVersion : "";
   const protocolVersion = PROTOCOL_VERSIONS.includes(requested) ? requested : PROTOCOL_VERSIONS[0];
   return {
@@ -141,10 +149,11 @@ export function initializeResult(params: Record<string, unknown> | undefined) {
      * 走错时由运行时的 verdict / suggestions 纠正，比开头写死的固定流程更准确。
      */
     instructions:
-      "ABI 是带数据治理的智能问数平台。所有查询都会自动套用当前账号的数据权限（行级过滤 / 列级脱敏 / 表级默认筛选），" +
-      "不要试图绕过；SQL 只有 execute_sql 能执行。" +
-      "各工具的 description 写明了自身的适用场景与前置条件，请据此自行规划调用顺序；" +
-      "工具报错中的 verdict 与 suggestions 是修正依据。",
+      instructions ??
+      ("ABI 是带数据治理的智能问数平台。所有查询都会自动套用当前账号的数据权限（行级过滤 / 列级脱敏 / 表级默认筛选），" +
+        "不要试图绕过；SQL 只有 execute_sql 能执行。" +
+        "各工具的 description 写明了自身的适用场景与前置条件，请据此自行规划调用顺序；" +
+        "工具报错中的 verdict 与 suggestions 是修正依据。"),
   };
 }
 
@@ -153,9 +162,10 @@ async function callTool(req: JsonRpcRequest, meta: McpSessionMeta, id: JsonRpcId
   if (typeof name !== "string" || !name) {
     return error(id, INVALID_PARAMS, "tools/call 缺少 name");
   }
-  const def = getToolDef(name);
+  const tools = meta.toolset ?? ALL_TOOLS;
+  const def = tools.find((t) => t.name === name);
   if (!def) {
-    return error(id, INVALID_PARAMS, `未知工具：${name}。可用工具：${describeTools().map((t) => t.name).join(", ")}`);
+    return error(id, INVALID_PARAMS, `未知工具：${name}。可用工具：${tools.map((t) => t.name).join(", ")}`);
   }
   const args = req.params?.arguments;
   if (args !== undefined && (typeof args !== "object" || args === null || Array.isArray(args))) {
@@ -163,9 +173,12 @@ async function callTool(req: JsonRpcRequest, meta: McpSessionMeta, id: JsonRpcId
   }
 
   const ctx = await buildToolContext(meta.user, {
-    origin: "mcp",
+    origin: meta.origin ?? "mcp",
+    conversationId: meta.conversationId ?? null,
+    turnId: meta.turnId ?? null,
     clientInfo: meta.clientInfo ?? null,
     credential: meta.credential ?? null,
+    onToolAudit: meta.onToolAudit,
   });
 
   const { result, durationMs } = await runTool(def, args ?? {}, ctx);
@@ -211,6 +224,16 @@ async function callTool(req: JsonRpcRequest, meta: McpSessionMeta, id: JsonRpcId
 
 function error(id: JsonRpcId, code: number, message: string, data?: unknown): JsonRpcResponse {
   return { jsonrpc: "2.0", id, error: { code, message, ...(data === undefined ? {} : { data }) } };
+}
+
+/** tools/list 的返回体：公开 MCP 用 ALL_TOOLS，内部 Agent profile 用传入的工具池 */
+function describeToolset(tools?: ToolDef<any, any>[]) {
+  if (!tools) return describeTools();
+  return tools.map((t) => ({
+    name: t.name,
+    description: t.description,
+    inputSchema: zodToJsonSchema(t.input),
+  }));
 }
 
 /** 导出给测试：单个工具的 JSON Schema */
