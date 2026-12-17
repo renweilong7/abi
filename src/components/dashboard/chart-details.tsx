@@ -200,6 +200,27 @@ export function ChartDetails({
             )}
           </section>
 
+          {chart.query.buckets && (
+            <section>
+              <h3 className="mb-1.5 text-[12px] font-semibold text-slate-800">时间粒度</h3>
+              <ul className="space-y-1.5">
+                {(["day", "week", "month"] as const).map((grain) => (
+                  <li key={grain} className="rounded-md bg-slate-50 px-2.5 py-1.5">
+                    <p className="text-[11.5px] text-slate-600">
+                      {grain === "day" ? "按日" : grain === "week" ? "按周" : "按月"}
+                    </p>
+                    <p className="mt-0.5 break-words font-mono text-[10.5px] text-slate-500">
+                      {chart.query.buckets?.[grain]}
+                    </p>
+                  </li>
+                ))}
+              </ul>
+              <p className="mt-1.5 text-[11px] leading-relaxed text-slate-400">
+                白名单由 Agent 保存；用户只能在声明好的三个表达式之间切换。
+              </p>
+            </section>
+          )}
+
           <section>
             <h3 className="mb-1.5 text-[12px] font-semibold text-slate-800">SQL 模板</h3>
             <pre className="overflow-x-auto whitespace-pre-wrap break-words rounded-lg bg-slate-950 p-3 font-mono text-[11px] leading-relaxed text-slate-100">

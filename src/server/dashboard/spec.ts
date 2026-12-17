@@ -153,10 +153,35 @@ export const chartSpecSchema = z
     }
   });
 
+export const timeGrainSchema = z.enum(["day", "week", "month"]);
+
+const bucketExpression = z
+  .string()
+  .min(1)
+  .max(500)
+  .refine((s) => !s.includes("{{") && !s.includes("}}"), { message: "时间桶表达式里不能再嵌套 {{...}} 占位符" });
+
+export const chartBucketsSchema = z
+  .object({
+    day: bucketExpression.describe("按日的 SQL 时间桶表达式，例如 DATE_TRUNC('day', o.paid_at)"),
+    week: bucketExpression.describe("按周的 SQL 时间桶表达式"),
+    month: bucketExpression.describe("按月的 SQL 时间桶表达式"),
+  })
+  .strict();
+
 export const chartQuerySchema = z
   .object({
-    sqlTemplate: z.string().min(1).max(30000).describe("单条 SELECT/WITH 模板；用户筛选通过 {{f:key}} 进入，每个 key 恰好一次；返回图表就绪行，≤1000 行"),
+    sqlTemplate: z
+      .string()
+      .min(1)
+      .max(30000)
+      .describe("单条 SELECT/WITH 模板；用户筛选通过 {{f:key}} 进入，每个 key 恰好一次；可选一个 {{b:time}} 时间桶占位；返回图表就绪行，≤1000 行"),
     filters: z.array(filterDefSchema).max(30).default([]).describe("筛选器声明；key 必须与 SQL 中的 {{f:key}} 一一对应"),
+    buckets: chartBucketsSchema
+      .optional()
+      .describe(
+        "可选：如果 SQL 使用 {{b:time}} 表示时间桶，必须提供 day/week/month 三段已校验的表达式；用户只能在这三者间切换",
+      ),
   })
   .strict()
   .superRefine((q, ctx) => {
@@ -227,6 +252,8 @@ export const chartDataRequestSchema = z
   .object({
     filters: z.record(z.string(), filterValueSchema).optional(),
     timeZone: z.string().max(80).optional(),
+    /** 时间粒度：仅当图表定义了 buckets 时生效；缺省 day */
+    bucket: timeGrainSchema.optional(),
     /** 手动刷新：绕过 TTL 缓存 */
     refresh: z.boolean().optional(),
   })

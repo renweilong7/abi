@@ -29,12 +29,13 @@ import type {
   DefinitionRef,
   FilterOptionsResponse,
   FilterValue,
+  TimeGrain,
 } from "@/types/dashboard";
 import { isDynamicFilterOptions } from "@/types/dashboard";
 import { chartDefinitionInputSchema, chartQuerySchema, chartSpecSchema, filterDefSchema, chartEditInputSchema, layoutSaveSchema, type LayoutSaveInput, type ChartDefinitionInput, type ChartEditInput } from "./spec";
 import { ChartError } from "./errors";
 import { buildDefinitionRefs, checkDefinitionRefs } from "./definition-refs";
-import { executeChart, runChartOptionsQuery } from "./execute";
+import { executeChart, runChartOptionsQuery, validateChartBuckets } from "./execute";
 import { compileChartQuery } from "./compile";
 import { cachedChartData } from "./cache";
 import { acquireChartSlot } from "./limiter";
@@ -268,13 +269,24 @@ async function validateDefinition(params: {
   chart: ChartSpec;
 }) {
   const ctx = await buildToolContext(params.user, { origin: "dashboard", enableAudit: false });
+  const draftChart = {
+    id: "draft",
+    datasourceId: params.datasourceId,
+    query: params.query,
+    chart: params.chart,
+    version: 0,
+  } as const;
   const result = await executeChart({
     user: params.user,
-    chart: { id: "draft", datasourceId: params.datasourceId, query: params.query, chart: params.chart, version: 0 },
+    chart: draftChart,
     timeZone: "UTC",
+    bucket: params.query.buckets ? "day" : undefined,
     log: false,
     ctx,
   });
+  if (params.query.buckets) {
+    await validateChartBuckets({ user: params.user, chart: draftChart, ctx });
+  }
   // 动态枚举候选也要真实跑一次（按创建者权限），避免保存一个一到下拉就报错的筛选器
   for (const f of params.query.filters) {
     if (f.kind !== "enum" || !isDynamicFilterOptions(f.options)) continue;
@@ -556,6 +568,8 @@ export async function executeChartForUser(params: {
   chartId: string;
   filters?: Record<string, FilterValue>;
   timeZone?: string | null;
+  /** 时间粒度（仅在 chart.query.buckets 存在时生效；缺省 day） */
+  bucket?: TimeGrain;
   /** 用户手动点刷新：绕过 TTL 缓存，但仍会刷新缓存条目 */
   refresh?: boolean;
 }): Promise<ChartDataResponse> {
@@ -568,7 +582,12 @@ export async function executeChartForUser(params: {
    * 同一 SQL、同一查看者、同一版本才会命中；权限变化（授权/行级/列级）立即换 key。
    */
   const ctx = await buildToolContext(params.user, { origin: "dashboard", enableAudit: false });
-  const compiled = compileChartQuery({ query, runtimeFilters: params.filters, timeZone: params.timeZone });
+  const compiled = compileChartQuery({
+    query,
+    runtimeFilters: params.filters,
+    timeZone: params.timeZone,
+    bucket: params.bucket,
+  });
   const plan = await ctx.accessPlan(row.datasourceId);
   const auth = createHash("sha256")
     .update(

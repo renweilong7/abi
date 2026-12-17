@@ -171,9 +171,9 @@ o.region IN ('华东', '华南')
 静态枚举只接受声明选项；动态枚举的候选由 options SQL 按权限实时查询，用户值仍只作为类型化字面量进入 SQL。
 **请求体里不存在任何 SQL 片段。**
 
-`{{b:time}}` 是 P2 的粒度切换：`buckets.day/week/month` 是 Agent 保存的三段**白名单表达式**，
-用户只能在其中选，服务端不接收任意表达式。MVP 先用固定的 `{{b:time}}` 表达式（如 `DATE_TRUNC('day', o.paid_at)`），
-选择较长日期范围时若点数超限，明确提示并建议换粒度，不静默抽样。
+`{{b:time}}` 是粒度切换占位符：`buckets.day/week/month` 是 Agent 保存的三段**白名单表达式**，
+用户只能在声明的三者中选择，服务端不接收任意表达式；占位符最多出现一次。
+创建/更新时 day 按默认筛选真实执行校验，week/month 各做一次 EXPLAIN 级 dry-run。
 
 ### 2.3 ChartSpec
 
@@ -738,9 +738,10 @@ SQL 里可能带着当时的权限改写结果。因此**不能直接把已执�
 - 动态枚举候选：筛选器的 `options` 可为静态数组或 `{sql, valueColumn}`；创建时按创建者权限校验，加载时按查看者权限实时查询，候选 SQL 不支持筛选占位符。
 - 数值/文本筛选：`number` 支持 eq/gt/gte/lt/lte/between（区间），`text` 支持 eq/contains（LIKE，`%`/`_`/`~` 按字面量转义）；看板与手动编辑均可配置运行时值、默认值和运算符。
 - 从问数结果建图：会话资产卡点「做成图表」把 runId 交给 chart 模式；`get_query_run` 返回原始 `inputSql`/结果列/来源。Agent 必须重新提炼带占位的定义，自动识别 workspace 来源并改用物理表；不自动固定。
+- 时间粒度切换：`{{b:time}}` + `query.buckets` 白名单（day/week/month）；用户在图卡筛选浮层切换，不能输入任意表达式；创建时验证 week/month 的 dry-run，运行时按所选粒度重新编译并取数。
 - 校验：`scripts/test-dashboard.ts`（需 `ABI_TEST_DB_URL`）与 `scripts/test-chart-limiter.ts`；`typecheck` / `lint` / `build` 通过。
 
 尚未实现（后续项，不阻塞当前 MVP）：
 
-- 看板级条件筛选、时间粒度切换 `{{b:time}}`。
+- 看板级条件筛选。
 - 自动刷新、共享看板、定时快照（按设计不在本轮范围）。

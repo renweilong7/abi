@@ -153,6 +153,41 @@ try {
   assert.match(compiledNumberText.sql, /o\.paid_amount\) BETWEEN 50 AND 150/);
   assert.match(compiledNumberText.sql, /o\.region\) LIKE '%e~%~_%' ESCAPE '~'/);
 
+  const bucketQuery: ChartQuery = {
+    sqlTemplate:
+      "SELECT {{b:time}} AS bucket, SUM(o.paid_amount) AS gmv FROM orders o " +
+      "WHERE {{f:date}} GROUP BY 1 ORDER BY 1",
+    filters: [
+      {
+        key: "date",
+        label: "支付日期",
+        kind: "date_range",
+        expression: "o.paid_at",
+        columnType: "timestamp",
+        defaultValue: { from: "2026-12-01", to: "2026-12-05" },
+      },
+    ],
+    buckets: {
+      day: "DATE(o.paid_at)",
+      week: "strftime('%Y-%W', o.paid_at)",
+      month: "strftime('%Y-%m', o.paid_at)",
+    },
+  };
+  const compiledBucket = compileChartQuery({ query: bucketQuery, timeZone: "UTC", bucket: "week" });
+  assert.equal(compiledBucket.bucket, "week");
+  assert.match(compiledBucket.sql, /SELECT strftime\('%Y-%W', o\.paid_at\) AS bucket/);
+  assert.throws(
+    () =>
+      compileChartQuery({
+        query: { ...bucketQuery, sqlTemplate: bucketQuery.sqlTemplate.replace("{{b:time}}", "o.paid_at") },
+      }),
+    /恰好包含一个/,
+  );
+  assert.throws(
+    () => compileChartQuery({ query: { sqlTemplate: bucketQuery.sqlTemplate, filters: bucketQuery.filters } }),
+    /没有声明 buckets/,
+  );
+
   const {
     createChartForUser,
     editChartForUser,
@@ -515,6 +550,59 @@ try {
   const clearedAmount = afterClear.query.filters.find((f) => f.key === "amount");
   assert.equal(clearedAmount?.kind, "number");
   if (clearedAmount?.kind === "number") assert.equal(clearedAmount.defaultValue, undefined);
+
+  /* ---------------------------------------------------------------- 时间粒度 */
+  console.log("[看板] 时间粒度切换");
+  const bucketChart = await createChartForUser({
+    user,
+    actorType: "agent",
+    source: "agent",
+    input: {
+      title: "时间粒度测试",
+      datasourceId: dsId,
+      query: bucketQuery,
+      chart: { type: "bar", x: { field: "bucket", kind: "category" }, series: [{ field: "gmv" }] },
+    },
+  });
+  const bucketDay = await executeChartForUser({
+    user,
+    chartId: bucketChart.chartId,
+    bucket: "day",
+    timeZone: "UTC",
+  });
+  const bucketWeek = await executeChartForUser({
+    user,
+    chartId: bucketChart.chartId,
+    bucket: "week",
+    timeZone: "UTC",
+  });
+  const bucketMonth = await executeChartForUser({
+    user,
+    chartId: bucketChart.chartId,
+    bucket: "month",
+    timeZone: "UTC",
+  });
+  assert.equal(bucketDay.rows.length, 3);
+  assert.ok(bucketWeek.rows.length >= 1 && bucketWeek.rows.length <= 3);
+  assert.equal(bucketMonth.rows.length, 1);
+
+  const badBucketQuery: ChartQuery = {
+    ...bucketQuery,
+    buckets: { ...(bucketQuery.buckets as NonNullable<ChartQuery["buckets"]>), week: "LOWER(" },
+  };
+  await assert.rejects(() =>
+    createChartForUser({
+      user,
+      actorType: "agent",
+      source: "agent",
+      input: {
+        title: "坏粒度",
+        datasourceId: dsId,
+        query: badBucketQuery,
+        chart: { type: "bar", x: { field: "bucket", kind: "category" }, series: [{ field: "gmv" }] },
+      },
+    }),
+  );
 
   console.log(`[看板] 全部通过（schema=${schema}）`);
 } finally {

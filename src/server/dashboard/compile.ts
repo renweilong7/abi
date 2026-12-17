@@ -4,7 +4,7 @@
  * 模板只接受 `{{f:key}}`，其中 key 必须在 filters 中声明，且每个 key 恰好出现一次。
  * 用户/前端只能提供筛选值；SQL 片段、列表达式全部来自保存的图表定义。
  */
-import type { ChartQuery, DateRangeValue, FilterDef, FilterValue, DatePreset } from "@/types/dashboard";
+import type { ChartQuery, DateRangeValue, FilterDef, FilterValue, DatePreset, TimeGrain } from "@/types/dashboard";
 import { literalSql } from "@/server/govern/predicate";
 import { dateRangeValueSchema } from "./spec";
 import { ChartError } from "./errors";
@@ -14,9 +14,12 @@ export type CompiledChartQuery = {
   /** 规整后的筛选值（用于日志/响应） */
   applied: Record<string, FilterValue>;
   resolvedDates: Record<string, { start: string; end: string }>;
+  /** 实际使用的时间粒度（仅当模板使用 {{b:time}} 时） */
+  bucket?: TimeGrain;
 };
 
 const PLACEHOLDER = /\{\{\s*f:([A-Za-z][A-Za-z0-9_]{0,39})\s*\}\}/g;
+const BUCKET_PLACEHOLDER = /\{\{\s*b:time\s*\}\}/g;
 
 export function isValidTimeZone(tz: string | null | undefined): tz is string {
   if (!tz) return false;
@@ -259,14 +262,24 @@ function findPlaceholderCounts(sql: string): Map<string, number> {
 export function validateFilterPlaceholders(query: ChartQuery): Map<string, number> {
   const counts = findPlaceholderCounts(query.sqlTemplate);
 
-  // 任何不带 f: 的花括号占位都不接受（避免未来语义混淆）
+  // 只允许 f:<key> 和 b:time；其他花括号占位一律拒绝
   const allOpen = [...query.sqlTemplate.matchAll(/\{\{([^}]*)\}\}/g)];
   for (const m of allOpen) {
-    if (!/^\s*f:[A-Za-z][A-Za-z0-9_]{0,39}\s*$/.test(m[1] ?? "")) {
-      throw new ChartError(`SQL 模板含不支持的占位符：{{${m[1] ?? ""}}}`, "invalid_definition", [
-        "只支持 {{f:<filterKey>}} 形式的筛选占位符",
-      ]);
+    const inner = m[1] ?? "";
+    if (/^\s*f:[A-Za-z][A-Za-z0-9_]{0,39}\s*$/.test(inner)) continue;
+    if (/^\s*b:time\s*$/.test(inner)) continue;
+    throw new ChartError(`SQL 模板含不支持的占位符：{{${inner}}}`, "invalid_definition", [
+      "只支持 {{f:<filterKey>}} 筛选占位符，以及可选的 {{b:time}} 时间粒度占位符",
+    ]);
+  }
+
+  const bucketCount = [...query.sqlTemplate.matchAll(BUCKET_PLACEHOLDER)].length;
+  if (query.buckets) {
+    if (bucketCount !== 1) {
+      throw new ChartError("声明了 buckets，SQL 模板必须恰好包含一个 {{b:time}}", "invalid_definition");
     }
+  } else if (bucketCount > 0) {
+    throw new ChartError("SQL 模板使用了 {{b:time}}，但没有声明 buckets", "invalid_definition");
   }
 
   const declared = new Map(query.filters.map((f) => [f.key, f]));
@@ -293,6 +306,7 @@ export function compileChartQuery(params: {
   query: ChartQuery;
   runtimeFilters?: Record<string, FilterValue>;
   timeZone?: string | null;
+  bucket?: TimeGrain;
 }): CompiledChartQuery {
   const { query } = params;
   const counts = validateFilterPlaceholders(query);
@@ -319,16 +333,24 @@ export function compileChartQuery(params: {
     if (rendered.resolvedDate) resolvedDates[filter.key] = rendered.resolvedDate;
   }
 
-  const sql = query.sqlTemplate.replace(PLACEHOLDER, (_all, key: string) => {
+  let sql = query.sqlTemplate.replace(PLACEHOLDER, (_all, key: string) => {
     const pred = predicates.get(key);
     if (!pred) throw new ChartError(`筛选器 ${key} 未展开`, "invalid_definition");
     return pred;
   });
 
+  let bucket: TimeGrain | undefined;
+  if (query.buckets) {
+    bucket = params.bucket ?? "day";
+    const expression = query.buckets[bucket];
+    if (!expression) throw new ChartError(`时间粒度 ${bucket} 未声明表达式`, "invalid_definition");
+    sql = sql.replace(BUCKET_PLACEHOLDER, () => expression);
+  }
+
   // 计数只用于调试：调用方在 validateFilterPlaceholders 已经确认过每个恰好 1 次
   void counts;
 
-  return { sql, applied, resolvedDates };
+  return { sql, applied, resolvedDates, ...(bucket ? { bucket } : {}) };
 }
 
 /** 供工具/错误提示复用 */

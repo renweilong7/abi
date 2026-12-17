@@ -21,6 +21,7 @@ import type {
   ChartQuery,
   ChartSpec,
   FilterValue,
+  TimeGrain,
 } from "@/types/dashboard";
 
 export const CHART_MAX_ROWS = 1000;
@@ -111,6 +112,8 @@ export async function executeChart(params: {
   chart: ChartForExecution;
   filters?: Record<string, FilterValue>;
   timeZone?: string | null;
+  /** 时间粒度（仅在 chart.query.buckets 存在时生效；缺省 day） */
+  bucket?: TimeGrain;
   /** 构建期校验可关掉运行记录 */
   log?: boolean;
   /** 看板数据层已经构造过的上下文/编译结果（为了先算缓存 key，避免重复查授权） */
@@ -124,6 +127,7 @@ export async function executeChart(params: {
       query: params.chart.query,
       runtimeFilters: params.filters,
       timeZone: params.timeZone,
+      bucket: params.bucket,
     });
 
   const ctx = params.ctx ?? (await buildToolContext(params.user, { origin: "dashboard", enableAudit: false }));
@@ -339,4 +343,43 @@ export async function runChartOptionsQuery(params: {
     values.push(s);
   }
   return { values, truncated: out.isComplete === false };
+}
+
+
+/**
+ * 建图/更新时校验非默认时间粒度：对 week/month 各做一次 dry-run（EXPLAIN + guard），
+ * day 已由主校验真实执行覆盖。这样用户切粒度不会到运行时才发现表达式不可用。
+ */
+export async function validateChartBuckets(params: {
+  user: SessionUser;
+  chart: ChartForExecution;
+  ctx?: ToolContext;
+}): Promise<void> {
+  const { query } = params.chart;
+  if (!query.buckets) return;
+  const ctx = params.ctx ?? (await buildToolContext(params.user, { origin: "dashboard", enableAudit: false }));
+  for (const grain of ["week", "month"] as const) {
+    const compiled = compileChartQuery({ query, timeZone: "UTC", bucket: grain });
+    let out;
+    try {
+      out = await executeSql(
+        {
+          datasourceId: params.chart.datasourceId,
+          sql: compiled.sql,
+          maxRows: CHART_MAX_ROWS,
+          previewRows: 0,
+          purpose: "preview",
+          dryRun: true,
+          label: "dashboard-bucket-check",
+        },
+        ctx,
+        { chart: true },
+      );
+    } catch (e) {
+      throw toChartError(e);
+    }
+    if (out.status !== "success") {
+      throw new ChartError(out.error?.message ?? `时间粒度 ${grain} 校验失败`, "invalid_definition", out.error?.hints ?? []);
+    }
+  }
 }

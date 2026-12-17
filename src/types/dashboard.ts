@@ -92,9 +92,13 @@ export type ChartSpec = {
   columns?: { field: string; label?: string }[];
 };
 
+export type TimeGrain = "day" | "week" | "month";
+
 export type ChartQuery = {
   sqlTemplate: string;
   filters: FilterDef[];
+  /** 可选：{{b:time}} 对应的时间桶表达式白名单（Agent 保存，用户只能切换） */
+  buckets?: Record<TimeGrain, string>;
 };
 
 export type ChartMeta = {

@@ -13,6 +13,7 @@ import type {
   DateRangeValue,
   FilterDef,
   FilterValue,
+  TimeGrain,
 } from "@/types/dashboard";
 import { isDynamicFilterOptions } from "@/types/dashboard";
 
@@ -93,6 +94,7 @@ export function ChartCard({
   const rootRef = useRef<HTMLDivElement>(null);
   const [inView, setInView] = useState(false);
   const [filterOpen, setFilterOpen] = useState(false);
+  const [bucket, setBucket] = useState<TimeGrain>("day");
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [filterValues, setFilterValues] = useState<Record<string, FilterDraft>>(() => initialFilterValues(chart));
   const [dynamicOptions, setDynamicOptions] = useState<Record<string, string[]>>({});
@@ -107,11 +109,13 @@ export function ChartCard({
     () => chart.query.filters.find((f) => f.kind === "date_range" && f.active !== false),
     [chart.query.filters],
   );
+  const hasBuckets = Boolean(chart.query.buckets);
 
   // 图表版本变化（Agent/手动修改）后，图表的筛选槽位可能变了：重喂默认值
   useEffect(() => {
     setFilterValues(initialFilterValues(chart));
     setFilterOpen(false);
+    setBucket("day");
     setDynamicOptions({});
     setOptionsError(null);
     setOptionsLoading(false);
@@ -223,7 +227,12 @@ export function ChartCard({
       fetch(`/api/dashboards/cards/${encodeURIComponent(chart.id)}/data`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ filters, timeZone, ...(refresh ? { refresh: true } : {}) }),
+        body: JSON.stringify({
+          filters,
+          timeZone,
+          ...(hasBuckets ? { bucket } : {}),
+          ...(refresh ? { refresh: true } : {}),
+        }),
         signal: ctrl.signal,
       }),
     )
@@ -243,7 +252,7 @@ export function ChartCard({
       });
     return () => ctrl.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chart.id, chart.version, filterKey, timeZone, reloadKey, inView]);
+  }, [chart.id, chart.version, filterKey, timeZone, bucket, reloadKey, inView]);
 
   const refresh = useCallback(() => {
     forceRefresh.current = true;
@@ -266,12 +275,12 @@ export function ChartCard({
             {[chart.datasourceName, dateFilter && `时间：${dateFilter.label}`].filter(Boolean).join(" · ")}
           </p>
         </div>
-        {activeFilters.length > 0 && (
+        {(activeFilters.length > 0 || hasBuckets) && (
           <button
             type="button"
-            aria-label="条件筛选"
+            aria-label={hasBuckets ? "筛选与时间粒度" : "条件筛选"}
             aria-expanded={filterOpen}
-            title="条件筛选"
+            title={hasBuckets ? "筛选与时间粒度" : "条件筛选"}
             onClick={() => setFilterOpen((v) => !v)}
             className={cn(
               "no-drag inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700",
@@ -323,9 +332,26 @@ export function ChartCard({
         </button>
       </div>
 
-      {filterOpen && activeFilters.length > 0 && (
+      {filterOpen && (activeFilters.length > 0 || hasBuckets) && (
         <div className="absolute right-3 top-12 z-30 w-[280px] rounded-xl border border-slate-200 bg-white p-3 shadow-pop animate-fade-in">
-          <p className="mb-2 text-[12px] font-medium text-slate-700">条件筛选</p>
+          <p className="mb-2 text-[12px] font-medium text-slate-700">
+            {hasBuckets ? "筛选与时间粒度" : "条件筛选"}
+          </p>
+          {hasBuckets && (
+            <div className="mb-3">
+              <label className="label">时间粒度</label>
+              <select
+                className="select h-8 text-[12px]"
+                aria-label="时间粒度"
+                value={bucket}
+                onChange={(e) => setBucket(e.target.value as TimeGrain)}
+              >
+                <option value="day">按日</option>
+                <option value="week">按周</option>
+                <option value="month">按月</option>
+              </select>
+            </div>
+          )}
           <div className="space-y-2.5">
             {activeFilters.map((f) => {
               const raw = filterValues[f.key];
@@ -427,7 +453,7 @@ export function ChartCard({
             })}
           </div>
           {optionsError && <p className="mt-2 text-[11px] text-red-600">{optionsError}</p>}
-          <p className="mt-2 text-[11px] text-slate-400">留空表示不筛选</p>
+          {activeFilters.length > 0 && <p className="mt-2 text-[11px] text-slate-400">留空表示不筛选</p>}
         </div>
       )}
 

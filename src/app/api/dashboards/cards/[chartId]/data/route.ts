@@ -20,6 +20,7 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ chartId: s
       chartId,
       filters: parsed.data.filters,
       timeZone: parsed.data.timeZone ?? null,
+      bucket: parsed.data.bucket,
       refresh: parsed.data.refresh,
     });
     return Response.json(data);
