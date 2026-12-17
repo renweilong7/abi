@@ -14,13 +14,31 @@ function timeText(ts?: number): string {
 
 function defaultText(v: unknown): string {
   if (v == null || v === "") return "全部";
-  if (Array.isArray(v)) return v.length ? v.join("、") : "全部";
+  if (Array.isArray(v)) {
+    if (v.length === 2 && v.every((x) => typeof x === "number")) return `${v[0]} ~ ${v[1]}`;
+    return v.length ? v.join("、") : "全部";
+  }
   if (typeof v === "object") {
     const o = v as { preset?: string; from?: string; to?: string };
     if (o.preset) return o.preset;
     if (o.from && o.to) return `${o.from} ~ ${o.to}`;
   }
   return String(v);
+}
+
+function filterKindText(kind: string): string {
+  return kind === "date_range" ? "日期" : kind === "enum" ? "枚举" : kind === "number" ? "数值" : "文本";
+}
+
+function filterOperatorText(filter: DashboardChart["query"]["filters"][number]): string {
+  if (filter.kind === "enum") return filter.operator === "eq" ? "等于" : "包含于";
+  if (filter.kind === "number") {
+    return ({ eq: "等于", gt: "大于", gte: "大于等于", lt: "小于", lte: "小于等于", between: "区间" } as Record<string, string>)[
+      filter.operator ?? "eq"
+    ] ?? "等于";
+  }
+  if (filter.kind === "text") return filter.operator === "eq" ? "等于" : "包含";
+  return "";
 }
 
 function actorLabel(type: string): string {
@@ -164,7 +182,10 @@ export function ChartDetails({
                 {chart.query.filters.map((f) => (
                   <li key={f.key} className="rounded-md bg-slate-50 px-2.5 py-1.5">
                     <p className="text-slate-700">
-                      {f.label} <span className="text-[11px] text-slate-400">({f.kind}{f.active === false ? " · 已隐藏" : ""})</span>
+                      {f.label}{" "}
+                      <span className="text-[11px] text-slate-400">
+                        ({filterKindText(f.kind)}{filterOperatorText(f) ? ` · ${filterOperatorText(f)}` : ""}{f.active === false ? " · 已隐藏" : ""})
+                      </span>
                     </p>
                     <p className="mt-0.5 font-mono text-[11px] text-slate-500">{f.expression}</p>
                     <p className="mt-0.5 text-[11px] text-slate-400">默认值：{defaultText(f.defaultValue)}</p>

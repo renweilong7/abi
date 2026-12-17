@@ -16,7 +16,7 @@ export type DateRangeValue = {
   to?: string;
 };
 
-export type FilterValue = DateRangeValue | string | string[] | null;
+export type FilterValue = DateRangeValue | string | string[] | number | number[] | null;
 
 type BaseFilterDef = {
   key: string;
@@ -62,7 +62,19 @@ export type FilterOptionsResponse = {
   truncated?: boolean;
 };
 
-export type FilterDef = DateRangeFilterDef | EnumFilterDef;
+export type NumberFilterDef = BaseFilterDef & {
+  kind: "number";
+  operator?: "eq" | "gt" | "gte" | "lt" | "lte" | "between";
+  defaultValue?: number | number[];
+};
+
+export type TextFilterDef = BaseFilterDef & {
+  kind: "text";
+  operator?: "contains" | "eq";
+  defaultValue?: string;
+};
+
+export type FilterDef = DateRangeFilterDef | EnumFilterDef | NumberFilterDef | TextFilterDef;
 
 export type ChartType = "line" | "bar" | "area" | "kpi" | "table";
 

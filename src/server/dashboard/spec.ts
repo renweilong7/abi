@@ -20,7 +20,9 @@ export const dateRangeValueSchema = z
   );
 
 const enumValueSchema = z.union([z.string().max(200), z.array(z.string().max(200)).max(200)]);
-const filterValueSchema = z.union([dateRangeValueSchema, enumValueSchema]);
+const finiteNumber = z.number().refine((n) => Number.isFinite(n), { message: "必须是有限数字" });
+const numberValueSchema = z.union([finiteNumber, z.array(finiteNumber)]).describe("单个数值，或 between 时的 [最小, 最大]");
+const filterValueSchema = z.union([dateRangeValueSchema, enumValueSchema, finiteNumber, z.array(finiteNumber)]);
 
 const filterKey = z
   .string()
@@ -68,7 +70,48 @@ export const enumFilterSchema = z
   })
   .strict();
 
-export const filterDefSchema = z.discriminatedUnion("kind", [dateFilterSchema, enumFilterSchema]);
+export const numberFilterSchema = z
+  .object({
+    key: filterKey,
+    label: z.string().min(1).max(60).describe("筛选器在界面上的名称"),
+    kind: z.literal("number"),
+    expression: z.string().min(1).max(500).describe("被筛选的数值表达式，如 o.paid_amount / SUM(o.amount)"),
+    operator: z.enum(["eq", "gt", "gte", "lt", "lte", "between"]).optional().describe("比较运算符；缺省 eq，between 需要 [最小, 最大]"),
+    required: z.boolean().optional(),
+    active: z.boolean().optional(),
+    defaultValue: numberValueSchema.optional(),
+  })
+  .strict()
+  .superRefine((f, ctx) => {
+    if (f.defaultValue === undefined) return;
+    const between = (f.operator ?? "eq") === "between";
+    if (between && (!Array.isArray(f.defaultValue) || f.defaultValue.length !== 2)) {
+      ctx.addIssue({ code: "custom", message: "between 运算符的默认值必须是长度为 2 的数值数组", path: ["defaultValue"] });
+    }
+    if (!between && Array.isArray(f.defaultValue)) {
+      ctx.addIssue({ code: "custom", message: "只有 between 运算符可以使用数组默认值", path: ["defaultValue"] });
+    }
+  });
+
+export const textFilterSchema = z
+  .object({
+    key: filterKey,
+    label: z.string().min(1).max(60).describe("筛选器在界面上的名称"),
+    kind: z.literal("text"),
+    expression: z.string().min(1).max(500).describe("被筛选的文本表达式，如 o.channel"),
+    operator: z.enum(["contains", "eq"]).optional().describe("contains（默认，LIKE 包含）或 eq（等于）"),
+    required: z.boolean().optional(),
+    active: z.boolean().optional(),
+    defaultValue: z.string().max(1000).optional().describe("默认文本值；空串表示不筛选"),
+  })
+  .strict();
+
+export const filterDefSchema = z.discriminatedUnion("kind", [
+  dateFilterSchema,
+  enumFilterSchema,
+  numberFilterSchema,
+  textFilterSchema,
+]);
 
 export const chartSeriesSchema = z
   .object({
@@ -160,8 +203,11 @@ export const filterConfigPatchSchema = z
     key: filterKey,
     label: z.string().min(1).max(60).optional(),
     active: z.boolean().optional(),
-    defaultValue: filterValueSchema.optional(),
-    operator: z.enum(["eq", "in"]).optional(),
+    /** null = 清除默认值 */
+    defaultValue: filterValueSchema.nullable().optional(),
+    operator: z
+      .enum(["eq", "in", "gt", "gte", "lt", "lte", "between", "contains"])
+      .optional(),
   })
   .strict();
 

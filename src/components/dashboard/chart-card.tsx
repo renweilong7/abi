@@ -16,24 +16,43 @@ import type {
 } from "@/types/dashboard";
 import { isDynamicFilterOptions } from "@/types/dashboard";
 
+type ConditionFilter = Exclude<FilterDef, { kind: "date_range" }>;
 type EnumFilter = Extract<FilterDef, { kind: "enum" }>;
+type FilterDraft = string | string[];
 
-function isEnumFilter(f: FilterDef): f is EnumFilter {
-  return f.kind === "enum";
+const NUMBER_OP_LABEL: Record<string, string> = {
+  eq: "=",
+  gt: ">",
+  gte: "≥",
+  lt: "<",
+  lte: "≤",
+  between: "区间",
+};
+
+const TEXT_OP_LABEL: Record<string, string> = { eq: "等于", contains: "包含" };
+
+function isConditionFilter(f: FilterDef): f is ConditionFilter {
+  return f.kind !== "date_range";
 }
 
-
-function asList(v: FilterValue | undefined): string[] {
+function asList(v: unknown): string[] {
   if (Array.isArray(v)) return v.map(String);
   if (typeof v === "string" && v) return [v];
   return [];
 }
 
-function defaultsOf(chart: DashboardChart): Record<string, string[]> {
-  const out: Record<string, string[]> = {};
+function initialFilterValues(chart: DashboardChart): Record<string, FilterDraft> {
+  const out: Record<string, FilterDraft> = {};
   for (const f of chart.query.filters) {
-    if (f.kind !== "enum" || f.active === false) continue;
-    out[f.key] = asList(f.defaultValue);
+    if (f.kind === "enum") out[f.key] = asList(f.defaultValue);
+    else if (f.kind === "number") {
+      if (Array.isArray(f.defaultValue)) {
+        out[f.key] = [String(f.defaultValue[0] ?? ""), String(f.defaultValue[1] ?? "")];
+      } else if (typeof f.defaultValue === "number") out[f.key] = String(f.defaultValue);
+      else out[f.key] = "";
+    } else if (f.kind === "text") {
+      out[f.key] = typeof f.defaultValue === "string" ? f.defaultValue : "";
+    }
   }
   return out;
 }
@@ -75,13 +94,13 @@ export function ChartCard({
   const [inView, setInView] = useState(false);
   const [filterOpen, setFilterOpen] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
-  const [enumValues, setEnumValues] = useState<Record<string, string[]>>(() => defaultsOf(chart));
+  const [filterValues, setFilterValues] = useState<Record<string, FilterDraft>>(() => initialFilterValues(chart));
   const [dynamicOptions, setDynamicOptions] = useState<Record<string, string[]>>({});
   const [optionsLoading, setOptionsLoading] = useState(false);
   const [optionsError, setOptionsError] = useState<string | null>(null);
 
-  const enumFilters = useMemo(
-    () => chart.query.filters.filter(isEnumFilter).filter((f) => f.active !== false),
+  const activeFilters = useMemo(
+    () => chart.query.filters.filter(isConditionFilter).filter((f) => f.active !== false),
     [chart.query.filters],
   );
   const dateFilter = useMemo(
@@ -91,17 +110,20 @@ export function ChartCard({
 
   // 图表版本变化（Agent/手动修改）后，图表的筛选槽位可能变了：重喂默认值
   useEffect(() => {
-    setEnumValues(defaultsOf(chart));
+    setFilterValues(initialFilterValues(chart));
     setFilterOpen(false);
     setDynamicOptions({});
     setOptionsError(null);
+    setOptionsLoading(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chart.id, chart.version]);
 
   // 动态候选：只有打开筛选浮层时才查；查询按当前查看者权限执行
   useEffect(() => {
     if (!filterOpen) return;
-    const dynamicFilters = enumFilters.filter((f) => isDynamicFilterOptions(f.options));
+    const dynamicFilters = activeFilters.filter(
+      (f): f is EnumFilter => f.kind === "enum" && isDynamicFilterOptions(f.options),
+    );
     if (dynamicFilters.length === 0) return;
     const ctrl = new AbortController();
     setOptionsLoading(true);
@@ -133,17 +155,43 @@ export function ChartCard({
         if (!ctrl.signal.aborted) setOptionsLoading(false);
       });
     return () => ctrl.abort();
-  }, [filterOpen, chart.id, chart.version, enumFilters]);
+  }, [filterOpen, chart.id, chart.version, activeFilters]);
 
   const filters = useMemo(() => {
     const out: Record<string, FilterValue> = {};
     if (dateFilter && dateValue) out[dateFilter.key] = dateValue;
-    for (const f of enumFilters) {
-      const v = enumValues[f.key];
-      if (v && v.length > 0) out[f.key] = v;
+    for (const f of activeFilters) {
+      const raw = filterValues[f.key];
+      if (f.kind === "enum") {
+        const vals = asList(raw);
+        if (vals.length > 0) out[f.key] = vals;
+        continue;
+      }
+      if (f.kind === "number") {
+        const op = f.operator ?? "eq";
+        if (op === "between") {
+          const arr = Array.isArray(raw) ? raw : [];
+          const a = String(arr[0] ?? "").trim();
+          const b = String(arr[1] ?? "").trim();
+          if (a !== "" && b !== "") {
+            const n1 = Number(a);
+            const n2 = Number(b);
+            if (Number.isFinite(n1) && Number.isFinite(n2)) out[f.key] = [n1, n2];
+          }
+        } else {
+          const s = Array.isArray(raw) ? "" : String(raw ?? "").trim();
+          if (s !== "") {
+            const n = Number(s);
+            if (Number.isFinite(n)) out[f.key] = n;
+          }
+        }
+        continue;
+      }
+      const s = Array.isArray(raw) ? "" : String(raw ?? "");
+      if (s !== "") out[f.key] = s;
     }
     return out;
-  }, [dateFilter, dateValue, enumFilters, enumValues]);
+  }, [dateFilter, dateValue, activeFilters, filterValues]);
 
   const filterKey = JSON.stringify(filters);
 
@@ -218,7 +266,7 @@ export function ChartCard({
             {[chart.datasourceName, dateFilter && `时间：${dateFilter.label}`].filter(Boolean).join(" · ")}
           </p>
         </div>
-        {enumFilters.length > 0 && (
+        {activeFilters.length > 0 && (
           <button
             type="button"
             aria-label="条件筛选"
@@ -275,26 +323,104 @@ export function ChartCard({
         </button>
       </div>
 
-      {filterOpen && enumFilters.length > 0 && (
+      {filterOpen && activeFilters.length > 0 && (
         <div className="absolute right-3 top-12 z-30 w-[280px] rounded-xl border border-slate-200 bg-white p-3 shadow-pop animate-fade-in">
           <p className="mb-2 text-[12px] font-medium text-slate-700">条件筛选</p>
           <div className="space-y-2.5">
-            {enumFilters.map((f) => {
-              const dynamic = isDynamicFilterOptions(f.options);
-              const options: string[] = isDynamicFilterOptions(f.options)
-                ? dynamicOptions[f.key] ?? []
-                : f.options;
-              const loadingThis = dynamic && !(f.key in dynamicOptions) && optionsLoading;
+            {activeFilters.map((f) => {
+              const raw = filterValues[f.key];
+              if (f.kind === "enum") {
+                const dynamic = isDynamicFilterOptions(f.options);
+                const options: string[] = isDynamicFilterOptions(f.options)
+                  ? dynamicOptions[f.key] ?? []
+                  : f.options;
+                const loadingThis = dynamic && !(f.key in dynamicOptions) && optionsLoading;
+                return (
+                  <div key={f.key}>
+                    <label className="label">{f.label}</label>
+                    <MultiSelect
+                      value={asList(raw)}
+                      onChange={(next) => setFilterValues((prev) => ({ ...prev, [f.key]: next }))}
+                      options={options.map((v) => ({ value: v, label: v }))}
+                      placeholder={loadingThis ? "加载候选中…" : "全部"}
+                      disabled={dynamic && !(f.key in dynamicOptions)}
+                      ariaLabel={f.label}
+                    />
+                  </div>
+                );
+              }
+              if (f.kind === "number") {
+                const op = f.operator ?? "eq";
+                const arr = Array.isArray(raw) ? raw : [];
+                if (op === "between") {
+                  const setBetween = (idx: number, value: string) =>
+                    setFilterValues((prev) => {
+                      const cur = Array.isArray(prev[f.key]) ? [...(prev[f.key] as string[])] : ["", ""];
+                      cur[idx] = value;
+                      return { ...prev, [f.key]: [cur[0] ?? "", cur[1] ?? ""] };
+                    });
+                  return (
+                    <div key={f.key}>
+                      <label className="label">
+                        {f.label}
+                        <span className="ml-1 text-[10.5px] font-normal text-slate-400">区间</span>
+                      </label>
+                      <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-1.5">
+                        <input
+                          type="number"
+                          step="any"
+                          aria-label={`${f.label}最小值`}
+                          placeholder="最小值"
+                          className="input h-8 text-[12px]"
+                          value={String(arr[0] ?? "")}
+                          onChange={(e) => setBetween(0, e.target.value)}
+                        />
+                        <span className="text-slate-400">~</span>
+                        <input
+                          type="number"
+                          step="any"
+                          aria-label={`${f.label}最大值`}
+                          placeholder="最大值"
+                          className="input h-8 text-[12px]"
+                          value={String(arr[1] ?? "")}
+                          onChange={(e) => setBetween(1, e.target.value)}
+                        />
+                      </div>
+                    </div>
+                  );
+                }
+                return (
+                  <div key={f.key}>
+                    <label className="label">
+                      {f.label}
+                      <span className="ml-1 text-[10.5px] font-normal text-slate-400">{NUMBER_OP_LABEL[op] ?? op}</span>
+                    </label>
+                    <input
+                      type="number"
+                      step="any"
+                      aria-label={f.label}
+                      placeholder="数值"
+                      className="input h-8 text-[12px]"
+                      value={Array.isArray(raw) ? "" : String(raw ?? "")}
+                      onChange={(e) => setFilterValues((prev) => ({ ...prev, [f.key]: e.target.value }))}
+                    />
+                  </div>
+                );
+              }
               return (
                 <div key={f.key}>
-                  <label className="label">{f.label}</label>
-                  <MultiSelect
-                    value={enumValues[f.key] ?? []}
-                    onChange={(next) => setEnumValues((prev) => ({ ...prev, [f.key]: next }))}
-                    options={options.map((v) => ({ value: v, label: v }))}
-                    placeholder={loadingThis ? "加载候选中…" : "全部"}
-                    disabled={dynamic && !(f.key in dynamicOptions)}
-                    ariaLabel={f.label}
+                  <label className="label">
+                    {f.label}
+                    <span className="ml-1 text-[10.5px] font-normal text-slate-400">
+                      {TEXT_OP_LABEL[f.operator ?? "contains"] ?? f.operator}
+                    </span>
+                  </label>
+                  <input
+                    aria-label={f.label}
+                    placeholder={f.operator === "eq" ? "等于…" : "包含…"}
+                    className="input h-8 text-[12px]"
+                    value={Array.isArray(raw) ? "" : String(raw ?? "")}
+                    onChange={(e) => setFilterValues((prev) => ({ ...prev, [f.key]: e.target.value }))}
                   />
                 </div>
               );

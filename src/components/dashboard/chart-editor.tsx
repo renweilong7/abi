@@ -13,6 +13,13 @@ import type {
 } from "@/types/dashboard";
 import { isDynamicFilterOptions } from "@/types/dashboard";
 
+const FILTER_KIND_LABEL: Record<FilterDef["kind"], string> = {
+  date_range: "日期",
+  enum: "枚举",
+  number: "数值",
+  text: "文本",
+};
+
 const TYPE_LABEL: Record<ChartSpec["type"], string> = {
   line: "折线图",
   bar: "柱状图",
@@ -28,6 +35,52 @@ function asList(v: FilterValue | undefined): string[] {
   if (Array.isArray(v)) return v.map(String);
   if (typeof v === "string" && v) return [v];
   return [];
+}
+
+type NumberDraft = string | string[];
+
+function sameValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (Array.isArray(a) || Array.isArray(b)) return JSON.stringify(a) === JSON.stringify(b);
+  return false;
+}
+
+function initialNumberDrafts(chart: DashboardChart): Record<string, NumberDraft> {
+  const out: Record<string, NumberDraft> = {};
+  for (const f of chart.query.filters) {
+    if (f.kind !== "number") continue;
+    if (Array.isArray(f.defaultValue)) {
+      out[f.key] = [String(f.defaultValue[0] ?? ""), String(f.defaultValue[1] ?? "")];
+    } else if (typeof f.defaultValue === "number") out[f.key] = String(f.defaultValue);
+    else out[f.key] = "";
+  }
+  return out;
+}
+
+function numberDraftTuple(draft: NumberDraft | undefined): [string, string] {
+  if (Array.isArray(draft)) return [draft[0] ?? "", draft[1] ?? ""];
+  return [draft ?? "", ""];
+}
+
+function numberDraftSingle(draft: NumberDraft | undefined): string {
+  return Array.isArray(draft) ? draft[0] ?? "" : draft ?? "";
+}
+
+function numberDraftToValue(draft: NumberDraft | undefined, operator: string): number | number[] | undefined {
+  if (operator === "between") {
+    const [a, b] = numberDraftTuple(draft);
+    const sa = a.trim();
+    const sb = b.trim();
+    if (sa === "" || sb === "") return undefined;
+    const na = Number(sa);
+    const nb = Number(sb);
+    if (!Number.isFinite(na) || !Number.isFinite(nb)) return undefined;
+    return [na, nb];
+  }
+  const s = numberDraftSingle(draft).trim();
+  if (s === "") return undefined;
+  const n = Number(s);
+  return Number.isFinite(n) ? n : undefined;
 }
 
 function normalizeFilters(chart: DashboardChart): FilterDef[] {
@@ -95,6 +148,7 @@ export function ChartEditor({
   const [tableColumns, setTableColumns] = useState<string[]>((chart.chart.columns ?? []).map((c) => c.field));
   const [stacked, setStacked] = useState(Boolean(chart.chart.stacked));
   const [filters, setFilters] = useState<FilterDef[]>(() => normalizeFilters(chart));
+  const [numberDrafts, setNumberDrafts] = useState<Record<string, NumberDraft>>(() => initialNumberDrafts(chart));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [dynamicOptions, setDynamicOptions] = useState<Record<string, string[]>>({});
@@ -238,6 +292,31 @@ export function ChartEditor({
         const prevValues = asList(original.defaultValue);
         if (JSON.stringify(nextValues) !== JSON.stringify(prevValues)) {
           patch.defaultValue = nextValues;
+          changed = true;
+        }
+      }
+      if (f.kind === "number" && original.kind === "number") {
+        const op = f.operator ?? "eq";
+        if (op !== (original.operator ?? "eq")) {
+          patch.operator = op;
+          changed = true;
+        }
+        const nextValue = numberDraftToValue(numberDrafts[f.key], op);
+        if (!sameValue(nextValue, original.defaultValue)) {
+          patch.defaultValue = nextValue === undefined ? null : nextValue;
+          changed = true;
+        }
+      }
+      if (f.kind === "text" && original.kind === "text") {
+        const op = f.operator ?? "contains";
+        if (op !== (original.operator ?? "contains")) {
+          patch.operator = op;
+          changed = true;
+        }
+        const nextValue = f.defaultValue ?? "";
+        const prevValue = original.defaultValue ?? "";
+        if (nextValue !== prevValue) {
+          patch.defaultValue = nextValue === "" ? null : nextValue;
           changed = true;
         }
       }
@@ -486,7 +565,7 @@ export function ChartEditor({
             <div>
               <p className="text-[12px] font-medium text-slate-700">筛选器配置</p>
               <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
-                只能修改已声明的筛选器：显示/隐藏、名称、默认值和枚举运算符。新增筛选字段、改表达式需要让 Agent 修改 SQL。
+                只能修改已声明的筛选器：显示/隐藏、名称、默认值和运算符。新增筛选字段、改表达式需要让 Agent 修改 SQL。
               </p>
               {optionsError && <p className="mt-1 text-[11px] text-red-600">{optionsError}</p>}
             </div>
@@ -498,7 +577,7 @@ export function ChartEditor({
                     <div className="min-w-0">
                       <p className="truncate text-[12px] font-medium text-slate-700">{f.label}</p>
                       <p className="text-[10.5px] text-slate-400">
-                        {f.kind === "date_range" ? "日期" : "枚举"} · {f.key}
+                        {FILTER_KIND_LABEL[f.kind]} · {f.key}
                       </p>
                     </div>
                     <label className="flex shrink-0 items-center gap-1.5 text-[11.5px] text-slate-600">
@@ -532,6 +611,36 @@ export function ChartEditor({
                         </select>
                       </div>
                     )}
+                    {f.kind === "number" && (
+                      <div>
+                        <label className="label">运算符</label>
+                        <select
+                          className="select h-8 text-[12px]"
+                          value={f.operator ?? "eq"}
+                          onChange={(e) => updateFilter(f.key, { operator: e.target.value } as Partial<FilterDef>)}
+                        >
+                          <option value="eq">等于</option>
+                          <option value="gt">大于</option>
+                          <option value="gte">大于等于</option>
+                          <option value="lt">小于</option>
+                          <option value="lte">小于等于</option>
+                          <option value="between">区间</option>
+                        </select>
+                      </div>
+                    )}
+                    {f.kind === "text" && (
+                      <div>
+                        <label className="label">运算符</label>
+                        <select
+                          className="select h-8 text-[12px]"
+                          value={f.operator ?? "contains"}
+                          onChange={(e) => updateFilter(f.key, { operator: e.target.value } as Partial<FilterDef>)}
+                        >
+                          <option value="contains">包含</option>
+                          <option value="eq">等于</option>
+                        </select>
+                      </div>
+                    )}
                   </div>
                   {f.kind === "enum" && (
                     <div className="mt-2">
@@ -553,6 +662,64 @@ export function ChartEditor({
                         }
                         disabled={isDynamicFilterOptions(f.options) && !(f.key in dynamicOptions)}
                         searchable
+                      />
+                    </div>
+                  )}
+                  {f.kind === "number" && (() => {
+                    const op = f.operator ?? "eq";
+                    const [a, b] = numberDraftTuple(numberDrafts[f.key]);
+                    const updateDraft = (next: NumberDraft) => setNumberDrafts((prev) => ({ ...prev, [f.key]: next }));
+                    if (op === "between") {
+                      return (
+                        <div className="mt-2">
+                          <label className="label">默认值（留空 = 不设置）</label>
+                          <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-1.5">
+                            <input
+                              type="number"
+                              step="any"
+                              className="input h-8 text-[12px]"
+                              aria-label={`${f.label}默认最小值`}
+                              placeholder="最小值"
+                              value={a}
+                              onChange={(e) => updateDraft([e.target.value, b])}
+                            />
+                            <span className="text-slate-400">~</span>
+                            <input
+                              type="number"
+                              step="any"
+                              className="input h-8 text-[12px]"
+                              aria-label={`${f.label}默认最大值`}
+                              placeholder="最大值"
+                              value={b}
+                              onChange={(e) => updateDraft([a, e.target.value])}
+                            />
+                          </div>
+                        </div>
+                      );
+                    }
+                    return (
+                      <div className="mt-2">
+                        <label className="label">默认值（留空 = 不设置）</label>
+                        <input
+                          type="number"
+                          step="any"
+                          className="input h-8 text-[12px]"
+                          aria-label={`${f.label}默认值`}
+                          value={numberDraftSingle(numberDrafts[f.key])}
+                          onChange={(e) => updateDraft(e.target.value)}
+                        />
+                      </div>
+                    );
+                  })()}
+                  {f.kind === "text" && (
+                    <div className="mt-2">
+                      <label className="label">默认值（留空 = 不设置）</label>
+                      <input
+                        className="input h-8 text-[12px]"
+                        aria-label={`${f.label}默认值`}
+                        placeholder={f.operator === "eq" ? "等于…" : "包含…"}
+                        value={typeof f.defaultValue === "string" ? f.defaultValue : ""}
+                        onChange={(e) => updateFilter(f.key, { defaultValue: e.target.value })}
                       />
                     </div>
                   )}

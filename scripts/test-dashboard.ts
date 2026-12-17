@@ -124,6 +124,35 @@ try {
     /没有在 SQL 模板里使用|未声明/,
   );
 
+  const numberTextQuery: ChartQuery = {
+    sqlTemplate:
+      "SELECT o.region, COUNT(*) AS cnt FROM orders o " +
+      "WHERE {{f:amount}} AND {{f:region_text}} GROUP BY 1 ORDER BY 1",
+    filters: [
+      {
+        key: "amount",
+        label: "金额",
+        kind: "number",
+        expression: "o.paid_amount",
+        operator: "between",
+      },
+      {
+        key: "region_text",
+        label: "大区",
+        kind: "text",
+        expression: "o.region",
+        operator: "contains",
+      },
+    ],
+  };
+  const compiledNumberText = compileChartQuery({
+    query: numberTextQuery,
+    runtimeFilters: { amount: [50, 150], region_text: "e%_" },
+    timeZone: "UTC",
+  });
+  assert.match(compiledNumberText.sql, /o\.paid_amount\) BETWEEN 50 AND 150/);
+  assert.match(compiledNumberText.sql, /o\.region\) LIKE '%e~%~_%' ESCAPE '~'/);
+
   const {
     createChartForUser,
     editChartForUser,
@@ -378,6 +407,87 @@ try {
   });
   assert.deepEqual([...filterOptions.values].sort(), ["east", "west"]);
   assert.equal(filterOptions.truncated, undefined);
+
+  /* ---------------------------------------------------------------- 数值/文本筛选 */
+  console.log("[看板] 数值/文本筛选");
+  const numericQuery: ChartQuery = {
+    sqlTemplate:
+      "SELECT o.region, COUNT(*) AS cnt, SUM(o.paid_amount) AS total FROM orders o " +
+      "WHERE {{f:amount}} AND {{f:region_text}} GROUP BY 1 ORDER BY 1",
+    filters: [
+      {
+        key: "amount",
+        label: "金额",
+        kind: "number",
+        expression: "o.paid_amount",
+        operator: "gte",
+        defaultValue: 50,
+      },
+      {
+        key: "region_text",
+        label: "大区",
+        kind: "text",
+        expression: "o.region",
+        operator: "contains",
+        defaultValue: "e",
+      },
+    ],
+  };
+  const numericChart = await createChartForUser({
+    user,
+    actorType: "agent",
+    source: "agent",
+    input: {
+      title: "数值与文本筛选",
+      datasourceId: dsId,
+      query: numericQuery,
+      chart: { type: "bar", x: { field: "region", kind: "category" }, series: [{ field: "cnt" }] },
+    },
+  });
+  const numTextData = await executeChartForUser({
+    user,
+    chartId: numericChart.chartId,
+    filters: { amount: 75, region_text: "east" },
+    timeZone: "UTC",
+  });
+  assert.equal(numTextData.rows.length, 1);
+  assert.equal(Number(numTextData.rows[0]?.cnt), 2);
+
+  const numTextEdit = await editChartForUser({
+    user,
+    chartId: numericChart.chartId,
+    input: {
+      baseVersion: numericChart.version,
+      filters: [
+        { key: "amount", operator: "between", defaultValue: [100, 1000] },
+        { key: "region_text", operator: "eq", defaultValue: "east" },
+      ],
+    },
+  });
+  assert.equal(numTextEdit.changedDefinition, true);
+  const afterNumText = await getChartDetailForUser(user.id, numericChart.chartId);
+  const amountFilter = afterNumText.query.filters.find((f) => f.key === "amount");
+  const textFilter = afterNumText.query.filters.find((f) => f.key === "region_text");
+  assert.equal(amountFilter?.kind, "number");
+  if (amountFilter?.kind === "number") {
+    assert.equal(amountFilter.operator, "between");
+    assert.deepEqual(amountFilter.defaultValue, [100, 1000]);
+  }
+  assert.equal(textFilter?.kind, "text");
+  if (textFilter?.kind === "text") {
+    assert.equal(textFilter.operator, "eq");
+    assert.equal(textFilter.defaultValue, "east");
+  }
+  const cleared = await editChartForUser({
+    user,
+    chartId: numericChart.chartId,
+    input: { baseVersion: afterNumText.version, filters: [{ key: "amount", defaultValue: null }] },
+  });
+  assert.equal(cleared.changedDefinition, true);
+  const afterClear = await getChartDetailForUser(user.id, numericChart.chartId);
+  const clearedAmount = afterClear.query.filters.find((f) => f.key === "amount");
+  assert.equal(clearedAmount?.kind, "number");
+  if (clearedAmount?.kind === "number") assert.equal(clearedAmount.defaultValue, undefined);
 
   console.log(`[看板] 全部通过（schema=${schema}）`);
 } finally {

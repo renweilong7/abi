@@ -104,7 +104,7 @@ type FilterDef = {
   kind: "date_range" | "enum" | "number" | "text";
   /** 被筛选的表达式，必须由 Agent 写全限定（如 o.paid_at、SUM(o.amount)） */
   expression: string;
-  operator?: "eq" | "in" | "contains" | "between"; // enum 可用 eq/in；数值/文本 P1
+  operator?: "eq" | "in" | "gt" | "gte" | "lt" | "lte" | "between" | "contains";
   required?: boolean;
   /** false = 预先声明的可选筛选槽位：SQL 里已有占位符，但默认不出现在筛选条；用户可手动启用 */
   active?: boolean;            // 缺省 true
@@ -736,10 +736,11 @@ SQL 里可能带着当时的权限改写结果。因此**不能直接把已执�
 - 版本历史：保存每次语义修改的 `chart_versions`；详情抽屉可查看并恢复历史版本，恢复会按当前数据源/权限重新校验并生成新版本。
 - 图表删除：用户可在「我的图表」删除；软删除保留版本/口径/运行记录供审计，同时从看板移除固定项。
 - 动态枚举候选：筛选器的 `options` 可为静态数组或 `{sql, valueColumn}`；创建时按创建者权限校验，加载时按查看者权限实时查询，候选 SQL 不支持筛选占位符。
+- 数值/文本筛选：`number` 支持 eq/gt/gte/lt/lte/between（区间），`text` 支持 eq/contains（LIKE，`%`/`_`/`~` 按字面量转义）；看板与手动编辑均可配置运行时值、默认值和运算符。
 - 校验：`scripts/test-dashboard.ts`（需 `ABI_TEST_DB_URL`）与 `scripts/test-chart-limiter.ts`；`typecheck` / `lint` / `build` 通过。
 
 尚未实现（后续项，不阻塞当前 MVP）：
 
 - 从问数结果做成图表。
-- 数值/文本筛选器、看板级条件筛选、时间粒度切换 `{{b:time}}`。
+- 看板级条件筛选、时间粒度切换 `{{b:time}}`。
 - 自动刷新、共享看板、定时快照（按设计不在本轮范围）。

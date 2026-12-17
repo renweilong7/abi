@@ -247,6 +247,8 @@ function buildChartSystemPrompt(opts: AgentPromptOptions): string {
     "- 筛选条件必须放在聚合前（WHERE / HAVING 由你选择），不能把日期范围过滤成结果集上的事后筛选。",
     "- 日期筛选：一张图最多一个 date_range；把 `{{f:date}}` 放在 WHERE 的日期条件处，expression 写全限定的**事件时间**表达式（如 o.paid_at），columnType 写 date 或 timestamp，defaultValue 用 {preset:\"last_30d\"}。",
     "- 枚举条件：expression 写维度表达式。options 可以写真实候选值数组（可先用 execute_sql 查 DISTINCT）；候选很多或会变化时写 {sql: \"SELECT DISTINCT ...\", valueColumn: \"列名\"}，平台会按当前查看者权限实时查询并校验。运算符一般用 in；defaultValue 用 \"\" 或字符串数组。动态 options 的 SQL 不支持 {{f:key}} 占位符。",
+    "- 数值条件：kind=number，expression 写数值或聚合表达式，operator 用 eq/gt/gte/lt/lte/between，defaultValue 写数字；between 的 defaultValue 写 [最小, 最大]。",
+    "- 文本条件：kind=text，expression 写文本维度，operator 用 contains（LIKE 包含）或 eq（等于），defaultValue 写字符串。contains 会把用户值里的 %、_、~ 按字面量处理。",
     "- 为图中的分组维度预留可选筛选槽位（active:false，同样要有 SQL 占位符，未启用时自动变成 1=1），用户以后才能在界面上手动开关。",
     "- 不要把用户可能筛选的字面直接写死进 SQL；也不要用字符串拼接伪造占位。",
     "- 所有标识符用真实字段名，必要时带别名（o.paid_at），不要编造字段或表。",

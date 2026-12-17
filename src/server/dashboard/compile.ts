@@ -164,6 +164,65 @@ function renderFilter(
     };
   }
 
+  if (filter.kind === "number") {
+    if (raw == null || raw === "") {
+      if (filter.required) throw new ChartError(`筛选「${filter.label}」必填`, "invalid_filter");
+      return { predicate: noopPredicate(), applied: null };
+    }
+    const toNumber = (v: unknown): number => {
+      if (typeof v === "number" && Number.isFinite(v)) return v;
+      if (typeof v === "string" && v.trim() !== "") {
+        const n = Number(v);
+        if (Number.isFinite(n)) return n;
+      }
+      throw new ChartError(`筛选「${filter.label}」的值不是合法数字`, "invalid_filter");
+    };
+    const expr = `(${filter.expression})`;
+    const op = filter.operator ?? "eq";
+    if (op === "between") {
+      if (!Array.isArray(raw) || raw.length !== 2) {
+        throw new ChartError(`筛选「${filter.label}」需要两个数值组成区间`, "invalid_filter");
+      }
+      const a = toNumber(raw[0]);
+      const b = toNumber(raw[1]);
+      const lo = Math.min(a, b);
+      const hi = Math.max(a, b);
+      return {
+        predicate: `${expr} BETWEEN ${lo} AND ${hi}`,
+        applied: [lo, hi],
+      };
+    }
+    if (Array.isArray(raw)) {
+      throw new ChartError(`筛选「${filter.label}」只需要一个数值`, "invalid_filter");
+    }
+    const n = toNumber(raw);
+    const opSql: Record<string, string> = { eq: "=", gt: ">", gte: ">=", lt: "<", lte: "<=" };
+    return {
+      predicate: `${expr} ${opSql[op] ?? "="} ${n}`,
+      applied: n,
+    };
+  }
+
+  if (filter.kind === "text") {
+    if (raw == null || raw === "") {
+      if (filter.required) throw new ChartError(`筛选「${filter.label}」必填`, "invalid_filter");
+      return { predicate: noopPredicate(), applied: null };
+    }
+    if (typeof raw !== "string") {
+      throw new ChartError(`筛选「${filter.label}」需要文本值`, "invalid_filter");
+    }
+    const expr = `(${filter.expression})`;
+    const op = filter.operator ?? "contains";
+    if (op === "eq") {
+      return { predicate: `${expr} = ${literalSql(raw, false)}`, applied: raw };
+    }
+    const escaped = raw.replace(/~/g, "~~").replace(/%/g, "~%").replace(/_/g, "~_");
+    return {
+      predicate: `${expr} LIKE ${literalSql(`%${escaped}%`, false)} ESCAPE '~'`,
+      applied: raw,
+    };
+  }
+
   // enum
   const values = enumValues(raw, filter);
   if (values.length === 0) {

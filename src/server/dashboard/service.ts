@@ -664,14 +664,14 @@ export async function editChartForUser(params: {
       if (!current) {
         throw new ChartError(`筛选器 ${item.key} 不存在；手动编辑只能修改已声明的筛选项`, "invalid_filter");
       }
-      if (item.operator !== undefined && current.kind !== "enum") {
-        throw new ChartError("只有枚举筛选器可以修改运算符", "invalid_filter");
-      }
       const merged = { ...current } as Record<string, unknown>;
       if (item.label !== undefined) merged.label = item.label;
       if (item.active !== undefined) merged.active = item.active;
       if (item.operator !== undefined) merged.operator = item.operator;
-      if (item.defaultValue !== undefined) merged.defaultValue = item.defaultValue;
+      if (item.defaultValue !== undefined) {
+        if (item.defaultValue === null) delete merged.defaultValue;
+        else merged.defaultValue = item.defaultValue;
+      }
       const parsed = filterDefSchema.safeParse(merged);
       if (!parsed.success) {
         throw new ChartError(`筛选器「${current.label}」配置不合法：${parsed.error.issues[0]?.message ?? "未知错误"}`, "invalid_filter");
