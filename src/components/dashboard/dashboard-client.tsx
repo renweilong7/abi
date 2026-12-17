@@ -220,6 +220,18 @@ export function DashboardClient({
     setBuilderTargetId(null);
     setBuilderOpen(true);
   }, []);
+  const deleteChart = useCallback(
+    async (chartId: string) => {
+      try {
+        const next = await api<DashboardPayload>(`/api/charts/${encodeURIComponent(chartId)}`, { method: "DELETE" });
+        setPayload(next);
+        toast.push({ kind: "success", title: "图表已删除" });
+      } catch (e) {
+        toast.push({ kind: "error", title: "删除失败", description: (e as Error).message });
+      }
+    },
+    [toast],
+  );
   const openBuilderForChart = useCallback((chartId: string) => {
     setLibraryOpen(false);
     setEditorChartId(null);
@@ -344,6 +356,7 @@ export function DashboardClient({
         onTogglePin={togglePin}
         onEdit={openEditor}
         onAiEdit={canCreate ? openBuilderForChart : undefined}
+        onDelete={deleteChart}
         canCreate={canCreate}
         onCreate={openBuilderNew}
       />

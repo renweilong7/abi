@@ -115,7 +115,11 @@ export async function getDashboardPayload(user: { id: string }): Promise<Dashboa
   const dashboard = await ensureDefaultDashboard(user.id);
 
   const [chartRows, itemRows] = await Promise.all([
-    db.select().from(charts).where(eq(charts.userId, user.id)).orderBy(desc(charts.updatedAt)),
+    db
+      .select()
+      .from(charts)
+      .where(and(eq(charts.userId, user.id), eq(charts.deletedAt, 0)))
+      .orderBy(desc(charts.updatedAt)),
     db.select().from(dashboardItems).where(eq(dashboardItems.dashboardId, dashboard.id)).orderBy(dashboardItems.y, dashboardItems.x),
   ]);
   const names = await datasourceNames(chartRows.map((c) => c.datasourceId));
@@ -138,7 +142,11 @@ export async function getDashboardPayload(user: { id: string }): Promise<Dashboa
 }
 
 export async function getChartForUser(userId: string, chartId: string) {
-  const [row] = await db.select().from(charts).where(and(eq(charts.id, chartId), eq(charts.userId, userId))).limit(1);
+  const [row] = await db
+    .select()
+    .from(charts)
+    .where(and(eq(charts.id, chartId), eq(charts.userId, userId), eq(charts.deletedAt, 0)))
+    .limit(1);
   if (!row) throw new ChartError("图表不存在", "not_found");
   return row;
 }
@@ -167,7 +175,11 @@ export type ChartSummary = {
 export async function listChartSummaries(userId: string): Promise<{ dashboard: DashboardPayload["dashboard"]; charts: ChartSummary[] }> {
   const dashboard = await ensureDefaultDashboard(userId);
   const [rows, items] = await Promise.all([
-    db.select().from(charts).where(eq(charts.userId, userId)).orderBy(desc(charts.updatedAt)),
+    db
+      .select()
+      .from(charts)
+      .where(and(eq(charts.userId, userId), eq(charts.deletedAt, 0)))
+      .orderBy(desc(charts.updatedAt)),
     db.select().from(dashboardItems).where(eq(dashboardItems.dashboardId, dashboard.id)),
   ]);
   const names = await datasourceNames(rows.map((r) => r.datasourceId));
@@ -373,7 +385,14 @@ export async function updateChartForUser(params: ChartWriteInput & { chartId: st
         currentVersion: nextVersion,
         updatedAt: now,
       })
-      .where(and(eq(charts.id, params.chartId), eq(charts.userId, params.user.id), eq(charts.currentVersion, params.baseVersion)))
+      .where(
+        and(
+          eq(charts.id, params.chartId),
+          eq(charts.userId, params.user.id),
+          eq(charts.currentVersion, params.baseVersion),
+          eq(charts.deletedAt, 0),
+        ),
+      )
       .returning({ id: charts.id });
     if (updated.length === 0) {
       throw new ChartError("图表已被修改，请重新读取最新版本", "conflict");
@@ -657,7 +676,14 @@ export async function editChartForUser(params: {
       const updated = await db
         .update(charts)
         .set({ title, description, updatedAt: nowSeconds() })
-        .where(and(eq(charts.id, params.chartId), eq(charts.userId, params.user.id), eq(charts.currentVersion, patch.baseVersion)))
+        .where(
+          and(
+            eq(charts.id, params.chartId),
+            eq(charts.userId, params.user.id),
+            eq(charts.currentVersion, patch.baseVersion),
+            eq(charts.deletedAt, 0),
+          ),
+        )
         .returning({ id: charts.id });
       if (updated.length === 0) throw new ChartError("图表已被修改，请刷新后再编辑", "conflict");
     }
@@ -799,4 +825,52 @@ export async function restoreChartVersionForUser(params: {
   }).catch(() => undefined);
 
   return { chartId: params.chartId, version: restored.version, restoredFrom: params.version, title: restored.title };
+}
+
+/**
+ * 删除图表：软删除 `charts.deleted_at`，保留版本、口径引用与运行记录供审计。
+ * 同时从所有看板移除固定项并推进这些看板的 layout_rev。
+ */
+export async function deleteChartForUser(params: { user: SessionUser; chartId: string }): Promise<DashboardPayload> {
+  const row = await getChartForUser(params.user.id, params.chartId);
+  const now = nowSeconds();
+  let removedFrom = 0;
+  await db.transaction(async (tx) => {
+    const items = await tx
+      .select({ dashboardId: dashboardItems.dashboardId })
+      .from(dashboardItems)
+      .where(eq(dashboardItems.chartId, params.chartId));
+    const dashboardIds = [...new Set(items.map((i) => i.dashboardId))];
+    if (dashboardIds.length > 0) {
+      await tx.delete(dashboardItems).where(eq(dashboardItems.chartId, params.chartId));
+      for (const dashboardId of dashboardIds) {
+        await tx
+          .update(dashboards)
+          .set({ layoutRev: sql`${dashboards.layoutRev} + 1`, updatedAt: now })
+          .where(eq(dashboards.id, dashboardId));
+      }
+    }
+    removedFrom = items.length;
+    const deleted = await tx
+      .update(charts)
+      .set({ deletedAt: now, updatedAt: now })
+      .where(
+        and(
+          eq(charts.id, params.chartId),
+          eq(charts.userId, params.user.id),
+          eq(charts.deletedAt, 0),
+        ),
+      )
+      .returning({ id: charts.id });
+    if (deleted.length === 0) throw new ChartError("图表不存在或已删除", "not_found");
+  });
+  await logAudit({
+    userId: params.user.id,
+    actorName: params.user.name,
+    action: "chart.delete",
+    targetType: "chart",
+    targetId: params.chartId,
+    detail: JSON.stringify({ title: row.title, removedFromDashboards: removedFrom }),
+  }).catch(() => undefined);
+  return getDashboardPayload(params.user);
 }

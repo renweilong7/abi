@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { BarChart3, Pencil, Pin, PinOff, Plus, Sparkles, Table2, X } from "lucide-react";
+import { BarChart3, Pencil, Pin, PinOff, Plus, Sparkles, Table2, Trash2, X } from "lucide-react";
 import { cn } from "@/components/ui/cn";
 import type { DashboardChart } from "@/types/dashboard";
 
@@ -26,6 +26,7 @@ export function ChartLibrary({
   onCreate,
   onEdit,
   onAiEdit,
+  onDelete,
   canCreate,
 }: {
   open: boolean;
@@ -35,6 +36,7 @@ export function ChartLibrary({
   onCreate: () => void;
   onEdit: (chartId: string) => void;
   onAiEdit?: (chartId: string) => void;
+  onDelete?: (chartId: string) => Promise<void>;
   canCreate: boolean;
 }) {
   const [busy, setBusy] = useState<string | null>(null);
@@ -45,6 +47,17 @@ export function ChartLibrary({
     setBusy(chartId);
     try {
       await onTogglePin(chartId);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const remove = async (chartId: string, title: string) => {
+    if (busy || !onDelete) return;
+    if (!window.confirm(`确定删除图表「${title}」？它会从看板移除；历史版本仍保留供审计。`)) return;
+    setBusy(chartId);
+    try {
+      await onDelete(chartId);
     } finally {
       setBusy(null);
     }
@@ -154,6 +167,18 @@ export function ChartLibrary({
                             {chart.pinned ? <PinOff className="h-3.5 w-3.5" /> : <Pin className="h-3.5 w-3.5" />}
                             {chart.pinned ? "取消固定" : "固定到总览"}
                           </button>
+                          {onDelete && (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void remove(chart.id, chart.title)}
+                              title="删除图表"
+                              aria-label="删除图表"
+                              className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-slate-300 text-slate-400 transition-colors hover:border-red-200 hover:bg-red-50 hover:text-red-600 disabled:opacity-50"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
                         </div>
                       </div>
                     </div>

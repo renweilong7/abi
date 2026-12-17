@@ -994,6 +994,8 @@ export const charts = pgTable(
     /** 来源、prompt、口径引用、假设等 */
     metaJson: text("meta_json").notNull().default("{}"),
     currentVersion: integer("current_version").notNull().default(1),
+    /** 软删除时间（0 = 未删除）。历史/版本/审计保留，但不再出现在看板与图表库。 */
+    deletedAt: integer("deleted_at").notNull().default(0),
     createdAt: integer("created_at").notNull().default(now),
     updatedAt: integer("updated_at").notNull().default(now),
   },

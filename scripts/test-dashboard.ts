@@ -133,6 +133,7 @@ try {
     saveLayout,
     listChartVersionsForUser,
     restoreChartVersionForUser,
+    deleteChartForUser,
   } = await import("../src/server/dashboard/service");
   const { checkDefinitionRefs } = await import("../src/server/dashboard/definition-refs");
   const { ChartError } = await import("../src/server/dashboard/errors");
@@ -329,6 +330,23 @@ try {
   assert.equal(toolResult.savedTo, "我的图表");
   assert.equal(typeof toolResult.chartId, "string");
   assert.equal((toolResult.preview?.rowCount ?? 0) > 0, true);
+
+  /* ---------------------------------------------------------------- 删除 */
+  console.log("[看板] 软删除图表");
+  const beforeDelete = await getDashboardPayload(user);
+  assert.equal(beforeDelete.charts.length, 2);
+  assert.equal(beforeDelete.items.length, 1);
+  const afterDelete = await deleteChartForUser({ user, chartId: created.chartId });
+  assert.equal(afterDelete.charts.length, 1);
+  assert.equal(afterDelete.items.length, 0);
+  await assert.rejects(
+    () => getChartDetailForUser(user.id, created.chartId),
+    (e: unknown) => e instanceof ChartError && e.code === "not_found",
+  );
+  const deletedRow = await client.execute({ sql: "SELECT deleted_at FROM charts WHERE id = ?", args: [created.chartId] });
+  assert.equal(Number(deletedRow.rows[0]?.deleted_at) > 0, true);
+  const keptVersions = await client.execute({ sql: "SELECT count(*) AS c FROM chart_versions WHERE chart_id = ?", args: [created.chartId] });
+  assert.equal(Number(keptVersions.rows[0]?.c) >= 3, true);
 
   console.log(`[看板] 全部通过（schema=${schema}）`);
 } finally {
