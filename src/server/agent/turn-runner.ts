@@ -189,7 +189,7 @@ export async function resumeTurnStream(params: {
   user: SessionUser;
   signal: AbortSignal;
   /** 会话模式（来自 `conversations.mode`）：续跑必须沿用同一套工具集 */
-  mode?: "ask" | "govern";
+  mode?: "ask" | "govern" | "chart";
   /**
    * 这一轮在进程里是否还有活的 session。
    *

@@ -1,0 +1,287 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Filter, Pencil, PinOff, RefreshCw, GripVertical, Sparkles } from "lucide-react";
+import { cn } from "@/components/ui/cn";
+import { MultiSelect } from "@/components/ui/select";
+import { ChartView } from "./chart-view";
+import { enqueueChartRequest } from "@/lib/chart-queue";
+import type {
+  ChartDataResponse,
+  DashboardChart,
+  DateRangeValue,
+  FilterDef,
+  FilterValue,
+} from "@/types/dashboard";
+
+type EnumFilter = Extract<FilterDef, { kind: "enum" }>;
+
+function isEnumFilter(f: FilterDef): f is EnumFilter {
+  return f.kind === "enum";
+}
+
+
+function asList(v: FilterValue | undefined): string[] {
+  if (Array.isArray(v)) return v.map(String);
+  if (typeof v === "string" && v) return [v];
+  return [];
+}
+
+function defaultsOf(chart: DashboardChart): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  for (const f of chart.query.filters) {
+    if (f.kind !== "enum" || f.active === false) continue;
+    out[f.key] = asList(f.defaultValue);
+  }
+  return out;
+}
+
+function timeText(ts: number): string {
+  return new Date(ts * 1000).toLocaleString("zh-CN", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+export function ChartCard({
+  chart,
+  dateValue,
+  timeZone,
+  editing,
+  onUnpin,
+  onEdit,
+  onAiEdit,
+}: {
+  chart: DashboardChart;
+  dateValue: DateRangeValue | null;
+  timeZone: string;
+  editing: boolean;
+  onUnpin: (chartId: string) => void;
+  onEdit?: (chartId: string) => void;
+  onAiEdit?: (chartId: string) => void;
+}) {
+  const [data, setData] = useState<ChartDataResponse | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [reloadKey, setReloadKey] = useState(0);
+  const forceRefresh = useRef(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const [inView, setInView] = useState(false);
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [enumValues, setEnumValues] = useState<Record<string, string[]>>(() => defaultsOf(chart));
+
+  const enumFilters = useMemo(
+    () => chart.query.filters.filter(isEnumFilter).filter((f) => f.active !== false),
+    [chart.query.filters],
+  );
+  const dateFilter = useMemo(
+    () => chart.query.filters.find((f) => f.kind === "date_range" && f.active !== false),
+    [chart.query.filters],
+  );
+
+  // 图表版本变化（Agent/手动修改）后，图表的筛选槽位可能变了：重喂默认值
+  useEffect(() => {
+    setEnumValues(defaultsOf(chart));
+    setFilterOpen(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chart.id, chart.version]);
+
+  const filters = useMemo(() => {
+    const out: Record<string, FilterValue> = {};
+    if (dateFilter && dateValue) out[dateFilter.key] = dateValue;
+    for (const f of enumFilters) {
+      const v = enumValues[f.key];
+      if (v && v.length > 0) out[f.key] = v;
+    }
+    return out;
+  }, [dateFilter, dateValue, enumFilters, enumValues]);
+
+  const filterKey = JSON.stringify(filters);
+
+  // 看板可能固定了很多图：进入视口（前后 300px）才发请求，避免首屏把所有卡片一起打向源库
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el || inView) return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) {
+          setInView(true);
+          io.disconnect();
+        }
+      },
+      { rootMargin: "300px" },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [inView]);
+
+  useEffect(() => {
+    if (!inView) return;
+    const ctrl = new AbortController();
+    setLoading(true);
+    setError(null);
+    const refresh = forceRefresh.current;
+    forceRefresh.current = false;
+    enqueueChartRequest(ctrl.signal, () =>
+      fetch(`/api/dashboards/cards/${encodeURIComponent(chart.id)}/data`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ filters, timeZone, ...(refresh ? { refresh: true } : {}) }),
+        signal: ctrl.signal,
+      }),
+    )
+      .then(async (res) => {
+        const body = (await res.json().catch(() => ({}))) as ChartDataResponse & { error?: string };
+        if (!res.ok) throw new Error(body.error || `查询失败（${res.status}）`);
+        return body;
+      })
+      .then((body) => {
+        setData(body);
+        setLoading(false);
+      })
+      .catch((e) => {
+        if ((e as Error)?.name === "AbortError") return;
+        setError((e as Error)?.message ?? "查询失败");
+        setLoading(false);
+      });
+    return () => ctrl.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chart.id, chart.version, filterKey, timeZone, reloadKey, inView]);
+
+  const refresh = useCallback(() => {
+    forceRefresh.current = true;
+    setReloadKey((k) => k + 1);
+  }, []);
+  const stale = data?.meta.definitionChecks?.filter((c) => c.status !== "ok") ?? [];
+
+  return (
+    <div ref={rootRef} className={cn("card relative flex h-full min-h-0 flex-col", editing && "ring-1 ring-brand-300")}>
+      <div
+        className={cn(
+          "drag-handle flex h-12 shrink-0 items-center gap-2 border-b border-slate-100 px-3",
+          editing && "cursor-move select-none bg-slate-50/60",
+        )}
+      >
+        {editing && <GripVertical className="h-3.5 w-3.5 shrink-0 text-slate-300" aria-hidden />}
+        <div className="min-w-0 flex-1">
+          <p className="truncate text-[13px] font-semibold text-slate-900">{chart.title}</p>
+          <p className="truncate text-[11px] text-slate-400">
+            {[chart.datasourceName, dateFilter && `时间：${dateFilter.label}`].filter(Boolean).join(" · ")}
+          </p>
+        </div>
+        {enumFilters.length > 0 && (
+          <button
+            type="button"
+            aria-label="条件筛选"
+            aria-expanded={filterOpen}
+            title="条件筛选"
+            onClick={() => setFilterOpen((v) => !v)}
+            className={cn(
+              "no-drag inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700",
+              filterOpen && "bg-slate-100 text-slate-700",
+            )}
+          >
+            <Filter className="h-3.5 w-3.5" />
+          </button>
+        )}
+        {onAiEdit && (
+          <button
+            type="button"
+            aria-label="用 AI 修改图表"
+            title="用 AI 修改"
+            onClick={() => onAiEdit(chart.id)}
+            className="no-drag inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700"
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+          </button>
+        )}
+        {onEdit && (
+          <button
+            type="button"
+            aria-label="编辑图表"
+            title="编辑图表"
+            onClick={() => onEdit(chart.id)}
+            className="no-drag inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700"
+          >
+            <Pencil className="h-3.5 w-3.5" />
+          </button>
+        )}
+        <button
+          type="button"
+          aria-label="刷新图表"
+          title="刷新"
+          onClick={refresh}
+          className="no-drag inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700"
+        >
+          <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
+        </button>
+        <button
+          type="button"
+          aria-label="取消固定"
+          title="取消固定"
+          onClick={() => onUnpin(chart.id)}
+          className="no-drag inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-red-50 hover:text-red-600"
+        >
+          <PinOff className="h-3.5 w-3.5" />
+        </button>
+      </div>
+
+      {filterOpen && enumFilters.length > 0 && (
+        <div className="absolute right-3 top-12 z-30 w-[280px] rounded-xl border border-slate-200 bg-white p-3 shadow-pop animate-fade-in">
+          <p className="mb-2 text-[12px] font-medium text-slate-700">条件筛选</p>
+          <div className="space-y-2.5">
+            {enumFilters.map((f) => (
+              <div key={f.key}>
+                <label className="label">{f.label}</label>
+                <MultiSelect
+                  value={enumValues[f.key] ?? []}
+                  onChange={(next) => setEnumValues((prev) => ({ ...prev, [f.key]: next }))}
+                  options={(f.options ?? []).map((v) => ({ value: v, label: v }))}
+                  placeholder="全部"
+                  ariaLabel={f.label}
+                />
+              </div>
+            ))}
+          </div>
+          <p className="mt-2 text-[11px] text-slate-400">留空表示不筛选</p>
+        </div>
+      )}
+
+      {stale.length > 0 && (
+        <div className="shrink-0 border-b border-amber-200 bg-amber-50 px-3 py-1.5 text-[11px] leading-relaxed text-amber-800">
+          口径已变更：
+          {stale.map((c) => `${c.name || c.key || c.definitionId}（${c.message || c.status}）`).join("；")}
+        </div>
+      )}
+
+      <div className="relative min-h-0 flex-1 px-3 pb-3 pt-2">
+        {error ? (
+          <div className="flex h-full flex-col items-center justify-center gap-2 text-center">
+            <p className="text-[12.5px] text-red-600">{error}</p>
+            <button type="button" onClick={refresh} className="btn-secondary btn-sm no-drag">
+              重试
+            </button>
+          </div>
+        ) : loading && !data ? (
+          <div className="flex h-full flex-col justify-center gap-2">
+            <div className="h-2.5 w-2/5 animate-pulse rounded bg-slate-100" />
+            <div className="h-24 animate-pulse rounded-lg bg-slate-50" />
+          </div>
+        ) : data ? (
+          <ChartView spec={chart.chart} rows={data.rows} columns={data.columns} />
+        ) : (
+          <div className="flex h-full items-center justify-center text-[12.5px] text-slate-400">暂无数据</div>
+        )}
+      </div>
+
+      <div className="flex h-7 shrink-0 items-center justify-between border-t border-slate-100 px-3 text-[10.5px] text-slate-400">
+        <span title={data?.meta.cached ? "60 秒内复用上次结果；点刷新可立即重查" : undefined}>
+          {loading && data ? "更新中…" : data?.meta.cached ? "缓存结果" : "数据按当前权限实时查询"}
+        </span>
+        {data && <span title={data.meta.executedAt ? new Date(data.meta.executedAt * 1000).toLocaleString("zh-CN") : ""}>{timeText(data.meta.executedAt)}</span>}
+      </div>
+    </div>
+  );
+}

@@ -17,12 +17,14 @@ import { destroySandboxWorkspace } from "@/server/sandbox/session";
 import { finalAnswerMarkdown } from "@/lib/answer-text";
 import type { TaskEvidence, TaskInput, TaskOutcome, TaskPhase, TaskScope, TaskStep, TaskStatus, TraceItem } from "./run-stream";
 
-/** 会话模式：智能问数 / 资产治理（见 docs/ai-governance-design.md §2 决策 1） */
-export type ConversationMode = "ask" | "govern";
+/** 会话模式：智能问数 / 资产治理 / AI 建图（见 docs/dashboard-design.md） */
+export type ConversationMode = "ask" | "govern" | "chart";
 
 /** 模式取值的唯一校验口：非法值一律回落 ask（老库 / 脏数据不会让页面白屏） */
 export function normalizeMode(raw: string | null | undefined): ConversationMode {
-  return raw === "govern" ? "govern" : "ask";
+  if (raw === "govern") return "govern";
+  if (raw === "chart") return "chart";
+  return "ask";
 }
 
 export type TurnRecord = {

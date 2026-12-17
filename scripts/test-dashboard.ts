@@ -1,0 +1,317 @@
+/**
+ * 个人看板核心链路的集成测试（需要可建 schema 的 PostgreSQL 测试库）：
+ *   ABI_TEST_DB_URL=postgres://... tsx scripts/test-dashboard.ts
+ *
+ * 覆盖：纯函数筛选编译 → 建图校验（真实执行 SQLite）→ 看板数据 → 固定/布局 →
+ *       口径 stale → 手动编辑（标题/图表编码/筛选器配置）。
+ */
+import assert from "node:assert/strict";
+import { createClient } from "@libsql/client";
+import { rmSync } from "node:fs";
+import { setupTestSchema, cleanupTestSchema } from "./test-db";
+import { compileChartQuery, resolveDateRange, validateFilterPlaceholders } from "../src/server/dashboard/compile";
+
+const schema = await setupTestSchema("dashboard");
+const sqliteFile = `/tmp/abi-dashboard-test-${process.pid}.db`;
+const sqlite = createClient({ url: `file:${sqliteFile}` });
+
+try {
+  console.log("[看板] 环境准备");
+  const { ensureSchema } = await import("../src/server/db/ddl");
+  const { client } = await import("../src/server/db");
+  await ensureSchema((sql) => client.execute(sql));
+
+  await sqlite.execute("DROP TABLE IF EXISTS orders");
+  await sqlite.execute(
+    "CREATE TABLE orders (id INTEGER PRIMARY KEY, region TEXT, paid_at TEXT, paid_amount REAL)",
+  );
+  await sqlite.batch([
+    "INSERT INTO orders VALUES (1, 'east', '2026-12-01 10:00:00', 100)",
+    "INSERT INTO orders VALUES (2, 'west', '2026-12-01 11:00:00', 50)",
+    "INSERT INTO orders VALUES (3, 'east', '2026-12-02 09:00:00', 30)",
+    "INSERT INTO orders VALUES (4, 'east', '2026-12-05 09:00:00', 999)",
+  ]);
+
+  const dsId = "ds_dashboard_test";
+  const objId = "obj_dashboard_orders";
+  const now = Math.floor(Date.now() / 1000);
+  await client.execute({
+    sql: "INSERT INTO datasources (id, name, type, config, status, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+    args: [
+      dsId,
+      "看板测试库",
+      "sqlite",
+      JSON.stringify({ host: `file:${sqliteFile}`, port: 0, database: "", username: "", password: "", ssl: false, defaultSchema: "" }),
+      "ok",
+      now,
+    ],
+  });
+  await client.execute({
+    sql: `INSERT INTO objects (id, datasource_id, schema_name, name, display_name, enabled, missing, certified, time_dimension)
+          VALUES (?, ?, 'main', 'orders', '订单', 1, 0, 1, 'paid_at')`,
+    args: [objId, dsId],
+  });
+
+  // 业务口径（用于 stale 检测）
+  const defId = "bd_dashboard_gmv";
+  await client.execute({
+    sql: `INSERT INTO business_definitions (id, key, name, definition, version, effective_from, status, enabled)
+          VALUES (?, 'gmv_test', 'GMV 测试口径', '已支付订单金额', '2026-Q4', 0, 'certified', 1)`,
+    args: [defId],
+  });
+  await client.execute({
+    sql: "INSERT INTO business_definition_inputs (id, definition_id, alias, field_id, position) VALUES (?, ?, '金额', ?, 0)",
+    args: ["bdi_dashboard_1", defId, "fld_test_amount"],
+  });
+
+  const user = {
+    id: "user_dashboard_test",
+    email: "dashboard@test.local",
+    name: "看板测试",
+    isAdmin: true,
+    roleIds: [],
+    permissions: ["ask:use"] as const,
+  } as never as import("../src/server/auth").SessionUser;
+
+  /* ---------------------------------------------------------------- 纯函数 */
+  console.log("[看板] 筛选编译");
+  assert.deepEqual(
+    resolveDateRange({ preset: "today" }, "Asia/Shanghai", new Date("2026-12-17T15:30:00Z")),
+    { start: "2026-12-17", end: "2026-12-18" },
+  );
+  assert.deepEqual(
+    resolveDateRange({ preset: "this_month" }, "UTC", new Date("2026-02-15T00:00:00Z")),
+    { start: "2026-02-01", end: "2026-03-01" },
+  );
+  assert.deepEqual(resolveDateRange({ from: "2026-12-01", to: "2026-12-03" }, "UTC"), {
+    start: "2026-12-01",
+    end: "2026-12-04",
+  });
+
+  const query = {
+    sqlTemplate:
+      "SELECT DATE(o.paid_at) AS day, o.region, SUM(o.paid_amount) AS gmv FROM orders o " +
+      "WHERE {{f:date}} AND {{f:region}} GROUP BY 1, 2 ORDER BY 1, 2",
+    filters: [
+      {
+        key: "date",
+        label: "支付日期",
+        kind: "date_range" as const,
+        expression: "o.paid_at",
+        columnType: "timestamp" as const,
+        required: true,
+        defaultValue: { from: "2026-12-01", to: "2026-12-02" },
+      },
+      {
+        key: "region",
+        label: "大区",
+        kind: "enum" as const,
+        expression: "o.region",
+        options: ["east", "west"],
+        operator: "in" as const,
+        defaultValue: [],
+      },
+    ],
+  };
+  validateFilterPlaceholders(query);
+  const compiled = compileChartQuery({ query, timeZone: "UTC" });
+  assert.match(compiled.sql, /o\.paid_at\) >= '2026-12-01 00:00:00'/);
+  assert.match(compiled.sql, /o\.paid_at\) < '2026-12-03 00:00:00'/);
+  assert.match(compiled.sql, /\(1 = 1\)/);
+  assert.throws(
+    () => compileChartQuery({ query: { ...query, filters: [...query.filters, { ...query.filters[1], key: "x" }] } }),
+    /没有在 SQL 模板里使用|未声明/,
+  );
+
+  const { createChartForUser, editChartForUser, executeChartForUser, getChartDetailForUser, getDashboardPayload, pinChart, saveLayout } = await import(
+    "../src/server/dashboard/service"
+  );
+  const { checkDefinitionRefs } = await import("../src/server/dashboard/definition-refs");
+  const { ChartError } = await import("../src/server/dashboard/errors");
+
+  /* ---------------------------------------------------------------- 建图 */
+  console.log("[看板] 建图校验 + 保存");
+  const created = await createChartForUser({
+    user,
+    actorType: "agent",
+    source: "agent",
+    prompt: "近几天各区域 GMV",
+    input: {
+      title: "各区域 GMV",
+      datasourceId: dsId,
+      query,
+      chart: {
+        type: "line",
+        x: { field: "day", label: "日期", kind: "time" },
+        series: [{ field: "gmv", label: "GMV", format: "currency" }],
+      },
+      definitionRefs: [defId],
+      assumptions: ["金额按实付计算"],
+    },
+  });
+  assert.equal(created.version, 1);
+  assert.equal(created.result.meta.rowCount, 3);
+
+  const detail = await getChartDetailForUser(user.id, created.chartId);
+  assert.equal(detail.pinned, false);
+  assert.equal(detail.chart.type, "line");
+  assert.equal(detail.columns.length >= 3, true);
+  assert.equal(detail.meta.definitionRefs?.[0]?.definitionId, defId);
+
+  const payload0 = await getDashboardPayload(user);
+  assert.equal(payload0.charts.length, 1);
+  assert.equal(payload0.items.length, 0);
+
+  /* ---------------------------------------------------------------- 取数 */
+  console.log("[看板] 数据接口（筛选/权限）");
+  const data = await executeChartForUser({
+    user,
+    chartId: created.chartId,
+    filters: { date: { from: "2026-12-01", to: "2026-12-01" }, region: ["east"] },
+    timeZone: "UTC",
+  });
+  assert.equal(data.rows.length, 1);
+  assert.equal(Number(data.rows[0]?.gmv), 100);
+
+  console.log("[看板] TTL 缓存与手动刷新");
+  const cached = await executeChartForUser({
+    user,
+    chartId: created.chartId,
+    filters: { date: { from: "2026-12-01", to: "2026-12-01" }, region: ["east"] },
+    timeZone: "UTC",
+  });
+  assert.equal(cached.meta.cached, true);
+  assert.equal(Number(cached.rows[0]?.gmv), 100);
+  await sqlite.execute("INSERT INTO orders VALUES (5, 'east', '2026-12-01 12:00:00', 20)");
+  const stillCached = await executeChartForUser({
+    user,
+    chartId: created.chartId,
+    filters: { date: { from: "2026-12-01", to: "2026-12-01" }, region: ["east"] },
+    timeZone: "UTC",
+  });
+  assert.equal(stillCached.meta.cached, true);
+  assert.equal(Number(stillCached.rows[0]?.gmv), 100);
+  const refreshed = await executeChartForUser({
+    user,
+    chartId: created.chartId,
+    filters: { date: { from: "2026-12-01", to: "2026-12-01" }, region: ["east"] },
+    timeZone: "UTC",
+    refresh: true,
+  });
+  assert.equal(refreshed.meta.cached, false);
+  assert.equal(Number(refreshed.rows[0]?.gmv), 120);
+
+  await assert.rejects(
+    () => executeChartForUser({ user, chartId: created.chartId, filters: { region: ["nope"] }, timeZone: "UTC" }),
+    (e: unknown) => e instanceof ChartError && e.code === "invalid_filter",
+  );
+
+  // 查看者权限：同一图表，去掉管理员身份后应被授权层拦住
+  const viewer = { ...(user as object), isAdmin: false, roleIds: [], permissions: [] } as never as import("../src/server/auth").SessionUser;
+  await assert.rejects(
+    () => executeChartForUser({ user: viewer, chartId: created.chartId, timeZone: "UTC" }),
+    /安全检查未通过|受限|未授权/,
+  );
+
+  /* ---------------------------------------------------------------- 口径 stale */
+  console.log("[看板] 口径变更检测");
+  let checks = await checkDefinitionRefs(detail.meta.definitionRefs ?? []);
+  assert.equal(checks[0]?.status, "ok");
+  await client.execute({
+    sql: "UPDATE business_definitions SET definition = ? WHERE id = ?",
+    args: ["仅统计已支付且未退款的订单金额", defId],
+  });
+  const staleDetail = await getChartDetailForUser(user.id, created.chartId);
+  checks = await checkDefinitionRefs(staleDetail.meta.definitionRefs ?? []);
+  assert.equal(checks[0]?.status, "changed");
+  const staleData = await executeChartForUser({ user, chartId: created.chartId, timeZone: "UTC" });
+  assert.equal(staleData.meta.definitionChecks?.[0]?.status, "changed");
+
+  /* ---------------------------------------------------------------- 固定 + 布局 */
+  console.log("[看板] 固定与布局");
+  const pinned = await pinChart(user.id, created.chartId);
+  assert.equal(pinned.items.length, 1);
+  assert.equal(pinned.items[0]?.chartId, created.chartId);
+  const rev = pinned.dashboard.layoutRev;
+  const afterLayout = await saveLayout(user, {
+    layoutRev: rev,
+    items: [{ chartId: created.chartId, x: 0, y: 0, w: 12, h: 8 }],
+  });
+  assert.equal(afterLayout.items[0]?.w, 12);
+  assert.equal(afterLayout.dashboard.layoutRev, rev + 1);
+  await assert.rejects(
+    () =>
+      saveLayout(user, {
+        layoutRev: rev,
+        items: [{ chartId: created.chartId, x: 0, y: 0, w: 12, h: 8 }],
+      }),
+    (e: unknown) => e instanceof ChartError && e.code === "conflict",
+  );
+
+  /* ---------------------------------------------------------------- 手动编辑 */
+  console.log("[看板] 手动编辑");
+  const titleOnly = await editChartForUser({
+    user,
+    chartId: created.chartId,
+    input: { baseVersion: created.version, title: "改名后的 GMV" },
+  });
+  assert.equal(titleOnly.changedDefinition, false);
+  assert.equal(titleOnly.version, 1);
+
+  const afterEdit = await getChartDetailForUser(user.id, created.chartId);
+  const typeEdit = await editChartForUser({
+    user,
+    chartId: created.chartId,
+    input: {
+      baseVersion: afterEdit.version,
+      chart: { ...afterEdit.chart, type: "bar" },
+      filters: [{ key: "region", active: false, label: "大区（备用）" }],
+    },
+  });
+  assert.equal(typeEdit.changedDefinition, true);
+  assert.equal(typeEdit.version, 2);
+  const afterType = await getChartDetailForUser(user.id, created.chartId);
+  assert.equal(afterType.chart.type, "bar");
+  assert.equal(afterType.query.filters.find((f) => f.key === "region")?.active, false);
+  const noRegion = await executeChartForUser({ user, chartId: created.chartId, timeZone: "UTC" });
+  assert.equal(noRegion.rows.length, 3);
+  assert.equal(afterType.meta.definitionRefs?.[0]?.definitionId, defId);
+  // 手动编辑保留原口径快照：不会因为人工改类型把 stale 洗成 ok
+  const refsAfter = await checkDefinitionRefs(afterType.meta.definitionRefs ?? []);
+  assert.equal(refsAfter[0]?.status, "changed");
+
+  /* ---------------------------------------------------------------- Agent 工具包装 */
+  console.log("[看板] Agent 建图工具");
+  const { buildToolContext } = await import("../src/server/tools/context-builder");
+  const { chartCreateTool } = await import("../src/server/agent/chart-tools");
+  const toolCtx = await buildToolContext(user, { origin: "agent", question: "再建一张按区域的 GMV 图", enableAudit: false });
+  const toolResult = (await chartCreateTool.handler(
+    {
+      title: "区域 GMV 柱状图",
+      datasourceId: dsId,
+      query,
+      chart: {
+        type: "bar",
+        x: { field: "day", kind: "category" },
+        series: [{ field: "gmv", label: "GMV" }],
+      },
+      definitionRefs: [defId],
+      assumptions: ["测试 Agent 工具"],
+    },
+    toolCtx,
+  )) as { ok?: boolean; chartId?: string; savedTo?: string; preview?: { rowCount?: number } };
+  assert.equal(toolResult.ok, true);
+  assert.equal(toolResult.savedTo, "我的图表");
+  assert.equal(typeof toolResult.chartId, "string");
+  assert.equal((toolResult.preview?.rowCount ?? 0) > 0, true);
+
+  console.log(`[看板] 全部通过（schema=${schema}）`);
+} finally {
+  try {
+    await sqlite.close();
+  } catch {
+    /* ignore */
+  }
+  rmSync(sqliteFile, { force: true });
+  await cleanupTestSchema(schema);
+}

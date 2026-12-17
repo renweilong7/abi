@@ -376,6 +376,90 @@ export const DDL: string[] = [
     updated_by TEXT NOT NULL DEFAULT '',
     updated_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER)
   )`,
+
+  /* ---- 个人看板 ---- */
+  `CREATE TABLE IF NOT EXISTS charts (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    datasource_id TEXT NOT NULL,
+    query_json TEXT NOT NULL,
+    chart_json TEXT NOT NULL,
+    columns_json TEXT NOT NULL DEFAULT '[]',
+    meta_json TEXT NOT NULL DEFAULT '{}',
+    current_version INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER),
+    updated_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER)
+  )`,
+  `CREATE INDEX IF NOT EXISTS charts_user_idx ON charts(user_id, created_at)`,
+  `ALTER TABLE charts ADD COLUMN IF NOT EXISTS columns_json TEXT NOT NULL DEFAULT '[]'`,
+  `CREATE TABLE IF NOT EXISTS chart_versions (
+    id TEXT PRIMARY KEY,
+    chart_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    spec_json TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    actor_type TEXT NOT NULL DEFAULT 'agent',
+    reason TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER)
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS chart_versions_uq ON chart_versions(chart_id, version)`,
+  `CREATE INDEX IF NOT EXISTS chart_versions_chart_idx ON chart_versions(chart_id, created_at)`,
+  `CREATE TABLE IF NOT EXISTS chart_definition_refs (
+    id TEXT PRIMARY KEY,
+    chart_id TEXT NOT NULL,
+    chart_version INTEGER NOT NULL,
+    definition_id TEXT NOT NULL,
+    definition_key TEXT NOT NULL DEFAULT '',
+    definition_name TEXT NOT NULL DEFAULT '',
+    definition_version TEXT NOT NULL DEFAULT '',
+    semantic_hash TEXT NOT NULL,
+    snapshot_json TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER)
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS chart_def_refs_uq ON chart_definition_refs(chart_id, definition_id)`,
+  `CREATE INDEX IF NOT EXISTS chart_def_refs_def_idx ON chart_definition_refs(definition_id)`,
+  `CREATE TABLE IF NOT EXISTS dashboards (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '我的看板',
+    is_default INTEGER NOT NULL DEFAULT 1,
+    layout_rev INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER),
+    updated_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER)
+  )`,
+  `CREATE INDEX IF NOT EXISTS dashboards_user_idx ON dashboards(user_id)`,
+  `CREATE TABLE IF NOT EXISTS dashboard_items (
+    id TEXT PRIMARY KEY,
+    dashboard_id TEXT NOT NULL,
+    chart_id TEXT NOT NULL,
+    x INTEGER NOT NULL DEFAULT 0,
+    y INTEGER NOT NULL DEFAULT 0,
+    w INTEGER NOT NULL DEFAULT 12,
+    h INTEGER NOT NULL DEFAULT 8,
+    visible INTEGER NOT NULL DEFAULT 1,
+    pinned_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER),
+    created_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER),
+    updated_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER)
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS dashboard_items_uq ON dashboard_items(dashboard_id, chart_id)`,
+  `CREATE INDEX IF NOT EXISTS dashboard_items_dashboard_idx ON dashboard_items(dashboard_id)`,
+  `CREATE TABLE IF NOT EXISTS chart_runs (
+    id TEXT PRIMARY KEY,
+    chart_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    filters_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'success',
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    row_count INTEGER NOT NULL DEFAULT 0,
+    error_code TEXT NOT NULL DEFAULT '',
+    error_message TEXT NOT NULL DEFAULT '',
+    executed_sql TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM NOW()))::INTEGER)
+  )`,
+  `CREATE INDEX IF NOT EXISTS chart_runs_chart_idx ON chart_runs(chart_id, created_at)`,
+  `CREATE INDEX IF NOT EXISTS chart_runs_user_idx ON chart_runs(user_id, created_at)`,
 ];
 
 export async function ensureSchema(run: (sql: string) => Promise<unknown>) {

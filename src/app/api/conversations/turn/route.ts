@@ -60,7 +60,7 @@ const input = z.object({
   /** 可选的范围筛选；省略 = 全部可问范围 */
   scope: scopeInput,
   /** 会话模式；省略 = ask。同一会话不允许中途换模式（见下方校验） */
-  mode: z.enum(["ask", "govern"]).nullish(),
+  mode: z.enum(["ask", "govern", "chart"]).nullish(),
 });
 
 export async function POST(req: NextRequest) {
@@ -119,7 +119,7 @@ export async function POST(req: NextRequest) {
       return fail(
         409,
         convMode === "govern"
-          ? "该会话是治理会话，不能在其中提问数问题。请新开一个会话。"
+          ? "该会话是治理会话，不能在其中发起其他类型的任务。请新开一个会话。"
           : "该会话是问数会话，不能在其中发起治理。请切换到治理模式新开会话。",
       );
     }
@@ -137,7 +137,7 @@ export async function POST(req: NextRequest) {
   const taskInput: TaskInput = {
     question: parsed.data.question.trim(),
     ...(Object.keys(scope).length > 0 ? { scope } : {}),
-    ...(mode === "govern" ? { mode } : {}),
+    ...(mode === "govern" || mode === "chart" ? { mode } : {}),
   };
 
   const turn = await createTurn({ conversationId, userId: user.id, input: taskInput });

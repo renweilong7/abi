@@ -186,7 +186,7 @@ export type TurnStreamInfo = {
 /* ------------------------------------------------------------------ 治理提案 */
 
 /** 会话模式：智能问数 / 资产治理 */
-export type ConversationMode = "ask" | "govern";
+export type ConversationMode = "ask" | "govern" | "chart";
 
 /** 与 `server/govern/proposal-types.ts` 的 ProposalPatch 对齐（值是标量或字符串数组） */
 export type ProposalValue = string | number | boolean | string[] | null;

@@ -1,7 +1,7 @@
 import { redirect } from "next/navigation";
 import { db } from "@/server/db";
-import { queryRuns, users, datasources } from "@/server/db/schema";
-import { desc, and, eq, gte } from "drizzle-orm";
+import { queryRuns, users, datasources, conversations } from "@/server/db/schema";
+import { desc, and, eq, gte, isNull, notInArray, or } from "drizzle-orm";
 import { can, getSessionUser } from "@/server/auth";
 import { parseJson } from "@/lib/utils";
 import { HistoryPage } from "./history-client";
@@ -14,8 +14,22 @@ export default async function Page() {
   if (!can(user, "audit:read")) redirect("/");
 
   const since = Math.floor(Date.now() / 1000) - 30 * 86400;
+  /**
+   * 建图对话里 Agent 也会用 execute_sql 探查数据，但那不是「问数」。
+   * 它们的 query_runs 仍保留供排障，但不进入问数记录/统计。
+   */
+  const chartConversations = await db
+    .select({ id: conversations.id })
+    .from(conversations)
+    .where(eq(conversations.mode, "chart"));
+  const chartConvIds = chartConversations.map((c) => c.id);
+  const notChartRun = chartConvIds.length
+    ? or(isNull(queryRuns.conversationId), notInArray(queryRuns.conversationId, chartConvIds))
+    : undefined;
+
   const conds = [gte(queryRuns.createdAt, since)];
   if (!user.isAdmin) conds.push(eq(queryRuns.userId, user.id));
+  if (notChartRun) conds.push(notChartRun);
   const [runs, us, dss] = await Promise.all([
     db.select().from(queryRuns).where(and(...conds)).orderBy(desc(queryRuns.createdAt)).limit(200),
     db.select().from(users),
@@ -24,7 +38,10 @@ export default async function Page() {
   const uName = new Map(us.map((u) => [u.id, u.name]));
   const dName = new Map(dss.map((d) => [d.id, d.name]));
 
-  const all = await db.select().from(queryRuns).where(!user.isAdmin ? eq(queryRuns.userId, user.id) : undefined);
+  const allConds = [];
+  if (!user.isAdmin) allConds.push(eq(queryRuns.userId, user.id));
+  if (notChartRun) allConds.push(notChartRun);
+  const all = await db.select().from(queryRuns).where(allConds.length ? and(...allConds) : undefined);
 
   return (
     <HistoryPage

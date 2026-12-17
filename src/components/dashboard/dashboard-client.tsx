@@ -1,0 +1,379 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
+import {
+  CalendarDays,
+  Check,
+  Layers,
+  Pencil,
+  Sparkles,
+  BarChart3,
+} from "lucide-react";
+import type { Layout } from "react-grid-layout";
+import { PageHeader } from "@/components/ui/primitives";
+import { api, useToast } from "@/components/ui/toast";
+import { cn } from "@/components/ui/cn";
+import type { DashboardPayload, DatePreset, DateRangeValue } from "@/types/dashboard";
+import { DATE_PRESETS } from "@/types/dashboard";
+import { DashboardGrid, buildLayoutItems, type GridLayoutItem } from "./dashboard-grid";
+import { ChartLibrary } from "./chart-library";
+import { ChartBuilder } from "./chart-builder";
+import { ChartEditor } from "./chart-editor";
+
+const PRESET_LABEL: Record<DatePreset, string> = {
+  today: "今天",
+  yesterday: "昨天",
+  last_7d: "近 7 天",
+  last_30d: "近 30 天",
+  last_90d: "近 90 天",
+  this_month: "本月",
+  last_month: "上月",
+};
+
+function ymd(d: Date): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+function last30Days(): { from: string; to: string } {
+  const to = new Date();
+  const from = new Date();
+  from.setDate(from.getDate() - 29);
+  return { from: ymd(from), to: ymd(to) };
+}
+
+function DateRangeControl({
+  value,
+  onChange,
+}: {
+  value: DateRangeValue | null;
+  onChange: (v: DateRangeValue) => void;
+}) {
+  const [mode, setMode] = useState<"preset" | "custom">(value && !value.preset ? "custom" : "preset");
+  const [custom, setCustom] = useState(() => {
+    if (value && !value.preset && value.from && value.to) return { from: value.from, to: value.to };
+    return last30Days();
+  });
+  const invalid = Boolean(custom.from && custom.to && custom.from > custom.to);
+  const updateCustom = (from: string, to: string) => {
+    setCustom({ from, to });
+    if (from && to && from <= to) onChange({ from, to });
+  };
+
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <select
+        aria-label="日期范围"
+        className="select h-8 text-[12px]"
+        value={mode === "custom" ? "custom" : (value?.preset ?? "last_30d")}
+        onChange={(e) => {
+          const next = e.target.value;
+          if (next === "custom") {
+            setMode("custom");
+            if (custom.from && custom.to && custom.from <= custom.to) onChange({ from: custom.from, to: custom.to });
+          } else {
+            setMode("preset");
+            onChange({ preset: next as DatePreset });
+          }
+        }}
+      >
+        {DATE_PRESETS.map((p) => (
+          <option key={p} value={p}>
+            {PRESET_LABEL[p]}
+          </option>
+        ))}
+        <option value="custom">自定义…</option>
+      </select>
+      {mode === "custom" && (
+        <>
+          <input
+            type="date"
+            aria-label="开始日期"
+            className="input h-8 w-[142px] text-[12px]"
+            value={custom.from}
+            onChange={(e) => updateCustom(e.target.value, custom.to)}
+          />
+          <span className="text-[12px] text-slate-400">至</span>
+          <input
+            type="date"
+            aria-label="结束日期"
+            className="input h-8 w-[142px] text-[12px]"
+            value={custom.to}
+            onChange={(e) => updateCustom(custom.from, e.target.value)}
+          />
+          {invalid && <span className="text-[11px] text-red-600">开始日期不能晚于结束日期</span>}
+        </>
+      )}
+    </div>
+  );
+}
+
+export function DashboardClient({
+  initialPayload,
+  canCreate,
+  canAsk,
+}: {
+  initialPayload: DashboardPayload;
+  canCreate: boolean;
+  canAsk: boolean;
+}) {
+  const toast = useToast();
+  const [payload, setPayload] = useState(initialPayload);
+  const [dateValue, setDateValue] = useState<DateRangeValue>({ preset: "last_30d" });
+  const [editing, setEditing] = useState(false);
+  const [libraryOpen, setLibraryOpen] = useState(false);
+  const [builderOpen, setBuilderOpen] = useState(false);
+  const [builderTargetId, setBuilderTargetId] = useState<string | null>(null);
+  const [editorChartId, setEditorChartId] = useState<string | null>(null);
+  const [savingLayout, setSavingLayout] = useState(false);
+  const [layout, setLayout] = useState<GridLayoutItem[]>(() => buildLayoutItems(initialPayload.items, initialPayload.charts));
+  const knownIds = useRef(new Set(initialPayload.charts.map((c) => c.id)));
+
+  const timeZone = useState(() => {
+    try {
+      return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+    } catch {
+      return "UTC";
+    }
+  })[0];
+
+  const hasDateFilters = useMemo(
+    () => payload.charts.some((c) => c.query.filters.some((f) => f.kind === "date_range" && f.active !== false)),
+    [payload.charts],
+  );
+
+  // 服务端返回新的 items（pin/unpin/布局保存）后，网格布局以服务端为准
+  useEffect(() => {
+    setLayout(buildLayoutItems(payload.items, payload.charts));
+  }, [payload]);
+
+  const refreshDashboard = useCallback(async (): Promise<DashboardPayload> => {
+    const next = await api<DashboardPayload>("/api/dashboards/default");
+    const added = next.charts.filter((c) => !knownIds.current.has(c.id));
+    knownIds.current = new Set(next.charts.map((c) => c.id));
+    setPayload(next);
+    if (added.length > 0) setLibraryOpen(true);
+    return next;
+  }, []);
+
+  const togglePin = useCallback(
+    async (chartId: string) => {
+      const pinned = payload.items.some((i) => i.chartId === chartId);
+      try {
+        const next = pinned
+          ? await api<DashboardPayload>(`/api/dashboards/items?chartId=${encodeURIComponent(chartId)}`, { method: "DELETE" })
+          : await api<DashboardPayload>("/api/dashboards/items", {
+              method: "POST",
+              body: JSON.stringify({ chartId }),
+            });
+        setPayload(next);
+        toast.push({
+          kind: "success",
+          title: pinned ? "已取消固定" : "已固定到总览",
+        });
+      } catch (e) {
+        toast.push({ kind: "error", title: "操作失败", description: (e as Error).message });
+      }
+    },
+    [payload.items, toast],
+  );
+
+  const onLayoutChange = useCallback((next: Layout) => {
+    setLayout(next.map((l) => ({ ...l })) as GridLayoutItem[]);
+  }, []);
+
+  const onLayoutStop = useCallback(
+    async (next: Layout) => {
+      if (!editing) return;
+      const items = next.map((l) => ({ chartId: l.i, x: l.x, y: l.y, w: l.w, h: l.h }));
+      setSavingLayout(true);
+      try {
+        const updated = await api<DashboardPayload>("/api/dashboards/layout", {
+          method: "PATCH",
+          body: JSON.stringify({ layoutRev: payload.dashboard.layoutRev, items }),
+        });
+        setPayload(updated);
+      } catch (e) {
+        toast.push({ kind: "error", title: "布局保存失败", description: (e as Error).message });
+        try {
+          await refreshDashboard();
+        } catch {
+          /* ignore */
+        }
+      } finally {
+        setSavingLayout(false);
+      }
+    },
+    [editing, payload.dashboard.layoutRev, refreshDashboard, toast],
+  );
+
+  const hasItems = payload.items.length > 0;
+  const hasCharts = payload.charts.length > 0;
+  const editorChart = editorChartId ? payload.charts.find((c) => c.id === editorChartId) ?? null : null;
+  const openEditor = useCallback((chartId: string) => {
+    setLibraryOpen(false);
+    setEditorChartId(chartId);
+  }, []);
+  const openBuilderNew = useCallback(() => {
+    setLibraryOpen(false);
+    setEditorChartId(null);
+    setBuilderTargetId(null);
+    setBuilderOpen(true);
+  }, []);
+  const openBuilderForChart = useCallback((chartId: string) => {
+    setLibraryOpen(false);
+    setEditorChartId(null);
+    setBuilderTargetId(chartId);
+    setBuilderOpen(true);
+  }, []);
+  const builderTarget = builderTargetId ? payload.charts.find((c) => c.id === builderTargetId) ?? null : null;
+
+  return (
+    <div>
+      <PageHeader
+        title="我的看板"
+        description="把经常看的指标固定在这里。图表由 AI 按你的描述生成，也支持手动筛选与布局。所有查询按你当前的权限执行。"
+        actions={
+          <>
+            {canCreate && (
+              <button type="button" onClick={openBuilderNew} className="btn-primary">
+                <Sparkles className="h-4 w-4" />
+                AI 新建图表
+              </button>
+            )}
+            {(hasCharts || canCreate) && (
+              <button type="button" onClick={() => setLibraryOpen(true)} className="btn-secondary">
+                <Layers className="h-4 w-4" />
+                我的图表
+              </button>
+            )}
+            {hasItems && (
+              <button
+                type="button"
+                onClick={() => setEditing((v) => !v)}
+                className={cn("btn-secondary", editing && "border-brand-300 bg-brand-50 text-brand-900")}
+                disabled={savingLayout}
+              >
+                {editing ? <Check className="h-4 w-4" /> : <Pencil className="h-4 w-4" />}
+                {editing ? "完成布局" : "编辑布局"}
+              </button>
+            )}
+          </>
+        }
+      />
+
+      {hasDateFilters && (
+        <div className="mb-4 flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2">
+          <CalendarDays className="h-4 w-4 shrink-0 text-slate-400" />
+          <DateRangeControl value={dateValue} onChange={setDateValue} />
+          <span className="ml-auto text-[11px] text-slate-400">对声明了时间字段的图表生效</span>
+        </div>
+      )}
+
+      {editing && (
+        <div className="mb-4 rounded-lg border border-brand-200 bg-brand-50 px-3 py-2 text-[12px] text-brand-900">
+          拖动卡片标题栏移动，拖动右下角缩放；松手后自动保存整份布局。调整布局不会重新查询数据。
+        </div>
+      )}
+
+      {!hasItems ? (
+        <section className="card">
+          <div className="flex flex-col items-center justify-center px-6 py-16 text-center">
+            <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-xl bg-brand-50 text-brand-700">
+              <BarChart3 className="h-5 w-5" />
+            </div>
+            <p className="text-[14px] font-medium text-slate-800">
+              {hasCharts ? "还没有固定图表" : "还没有图表"}
+            </p>
+            <p className="mt-1 max-w-md text-[12.5px] leading-relaxed text-slate-500">
+              {canCreate
+                ? "描述你想看的指标、维度和时间范围，AI 会生成并校验图表，保存到「我的图表」。你可以先看预览，再手动固定到这里。"
+                : "当前账号还没有创建图表的权限（需要问答权限）。可以到平台概况查看看板之外的治理与问数信息。"}
+            </p>
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+              {canCreate && (
+                <button type="button" onClick={openBuilderNew} className="btn-primary">
+                  <Sparkles className="h-4 w-4" />
+                  AI 新建图表
+                </button>
+              )}
+              {hasCharts && (
+                <button type="button" onClick={() => setLibraryOpen(true)} className="btn-secondary">
+                  <Layers className="h-4 w-4" />
+                  我的图表
+                </button>
+              )}
+              {canAsk && (
+                <Link href="/chat" className="btn-secondary">
+                  开始问数
+                </Link>
+              )}
+              <Link href="/platform" className="btn-ghost">
+                平台概况
+              </Link>
+            </div>
+          </div>
+        </section>
+      ) : (
+        <DashboardGrid
+          charts={payload.charts}
+          items={payload.items}
+          layout={layout}
+          onLayoutChange={onLayoutChange}
+          onLayoutStop={(next) => void onLayoutStop(next)}
+          editing={editing}
+          dateValue={dateValue}
+          timeZone={timeZone}
+          onUnpin={(id) => void togglePin(id)}
+          onEdit={openEditor}
+          onAiEdit={canCreate ? openBuilderForChart : undefined}
+        />
+      )}
+
+      <ChartLibrary
+        open={libraryOpen}
+        charts={payload.charts}
+        onClose={() => setLibraryOpen(false)}
+        onTogglePin={togglePin}
+        onEdit={openEditor}
+        onAiEdit={canCreate ? openBuilderForChart : undefined}
+        canCreate={canCreate}
+        onCreate={openBuilderNew}
+      />
+
+      {editorChart && (
+        <ChartEditor
+          key={`${editorChart.id}:${editorChart.version}`}
+          chart={editorChart}
+          onClose={() => setEditorChartId(null)}
+          onSaved={() => {
+            setEditorChartId(null);
+            toast.push({ kind: "success", title: "图表已更新" });
+            void refreshDashboard().catch((e) => {
+              toast.push({ kind: "error", title: "刷新看板失败", description: (e as Error).message });
+            });
+          }}
+        />
+      )}
+
+      <ChartBuilder
+        open={builderOpen}
+        targetChart={builderTarget}
+        onClose={() => {
+          setBuilderOpen(false);
+          setBuilderTargetId(null);
+        }}
+        onOpenLibrary={() => {
+          setBuilderOpen(false);
+          setBuilderTargetId(null);
+          setLibraryOpen(true);
+        }}
+        onTurnFinished={() => {
+          void refreshDashboard().catch((e) => {
+            toast.push({ kind: "error", title: "刷新看板失败", description: (e as Error).message });
+          });
+        }}
+      />
+    </div>
+  );
+}

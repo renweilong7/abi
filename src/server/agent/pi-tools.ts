@@ -12,6 +12,7 @@ import { Type, type TSchema } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { z } from "zod";
 import { ALL_TOOLS, runTool, type ToolDef } from "@/server/tools/registry";
+import { CHART_TOOLS } from "./chart-tools";
 import { ToolError, type ToolContext } from "@/server/tools/context";
 import { askUserTool } from "./ask-user";
 import { governInspectTool } from "@/server/tools/govern-inspect";
@@ -54,6 +55,11 @@ export function jsonSchemaToTypeBox(schema: unknown): unknown {
   if (Array.isArray(s.oneOf)) return Type.Union((s.oneOf as unknown[]).map(jsonSchemaToTypeBox) as TSchema[]);
 
   const description = typeof s.description === "string" ? { description: s.description } : {};
+
+  // Zod 的 z.literal() 会生成 { const: "..." }；不处理它，模型看到的分支就只剩一个没有取值的字符串
+  if (typeof s.const === "string" || typeof s.const === "number" || typeof s.const === "boolean") {
+    return Type.Literal(s.const as string | number | boolean, description);
+  }
 
   if (Array.isArray(s.enum) && s.enum.length > 0) {
     return Type.Unsafe<string>({ type: typeof s.enum[0] === "number" ? "number" : "string", enum: s.enum as (string | number)[], ...description });
@@ -268,6 +274,25 @@ export function abiToolsExtension(
         }
       }
       // 澄清范围歧义：与问数复用同一个 broker（设计文档 §6）
+      if (ctx.ask) pi.registerTool(adaptAskUserTool(ctx) as never);
+      return;
+    }
+    if (mode === "chart") {
+      const chartReadTools = new Set([
+        "list_datasources",
+        "search_assets",
+        "browse_catalog",
+        "get_table_detail",
+        "get_table_relations",
+        "execute_sql",
+      ]);
+      for (const def of ALL_TOOLS) {
+        if (!chartReadTools.has(def.name)) continue;
+        pi.registerTool(adaptTool(def, ctx) as never);
+      }
+      for (const def of CHART_TOOLS) {
+        pi.registerTool(adaptTool(def, ctx) as never);
+      }
       if (ctx.ask) pi.registerTool(adaptAskUserTool(ctx) as never);
       return;
     }

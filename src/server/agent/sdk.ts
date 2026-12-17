@@ -308,6 +308,7 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
     origin: "agent",
     conversationId: params.conversationId ?? null,
     turnId: params.turnId ?? null,
+    question: params.message,
     onToolAudit: (entry) => {
       const id = entry.tool === "execute_sql" && entry.status === "ok" ? entry.datasourceId : null;
       if (!id || id === "workspace") return;

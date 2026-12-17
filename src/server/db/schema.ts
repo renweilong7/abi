@@ -969,6 +969,150 @@ export const governanceProposals = pgTable(
 
 export type GovernanceProposalRow = typeof governanceProposals.$inferSelect;
 
+/* ------------------------------------------------------------------ 个人看板 */
+
+/**
+ * 图表定义（ChartDefinition）
+ *
+ * 保存的是**契约**，不是结果：SQL 模板 + 受控筛选 + 图表编码。
+ * 每次看板加载都按查看者权限重新执行（docs/dashboard-design.md）。
+ */
+export const charts = pgTable(
+  "charts",
+  {
+    id: id(),
+    userId: text("user_id").notNull(),
+    title: text("title").notNull(),
+    description: text("description").notNull().default(""),
+    datasourceId: text("datasource_id").notNull(),
+    /** { sqlTemplate, filters[] } */
+    queryJson: text("query_json").notNull(),
+    /** ChartSpec */
+    chartJson: text("chart_json").notNull(),
+    /** 最近一次校验的 SQL 结果列（手动编辑图表编码时用来选择字段） */
+    columnsJson: text("columns_json").notNull().default("[]"),
+    /** 来源、prompt、口径引用、假设等 */
+    metaJson: text("meta_json").notNull().default("{}"),
+    currentVersion: integer("current_version").notNull().default(1),
+    createdAt: integer("created_at").notNull().default(now),
+    updatedAt: integer("updated_at").notNull().default(now),
+  },
+  (t) => [index("charts_user_idx").on(t.userId, t.createdAt)],
+);
+
+/** 图表定义的历史版本：每次有语义的修改产生一条 */
+export const chartVersions = pgTable(
+  "chart_versions",
+  {
+    id: id(),
+    chartId: text("chart_id").notNull(),
+    version: integer("version").notNull(),
+    specJson: text("spec_json").notNull(),
+    actorId: text("actor_id").notNull(),
+    /** agent | manual | repair | system */
+    actorType: text("actor_type").notNull().default("agent"),
+    reason: text("reason").notNull().default(""),
+    createdAt: integer("created_at").notNull().default(now),
+  },
+  (t) => [
+    uniqueIndex("chart_versions_uq").on(t.chartId, t.version),
+    index("chart_versions_chart_idx").on(t.chartId, t.createdAt),
+  ],
+);
+
+/**
+ * 当前版本引用的业务口径快照。
+ *
+ * 口径变更检测用（§2.5）：加载时比较 semanticHash；不一致就把卡片标为 stale。
+ * 历史版本的引用保存在 chart_versions.specJson 里。
+ */
+export const chartDefinitionRefs = pgTable(
+  "chart_definition_refs",
+  {
+    id: id(),
+    chartId: text("chart_id").notNull(),
+    chartVersion: integer("chart_version").notNull(),
+    definitionId: text("definition_id").notNull(),
+    definitionKey: text("definition_key").notNull().default(""),
+    definitionName: text("definition_name").notNull().default(""),
+    definitionVersion: text("definition_version").notNull().default(""),
+    semanticHash: text("semantic_hash").notNull(),
+    snapshotJson: text("snapshot_json").notNull().default("{}"),
+    createdAt: integer("created_at").notNull().default(now),
+  },
+  (t) => [
+    uniqueIndex("chart_def_refs_uq").on(t.chartId, t.definitionId),
+    index("chart_def_refs_def_idx").on(t.definitionId),
+  ],
+);
+
+/** 个人看板。MVP 每人一块（默认看板 id 由 userId 稳定派生，写入幂等） */
+export const dashboards = pgTable(
+  "dashboards",
+  {
+    id: id(),
+    userId: text("user_id").notNull(),
+    name: text("name").notNull().default("我的看板"),
+    isDefault: integer("is_default").notNull().default(1),
+    /** 整份布局的乐观锁 */
+    layoutRev: integer("layout_rev").notNull().default(1),
+    createdAt: integer("created_at").notNull().default(now),
+    updatedAt: integer("updated_at").notNull().default(now),
+  },
+  (t) => [index("dashboards_user_idx").on(t.userId)],
+);
+
+/** 图表在某个看板上的摆放（固定关系 + 24 列网格布局） */
+export const dashboardItems = pgTable(
+  "dashboard_items",
+  {
+    id: id(),
+    dashboardId: text("dashboard_id").notNull(),
+    chartId: text("chart_id").notNull(),
+    x: integer("x").notNull().default(0),
+    y: integer("y").notNull().default(0),
+    w: integer("w").notNull().default(12),
+    h: integer("h").notNull().default(8),
+    visible: integer("visible").notNull().default(1),
+    pinnedAt: integer("pinned_at").notNull().default(now),
+    createdAt: integer("created_at").notNull().default(now),
+    updatedAt: integer("updated_at").notNull().default(now),
+  },
+  (t) => [
+    uniqueIndex("dashboard_items_uq").on(t.dashboardId, t.chartId),
+    index("dashboard_items_dashboard_idx").on(t.dashboardId),
+  ],
+);
+
+/** 看板取数轨迹（不进入 query_runs / 结果工作区） */
+export const chartRuns = pgTable(
+  "chart_runs",
+  {
+    id: id(),
+    chartId: text("chart_id").notNull(),
+    userId: text("user_id").notNull(),
+    filtersJson: text("filters_json").notNull().default("{}"),
+    status: text("status").notNull().default("success"), // success | error
+    durationMs: integer("duration_ms").notNull().default(0),
+    rowCount: integer("row_count").notNull().default(0),
+    errorCode: text("error_code").notNull().default(""),
+    errorMessage: text("error_message").notNull().default(""),
+    executedSql: text("executed_sql").notNull().default(""),
+    createdAt: integer("created_at").notNull().default(now),
+  },
+  (t) => [
+    index("chart_runs_chart_idx").on(t.chartId, t.createdAt),
+    index("chart_runs_user_idx").on(t.userId, t.createdAt),
+  ],
+);
+
+export type ChartRow = typeof charts.$inferSelect;
+export type ChartVersionRow = typeof chartVersions.$inferSelect;
+export type ChartDefinitionRefRow = typeof chartDefinitionRefs.$inferSelect;
+export type DashboardRow = typeof dashboards.$inferSelect;
+export type DashboardItemRow = typeof dashboardItems.$inferSelect;
+export type ChartRunRow = typeof chartRuns.$inferSelect;
+
 /* ------------------------------------------------------------------ 系统配置 */
 
 /**

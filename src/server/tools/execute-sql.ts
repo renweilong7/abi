@@ -100,6 +100,16 @@ export const executeSqlInput = z.object({
 
 export type ExecuteSqlInput = z.infer<typeof executeSqlInput>;
 
+/**
+ * 内部调用选项（工具表里不暴露）。
+ *
+ * `chart`：看板取数。走完全相同的安全改写链，但不写 `query_runs`、不物化结果、
+ * 不分页、不返回 profile —— 图表需要的是一份完整的、≤ maxRows 的图数据。
+ */
+export type ExecuteSqlOptions = {
+  chart?: boolean;
+};
+
 /** `workspace` 是虚拟数据源 id：代表「对已有结果表做二次计算」 */
 export const WORKSPACE_DATASOURCE = "workspace";
 
@@ -190,10 +200,11 @@ export type ExecuteSqlOutput = {
   exportHint?: string;
 };
 
-export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Promise<ExecuteSqlOutput> {
+export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext, opts: ExecuteSqlOptions = {}): Promise<ExecuteSqlOutput> {
+  const chartMode = opts.chart === true;
   const maxRows = Math.min(input.maxRows ?? 1000, 1000);
   /** 内联预览行数：zod 已给默认值 20；落盘失败时忽略它（那时全量返回是唯一的数据来源） */
-  const previewRows = Math.min(input.previewRows ?? 20, 100);
+  const previewRows = chartMode ? maxRows : Math.min(input.previewRows ?? 20, 100);
   const startedAt = Date.now();
   /** 本次查询的目的：`export` 表示「用户要导出全量」，见下方 `exportCapable` 的说明 */
   const purpose = input.purpose ?? "preview";
@@ -453,8 +464,8 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
    * 探针值 = `maxRows + 1`（`guardSql` 自动追加的那个数，见 guard.ts 的说明）。
    * 导出时把它换成导出上限；模型自己写的 LIMIT 不受影响。
    */
-  const exportSqlText = isWorkspace ? "" : buildExportSql(sql, dialect, EXPORT_MAX_ROWS, maxRows + 1);
-  const exportCapable = !isWorkspace && exportSqlText !== "";
+  const exportSqlText = isWorkspace || chartMode ? "" : buildExportSql(sql, dialect, EXPORT_MAX_ROWS, maxRows + 1);
+  const exportCapable = !chartMode && !isWorkspace && exportSqlText !== "";
   /**
    * 「可当**明细**导出」：用户明确要导出（purpose=export）且 SQL 不是聚合。
    * 聚合结果**照样允许导出**（用户可能就是要汇总表），只是标记出来，
@@ -591,7 +602,7 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
    * lazy GC：每次真正执行前顺手清一批过期表（fire-and-forget）。
    * 单实例部署靠它就够了；多实例另有 `/api/cron/gc`。
    */
-  void gcExpiredRuns({ limit: 20 }).catch(() => {});
+  if (!chartMode) void gcExpiredRuns({ limit: 20 }).catch(() => {});
 
   const runId = newId("run").slice(0, 14); // run_[0-9a-z]{10}
   try {
@@ -625,42 +636,46 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
       knowTypes,
     );
 
-    /* ---- 落盘（失败只降级） */
-    const cached = await persistResult({
-      runId,
-      userId: ctx.user.id,
-      columns,
-      rows,
-      warnings,
-    });
+    /* ---- 落盘（失败只降级）。图表取数不落盘、不写台账 */
+    const cached = chartMode
+      ? false
+      : await persistResult({
+          runId,
+          userId: ctx.user.id,
+          columns,
+          rows,
+          warnings,
+        });
 
-    /* ---- query_runs 台账：成功与降级都写，失败由 catch 写 */
-    await registerRunRow({
-      runId,
-      userId: ctx.user.id,
-      scopeKey: ctx.scopeKey ?? "",
-      conversationId: ctx.conversationId ?? null,
-      turnId: ctx.turnId ?? "",
-      datasourceId: input.datasourceId,
-      datasourceName,
-      label: input.label ?? "",
-      inputSql: input.sql,
-      executedSql: sql,
-      columns,
-      maskedColumns: [...new Set(rewrites.columnMasks.map((m) => m.column))],
-      totalRows: rows.length,
-      isComplete,
-      cacheActive: cached,
-      status: "success",
-      errorCode: "",
-      errorMessage: "",
-      durationMs,
-      sourceRunIds: rewrites.resolvedRefs ?? [],
-      sourceTables,
-      contextUsed: { origin: ctx.origin, rewrites },
-      exportSql: exportSqlText,
-      exportReady,
-    });
+    /* ---- query_runs 台账：成功与降级都写，失败由 catch 写。图表取数跳过 */
+    if (!chartMode) {
+      await registerRunRow({
+        runId,
+        userId: ctx.user.id,
+        scopeKey: ctx.scopeKey ?? "",
+        conversationId: ctx.conversationId ?? null,
+        turnId: ctx.turnId ?? "",
+        datasourceId: input.datasourceId,
+        datasourceName,
+        label: input.label ?? "",
+        inputSql: input.sql,
+        executedSql: sql,
+        columns,
+        maskedColumns: [...new Set(rewrites.columnMasks.map((m) => m.column))],
+        totalRows: rows.length,
+        isComplete,
+        cacheActive: cached,
+        status: "success",
+        errorCode: "",
+        errorMessage: "",
+        durationMs,
+        sourceRunIds: rewrites.resolvedRefs ?? [],
+        sourceTables,
+        contextUsed: { origin: ctx.origin, rewrites },
+        exportSql: exportSqlText,
+        exportReady,
+      });
+    }
 
     /**
      * 内联行数上限（硬约束）：**任何情况下都不超过 `previewRows`**。
@@ -672,9 +687,9 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
      *     工作区异常、配额打满时最容易发生的。改成「行数 + 前 previewRows 行 + 明确提示」，
      *     用户还能用导出 / 重新执行拿到全量，比塞满更有用。
      */
-    const inline = rows.slice(0, previewRows);
+    const inline = chartMode ? rows : rows.slice(0, previewRows);
     const withheld = rows.length - inline.length;
-    if (!cached && withheld > 0) {
+    if (!chartMode && !cached && withheld > 0) {
       /**
        * 降级提示必须自己说清楚「还有多少行没给你、去哪拿」。
        * 不说的话，模型看到 20 行会当成全部，或在另一条路径上被
@@ -693,7 +708,7 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
      * （以前靠把全部行塞进上下文，现在没有那个通道了）。`scope` 会如实标注统计口径。
      */
     const profile =
-      rows.length > previewRows
+      !chartMode && rows.length > previewRows
         ? buildResultProfile(columns, rows, {
             maskedColumns: [...new Set(rewrites.columnMasks.map((m) => m.column))],
             isComplete,
@@ -727,29 +742,31 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
     const durationMs = Date.now() - startedAt;
 
     /** 失败也落一条台账（runId 保留），便于 list_query_runs 回溯「当时干了什么」 */
-    await registerRunRow({
-      runId,
-      userId: ctx.user.id,
-      scopeKey: ctx.scopeKey ?? "",
-      conversationId: ctx.conversationId ?? null,
-      turnId: ctx.turnId ?? "",
-      datasourceId: input.datasourceId,
-      label: input.label ?? "",
-      inputSql: input.sql,
-      executedSql: sql,
-      columns: [],
-      maskedColumns: [],
-      totalRows: 0,
-      isComplete: true,
-      cacheActive: false,
-      status: "error",
-      errorCode: ranked.code,
-      errorMessage: ranked.message.slice(0, 2000),
-      durationMs,
-      sourceRunIds: rewrites.resolvedRefs ?? [],
-      sourceTables,
-      contextUsed: { origin: ctx.origin, rewrites },
-    }).catch(() => {});
+    if (!chartMode) {
+      await registerRunRow({
+        runId,
+        userId: ctx.user.id,
+        scopeKey: ctx.scopeKey ?? "",
+        conversationId: ctx.conversationId ?? null,
+        turnId: ctx.turnId ?? "",
+        datasourceId: input.datasourceId,
+        label: input.label ?? "",
+        inputSql: input.sql,
+        executedSql: sql,
+        columns: [],
+        maskedColumns: [],
+        totalRows: 0,
+        isComplete: true,
+        cacheActive: false,
+        status: "error",
+        errorCode: ranked.code,
+        errorMessage: ranked.message.slice(0, 2000),
+        durationMs,
+        sourceRunIds: rewrites.resolvedRefs ?? [],
+        sourceTables,
+        contextUsed: { origin: ctx.origin, rewrites },
+      }).catch(() => {});
+    }
 
     return {
       runId,
@@ -1071,7 +1088,8 @@ export const executeSqlTool = {
     "dryRun=true 时只跑改写与 EXPLAIN（不拉数据、不落盘）。",
   input: executeSqlInput,
   mutates: true,
-  handler: executeSql,
+  // 工具入口不暴露 chart 内部模式；看板取数由 dashboard/execute.ts 直接调 executeSql
+  handler: (input: ExecuteSqlInput, ctx: ToolContext) => executeSql(input, ctx),
 };
 
 export { RESULT_TTL_SECONDS };
