@@ -26,6 +26,7 @@ import { isSandboxConfigured } from "@/server/sandbox/config";
 import type { ConversationMode } from "./turns";
 import { closeAskSession, getPendingQuestion, askUser, registerAskSession, type AskUserSession } from "./ask-user";
 import { buildAgentSystemPrompt } from "./system-prompt";
+import { getSettings } from "@/server/settings";
 import type { TaskScope } from "./run-stream";
 import { registerLiveSession, releaseLiveSession, touchLiveSession } from "./turn-session";
 import { buildSessionManagerFromMessages, saveTurnMessages, type PersistedMessage } from "./turn-session-store";
@@ -336,6 +337,7 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
     }
   };
 
+  const querySettings = await getSettings();
   const systemPrompt = buildAgentSystemPrompt({
     user: params.user,
     mode,
@@ -343,6 +345,9 @@ export async function runAgent(params: RunAgentParams): Promise<RunAgentResult> 
     today: todayString(),
     hasHistory: (params.history?.length ?? 0) > 0,
     sandboxEnabled,
+    queryMaxRows: querySettings.query.maxRows,
+    dashboardDefaultDatePreset: querySettings.dashboard.defaultDatePreset,
+    dashboardMaxDateSpanDays: querySettings.dashboard.maxDateSpanDays,
   });
 
   const promptText = withHistory(params.history ?? [], params.message);

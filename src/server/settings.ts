@@ -6,13 +6,24 @@
  *   - 所有取值都经过 clamp/校验，非法值回落到默认 —— 配置错不能把问数搞挂
  *   - 写路径负责失效缓存
  *
- * 注意：这里只放「运行期可调、不改变数据语义」的参数。
+ * 注意：这里只放「运行期可调、不改变治理口径」的参数（检索召回、查询行数与看板日期限额）。
  * 会影响安全边界的（如行级过滤规则）不属于配置，属于治理资产，不放这里。
  */
 import { db } from "@/server/db";
 import { appSettings } from "@/server/db/schema";
 import { eq } from "drizzle-orm";
 import { parseJson, toJson, nowSeconds } from "@/lib/utils";
+import { DATE_PRESETS, type DatePreset } from "@/types/dashboard";
+import {
+  DASHBOARD_DEFAULT_DATE_PRESET,
+  DASHBOARD_MAX_DATE_SPAN_DAYS_DEFAULT,
+  DASHBOARD_MAX_DATE_SPAN_DAYS_MAX,
+  DASHBOARD_MAX_DATE_SPAN_DAYS_MIN,
+  QUERY_MAX_ROWS_DEFAULT,
+  QUERY_MAX_ROWS_MAX,
+  QUERY_MAX_ROWS_MIN,
+  datePresetMaxDays,
+} from "@/lib/query-limits";
 
 /** 检索 TopN 的允许范围：过小会漏表，过大让 prompt 膨胀、模型反而选不准 */
 export const RECALL_MAX_TABLES_MIN = 1;
@@ -24,12 +35,31 @@ export type RecallSettings = {
   maxTables: number;
 };
 
+export type QuerySettings = {
+  /** 问数与看板共用的单次查询最大行数 */
+  maxRows: number;
+};
+
+export type DashboardSettings = {
+  /** 看板顶部日期条的默认范围 */
+  defaultDatePreset: DatePreset;
+  /** 看板日期筛选的最大跨度（包含端点） */
+  maxDateSpanDays: number;
+};
+
 export type AppSettings = {
   recall: RecallSettings;
+  query: QuerySettings;
+  dashboard: DashboardSettings;
 };
 
 export const DEFAULT_SETTINGS: AppSettings = {
   recall: { maxTables: RECALL_MAX_TABLES_DEFAULT },
+  query: { maxRows: QUERY_MAX_ROWS_DEFAULT },
+  dashboard: {
+    defaultDatePreset: DASHBOARD_DEFAULT_DATE_PRESET,
+    maxDateSpanDays: DASHBOARD_MAX_DATE_SPAN_DAYS_DEFAULT,
+  },
 };
 
 const SETTINGS_KEY = "app";
@@ -48,13 +78,61 @@ export function clampMaxTables(n: unknown): number {
   return Math.min(RECALL_MAX_TABLES_MAX, Math.max(RECALL_MAX_TABLES_MIN, v));
 }
 
+export function clampQueryMaxRows(n: unknown): number {
+  if (n === null || n === undefined || n === "") return QUERY_MAX_ROWS_DEFAULT;
+  if (typeof n === "boolean") return QUERY_MAX_ROWS_DEFAULT;
+  const v = Math.round(Number(n));
+  if (!Number.isFinite(v)) return QUERY_MAX_ROWS_DEFAULT;
+  return Math.min(QUERY_MAX_ROWS_MAX, Math.max(QUERY_MAX_ROWS_MIN, v));
+}
+
+export function clampDashboardMaxDateSpanDays(n: unknown): number {
+  if (n === null || n === undefined || n === "") return DASHBOARD_MAX_DATE_SPAN_DAYS_DEFAULT;
+  if (typeof n === "boolean") return DASHBOARD_MAX_DATE_SPAN_DAYS_DEFAULT;
+  const v = Math.round(Number(n));
+  if (!Number.isFinite(v)) return DASHBOARD_MAX_DATE_SPAN_DAYS_DEFAULT;
+  return Math.min(DASHBOARD_MAX_DATE_SPAN_DAYS_MAX, Math.max(DASHBOARD_MAX_DATE_SPAN_DAYS_MIN, v));
+}
+
+function normalizeDatePreset(v: unknown): DatePreset {
+  return typeof v === "string" && (DATE_PRESETS as readonly string[]).includes(v)
+    ? (v as DatePreset)
+    : DASHBOARD_DEFAULT_DATE_PRESET;
+}
+
+function fittingPreset(maxDays: number): DatePreset {
+  if (datePresetMaxDays(DASHBOARD_DEFAULT_DATE_PRESET) <= maxDays) return DASHBOARD_DEFAULT_DATE_PRESET;
+  if (datePresetMaxDays("last_7d") <= maxDays) return "last_7d";
+  return "today";
+}
+
+/** 默认日期范围不能比最大跨度还长；API 保存时显式拒绝，读取脏配置时回落可用预置 */
+export function dashboardDateSettingsValid(preset: DatePreset, maxDateSpanDays: number): boolean {
+  return datePresetMaxDays(preset) <= maxDateSpanDays;
+}
+
 /** 把库里存的原始 JSON 归一化成合法设置（缺失/脏数据都回落默认） */
 export function normalizeSettings(raw: unknown): AppSettings {
   const o = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
   const recall = (o.recall && typeof o.recall === "object" ? o.recall : {}) as Record<string, unknown>;
+  const query = (o.query && typeof o.query === "object" ? o.query : {}) as Record<string, unknown>;
+  const dashboard = (o.dashboard && typeof o.dashboard === "object" ? o.dashboard : {}) as Record<string, unknown>;
+  const maxDateSpanDays = clampDashboardMaxDateSpanDays(
+    dashboard.maxDateSpanDays ?? DEFAULT_SETTINGS.dashboard.maxDateSpanDays,
+  );
+  const requestedPreset = normalizeDatePreset(dashboard.defaultDatePreset);
   return {
     recall: {
       maxTables: clampMaxTables(recall.maxTables ?? DEFAULT_SETTINGS.recall.maxTables),
+    },
+    query: {
+      maxRows: clampQueryMaxRows(query.maxRows ?? DEFAULT_SETTINGS.query.maxRows),
+    },
+    dashboard: {
+      defaultDatePreset: dashboardDateSettingsValid(requestedPreset, maxDateSpanDays)
+        ? requestedPreset
+        : fittingPreset(maxDateSpanDays),
+      maxDateSpanDays,
     },
   };
 }
@@ -97,9 +175,21 @@ export async function getRecallSettings(): Promise<RecallSettings> {
   return (await getSettings()).recall;
 }
 
+export async function getQuerySettings(): Promise<QuerySettings> {
+  return (await getSettings()).query;
+}
+
+export async function getDashboardSettings(): Promise<DashboardSettings> {
+  return (await getSettings()).dashboard;
+}
+
 /** 保存（部分更新），并失效缓存 */
 export async function saveSettings(
-  patch: { recall?: { maxTables?: number } },
+  patch: {
+    recall?: { maxTables?: number };
+    query?: { maxRows?: number };
+    dashboard?: { defaultDatePreset?: DatePreset; maxDateSpanDays?: number };
+  },
   actor = "",
 ): Promise<AppSettings> {
   const cur = await getSettings();
@@ -108,7 +198,23 @@ export async function saveSettings(
       maxTables:
         patch.recall?.maxTables !== undefined ? clampMaxTables(patch.recall.maxTables) : cur.recall.maxTables,
     },
+    query: {
+      maxRows: patch.query?.maxRows !== undefined ? clampQueryMaxRows(patch.query.maxRows) : cur.query.maxRows,
+    },
+    dashboard: {
+      defaultDatePreset:
+        patch.dashboard?.defaultDatePreset !== undefined
+          ? normalizeDatePreset(patch.dashboard.defaultDatePreset)
+          : cur.dashboard.defaultDatePreset,
+      maxDateSpanDays:
+        patch.dashboard?.maxDateSpanDays !== undefined
+          ? clampDashboardMaxDateSpanDays(patch.dashboard.maxDateSpanDays)
+          : cur.dashboard.maxDateSpanDays,
+    },
   };
+  if (!dashboardDateSettingsValid(next.dashboard.defaultDatePreset, next.dashboard.maxDateSpanDays)) {
+    throw new Error("默认日期范围的最大跨度不能超过最大日期跨度");
+  }
   const value = toJson(next);
   await ensureSettingsTable();
   const existing = await db.select({ key: appSettings.key }).from(appSettings).where(eq(appSettings.key, SETTINGS_KEY)).limit(1);

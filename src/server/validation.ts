@@ -1,4 +1,11 @@
 import { z } from "zod";
+import { DATE_PRESETS } from "@/types/dashboard";
+import {
+  DASHBOARD_MAX_DATE_SPAN_DAYS_MAX,
+  DASHBOARD_MAX_DATE_SPAN_DAYS_MIN,
+  QUERY_MAX_ROWS_MAX,
+  QUERY_MAX_ROWS_MIN,
+} from "@/lib/query-limits";
 
 export const PERMISSIONS = {
   "catalog:read": "查看数据目录",
@@ -164,6 +171,22 @@ export const settingsInput = z.object({
   recall: z
     .object({
       maxTables: z.number().int().min(1).max(20).optional(),
+    })
+    .optional(),
+  query: z
+    .object({
+      maxRows: z.number().int().min(QUERY_MAX_ROWS_MIN).max(QUERY_MAX_ROWS_MAX).optional(),
+    })
+    .optional(),
+  dashboard: z
+    .object({
+      defaultDatePreset: z.enum(DATE_PRESETS).optional(),
+      maxDateSpanDays: z
+        .number()
+        .int()
+        .min(DASHBOARD_MAX_DATE_SPAN_DAYS_MIN)
+        .max(DASHBOARD_MAX_DATE_SPAN_DAYS_MAX)
+        .optional(),
     })
     .optional(),
 });

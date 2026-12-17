@@ -794,6 +794,102 @@ try {
   assert.equal(invalidChart?.health?.status, "invalid");
   assert.match(invalidChart?.health?.reason ?? "", /ghost|不存在|失败|安全/);
 
+  /* ---------------------------------------------------------------- 管理员查询限制 */
+  console.log("[看板] 管理员查询限制");
+  const runtimeLimitChart = await createChartForUser({
+    user,
+    actorType: "agent",
+    source: "agent",
+    input: {
+      title: "运行时行数限制测试",
+      datasourceId: dsId,
+      query: { sqlTemplate: "SELECT o.id, o.region FROM orders o ORDER BY o.id", filters: [] },
+      chart: { type: "table", series: [], columns: [{ field: "id" }, { field: "region" }] },
+    },
+  });
+  const { saveSettings, getSettings } = await import("../src/server/settings");
+  await saveSettings(
+    {
+      query: { maxRows: 2 },
+      dashboard: { defaultDatePreset: "today", maxDateSpanDays: 2 },
+    },
+    "test",
+  );
+  const savedSettings = await getSettings();
+  assert.equal(savedSettings.query.maxRows, 2);
+  assert.equal(savedSettings.dashboard.defaultDatePreset, "today");
+  assert.equal(savedSettings.dashboard.maxDateSpanDays, 2);
+
+  const limitedAsk = await executeSql(
+    {
+      datasourceId: dsId,
+      sql: "SELECT o.id FROM orders o ORDER BY o.id",
+      maxRows: 1000,
+      previewRows: 20,
+      purpose: "preview",
+      label: "全局行数限制",
+    },
+    toolCtx,
+  );
+  assert.equal(limitedAsk.status, "success");
+  assert.equal((limitedAsk.rows ?? []).length, 2);
+  assert.equal(limitedAsk.isComplete, false);
+
+  await assert.rejects(
+    () => executeChartForUser({ user, chartId: runtimeLimitChart.chartId, timeZone: "UTC" }),
+    (e: unknown) => e instanceof ChartError && e.code === "too_many_rows",
+  );
+  await assert.rejects(
+    () =>
+      createChartForUser({
+        user,
+        actorType: "agent",
+        source: "agent",
+        input: {
+          title: "建图行数限制测试",
+          datasourceId: dsId,
+          query: { sqlTemplate: "SELECT o.id, o.region FROM orders o ORDER BY o.id", filters: [] },
+          chart: { type: "table", series: [], columns: [{ field: "id" }, { field: "region" }] },
+        },
+      }),
+    (e: unknown) => e instanceof ChartError && e.code === "too_many_rows",
+  );
+
+  const wideDateQuery: ChartQuery = {
+    sqlTemplate:
+      "SELECT DATE(o.paid_at) AS day, SUM(o.paid_amount) AS gmv FROM orders o " +
+      "WHERE {{f:date}} GROUP BY 1 ORDER BY 1",
+    filters: [
+      {
+        key: "date",
+        label: "支付日期",
+        kind: "date_range",
+        expression: "o.paid_at",
+        columnType: "timestamp",
+        defaultValue: { from: "2026-12-01", to: "2026-12-05" },
+      },
+    ],
+  };
+  await assert.rejects(
+    () => executeChartForUser({ user, chartId: bucketChart.chartId, timeZone: "UTC" }),
+    (e: unknown) => e instanceof ChartError && e.code === "invalid_filter",
+  );
+  await assert.rejects(
+    () =>
+      createChartForUser({
+        user,
+        actorType: "agent",
+        source: "agent",
+        input: {
+          title: "建图日期限制测试",
+          datasourceId: dsId,
+          query: wideDateQuery,
+          chart: { type: "line", x: { field: "day", kind: "time" }, series: [{ field: "gmv" }] },
+        },
+      }),
+    (e: unknown) => e instanceof ChartError && e.code === "invalid_filter",
+  );
+
   console.log(`[看板] 全部通过（schema=${schema}）`);
 } finally {
   try {

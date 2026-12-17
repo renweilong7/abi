@@ -34,6 +34,7 @@ import type {
 } from "@/types/dashboard";
 import { isDynamicFilterOptions } from "@/types/dashboard";
 import { dashboardBindingInfo } from "@/lib/dashboard-filter-bindings";
+import { getSettings } from "@/server/settings";
 import { chartDefinitionInputSchema, chartQuerySchema, chartSpecSchema, filterDefSchema, chartEditInputSchema, layoutSaveSchema, type LayoutSaveInput, type ChartDefinitionInput, type ChartEditInput } from "./spec";
 import { ChartError } from "./errors";
 import { buildDefinitionRefs, checkDefinitionRefs } from "./definition-refs";
@@ -659,11 +660,13 @@ export async function executeChartForUser(params: {
    * 同一 SQL、同一查看者、同一版本才会命中；权限变化（授权/行级/列级）立即换 key。
    */
   const ctx = await buildToolContext(params.user, { origin: "dashboard", enableAudit: false });
+  const settings = await getSettings();
   const compiled = compileChartQuery({
     query,
     runtimeFilters: params.filters,
     timeZone: params.timeZone,
     bucket: params.bucket,
+    maxDateSpanDays: settings.dashboard.maxDateSpanDays,
   });
   const plan = await ctx.accessPlan(row.datasourceId);
   const auth = createHash("sha256")
@@ -688,6 +691,8 @@ export async function executeChartForUser(params: {
         sql: compiled.sql,
         auth,
         timeZone: params.timeZone ?? null,
+        queryMaxRows: settings.query.maxRows,
+        dashboardMaxDateSpanDays: settings.dashboard.maxDateSpanDays,
       }),
     )
     .digest("hex");

@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { PageHeader } from "@/components/ui/primitives";
 import { RecallSettingsPanel } from "./recall-settings-panel";
+import { QueryLimitsPanel } from "./query-limits-panel";
 import { cn } from "@/components/ui/cn";
 
 export function SettingsPage({
@@ -37,7 +38,7 @@ export function SettingsPage({
 }) {
   return (
     <div>
-      <PageHeader title="系统设置" description="检索召回等运行参数；上方展示当前运行环境状态。" />
+      <PageHeader title="系统设置" description="检索召回、查询行数与看板时间限制；上方展示当前运行环境状态。" />
 
       <div className="mb-4 grid grid-cols-1 gap-3 lg:grid-cols-3">
         <section className="card p-4">
@@ -89,6 +90,7 @@ export function SettingsPage({
       <div className="mt-3">
         <div className="space-y-4">
           <RecallSettingsPanel canEdit={canEditSettings} />
+          <QueryLimitsPanel canEdit={canEditSettings} />
         </div>
       </div>
     </div>

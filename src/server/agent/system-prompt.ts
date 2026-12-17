@@ -12,6 +12,14 @@
  * 展示层负责把 Markdown 渲染好，不应把结构化负担压给模型。
  */
 import type { SessionUser } from "@/server/auth";
+import type { DatePreset } from "@/types/dashboard";
+import {
+  DASHBOARD_DEFAULT_DATE_PRESET,
+  DASHBOARD_MAX_DATE_SPAN_DAYS_DEFAULT,
+  DASHBOARD_MAX_DATE_SPAN_DAYS_MAX,
+  QUERY_MAX_ROWS_DEFAULT,
+  QUERY_MAX_ROWS_MAX,
+} from "@/lib/query-limits";
 import type { TaskScope } from "./run-stream";
 import type { ConversationMode } from "./turns";
 
@@ -39,10 +47,19 @@ export type AgentPromptOptions = {
   hasHistory?: boolean;
   /** 当前用户是否可用代码沙箱（权限 + 服务配置都就绪） */
   sandboxEnabled?: boolean;
+  /** 管理员配置的全局查询行数上限（问数/看板共用） */
+  queryMaxRows?: number;
+  /** 管理员配置的看板默认日期范围与最大日期跨度 */
+  dashboardDefaultDatePreset?: DatePreset;
+  dashboardMaxDateSpanDays?: number;
 };
 
 export function buildAgentSystemPrompt(opts: AgentPromptOptions): string {
   const { user, scope, today } = opts;
+  const queryMaxRows = Math.max(
+    1,
+    Math.min(opts.queryMaxRows ?? QUERY_MAX_ROWS_DEFAULT, QUERY_MAX_ROWS_MAX),
+  );
   // 治理模式不复用问数的工具纪律：它没有 execute_sql，也不查询业务数据
   if (opts.mode === "govern") return buildGovernSystemPrompt(opts);
   if (opts.mode === "chart") return buildChartSystemPrompt(opts);
@@ -135,10 +152,10 @@ export function buildAgentSystemPrompt(opts: AgentPromptOptions): string {
     "   - 返回的 rows 只是前 previewRows 行（默认 20）：`rows.length < totalRows` 说明没看全，此时会附带 `profile`" +
       "（空值数 / 去重基数 / 数值列 min-max / 小基数文本列 top3），先看它判断结果形状与质量。" +
       "要看具体明细或对全部数据再算，用 `datasourceId='workspace'` + `FROM abi://<runId>` 再查，**不要为了多看几行重跑整个查询**。",
-    "   - `profile.scope=truncated` 表示结果本身被 maxRows 截断（只存了前 1000 行），这时 profile 里没有 min/max，" +
+    `   - \`profile.scope=truncated\` 表示结果本身被 maxRows 截断（只存了前 ${queryMaxRows} 行），这时 profile 里没有 min/max，` +
       "**不能**把其中的统计量当成全库全局结论回答用户。",
-    "   - 单次查询最多返回 1000 行（maxRows 上限就是 1000），**这只是给你看的窗口，不是数据的上限**：" +
-      "用户要全量明细就导出（见下节），不要调大 maxRows、也不要为多于 1000 行的字段做 LIMIT/OFFSET 分批拉取。",
+    `   - 单次查询最多返回 ${queryMaxRows} 行（平台管理员配置的全局上限，硬上限 ${QUERY_MAX_ROWS_MAX} 行），**这只是给你看的窗口，不是数据的上限**：` +
+      `用户要全量明细就导出（见下节），不要调大 maxRows、也不要为多于 ${queryMaxRows} 行的字段做 LIMIT/OFFSET 分批拉取。`,
     "   - 用户要「更多明细」时的工作流是：先写**明细** SQL（不聚合）并 purpose='export' 执行一次，" +
       "再调 export_data 让用户下载全量文件。分批查询只在导出撞上限时才用，并且要先告诉用户。",
     "",
@@ -149,9 +166,9 @@ export function buildAgentSystemPrompt(opts: AgentPromptOptions): string {
     "   - 时间范围按用户说的**完整写全**（如 `BETWEEN '2022-01-01' AND '2025-01-31'`），" +
       "**不要**自作主张缩成「先给你一个月」或「取一天看样例」；",
     "   - **不要自己写 LIMIT 截断**，也不要抽样。",
-    "2. 用 `execute_sql(purpose='export')` 执行一次（本工具仍只返回前 1000 行，这是正常的——它在登记可导出的口径）。",
+    `2. 用 \`execute_sql(purpose='export')\` 执行一次（本工具仍只返回前 ${queryMaxRows} 行，这是正常的——它在登记可导出的口径）。`,
     "3. 调 `export_data(runId)` 拿到 downloadUrl 与已知行数，告诉用户「文件已就绪，可以下载」。",
-    "   - `knownRows` 只是台账里的行数（执行时探测的前 1000 行），**不要说成「共 N 行」**；" +
+    `   - \`knownRows\` 只是台账里的行数（执行时探测的前 ${queryMaxRows} 行），**不要说成「共 N 行」**；` +
       "要准确行数就先跑一次 `SELECT count(*)` 同样的条件。",
     "4. **绝对不要**把「分批拉取 / 每次 5 天 / 按月输出」当作给用户的方案 —— 那是把平台限制转嫁给用户。" +
       "只有导出撞到上限（文件里出现 `__ABI_EXPORT_LIMIT_REACHED__`）时，才建议缩小时间范围或分文件导出。",
@@ -164,7 +181,7 @@ export function buildAgentSystemPrompt(opts: AgentPromptOptions): string {
       "不要写物理表名，那也是跨数据源，会被拒绝。",
     "- 中间结果的明细不要拉进上下文：用 SQL 在 workspace 里继续算（`FROM abi://<runId>`），" +
       "需要看几行就用 LIMIT/OFFSET 精确取。",
-    "- isComplete=false 的中间结果**只存了前 1000 行**：对它做聚合或 JOIN 会被工具拒绝（结果会偏小）。" +
+    `- isComplete=false 的中间结果**只存了前 ${queryMaxRows} 行**：对它做聚合或 JOIN 会被工具拒绝（结果会偏小）。` +
       "全量计算请回原物理数据源用一条 SQL 直接算。",
     "- 脱敏列（'******'）不能做关联键 / 分组键 / 聚合对象，工具会拒绝。",
     "- 忘了之前算过什么、或 runId 丢了：用 list_query_runs 看历史；结果表过期时照着它返回的 inputSql 重跑即可恢复。",
@@ -176,7 +193,7 @@ export function buildAgentSystemPrompt(opts: AgentPromptOptions): string {
           "- **工作流**：先用 execute_sql 取数 → `sandbox_load_data(runId, mode)` 把结果加载成 CSV（返回的 `file` 就是沙箱里的路径）→ `sandbox_run_python` 用 pandas 读取并计算/画图 → `sandbox_publish_artifact(path)` 发布真正写出的文件。",
           "- **什么时候用 Python**：多步计算、统计检验、复杂清洗、分位数/分组比较、自定义图表、多 Sheet Excel、PDF/HTML 报表。能用一条 SQL 直接回答的问题不要为了用 Python 而绕一圈。",
           "- **数据来源**：只能分析你通过 sandbox_load_data 加载进去的已授权数据，以及你自己在工作区写的文件。沙箱没有外网、没有数据库连接、没有平台密钥；不要尝试连接数据库、安装包或访问网络。",
-          "- **数据完整性**：结果 isComplete=false 时，cache 模式只包含前 1000 行；需要完整分析请用 mode='full'（回到源库按原 SQL 全量重跑，≤20 万行）。不要把 cache 的统计量当成全量结论。",
+          `- **数据完整性**：结果 isComplete=false 时，cache 模式只包含前 ${queryMaxRows} 行；需要完整分析请用 mode='full'（回到源库按原 SQL 全量重跑，≤20 万行）。不要把 cache 的统计量当成全量结论。`,
           "- **文件持久化**：同一会话的多次 run_python 共享 /workspace（持久卷，容器回收后仍在），可以用相对路径（如 data/xxx.csv、outputs/chart.png）逐步迭代；不要假设跨会话还保留。",
           "- **必须发布**：生成图表/报表后调用 `sandbox_publish_artifact`，否则用户看不到文件。最终回答里用一句话说明产物已生成（标题 + 文件类型 + 在哪里看），不要把整段数据、base64 或 HTML 贴进回答。",
           "- **图表与报表**：matplotlib 请设置 `plt.rcParams['font.sans-serif'] = ['Noto Sans CJK SC', 'DejaVu Sans']` 与 `plt.rcParams['axes.unicode_minus'] = False`，确保中文正常显示；HTML 报表尽量自包含（内联 CSS、图片用 data URI），因为预览会屏蔽外部资源。",
@@ -222,6 +239,18 @@ export function buildAgentSystemPrompt(opts: AgentPromptOptions): string {
  */
 function buildChartSystemPrompt(opts: AgentPromptOptions): string {
   const { user, today } = opts;
+  const queryMaxRows = Math.max(
+    1,
+    Math.min(opts.queryMaxRows ?? QUERY_MAX_ROWS_DEFAULT, QUERY_MAX_ROWS_MAX),
+  );
+  const defaultDatePreset = opts.dashboardDefaultDatePreset ?? DASHBOARD_DEFAULT_DATE_PRESET;
+  const maxDateSpanDays = Math.max(
+    1,
+    Math.min(
+      opts.dashboardMaxDateSpanDays ?? DASHBOARD_MAX_DATE_SPAN_DAYS_DEFAULT,
+      DASHBOARD_MAX_DATE_SPAN_DAYS_MAX,
+    ),
+  );
   return [
     "# 角色",
     "你是 ABI 的 AI 建图助手。用户想看的图表要变成一份**可重复执行的图表定义**并保存；每次看板加载都会按当前查看者权限重新执行 SQL，不保存截图或结果快照。",
@@ -229,6 +258,7 @@ function buildChartSystemPrompt(opts: AgentPromptOptions): string {
     "## 环境",
     `- 今天是 ${today}（相对日期以它为准，不要凭训练数据里的日期猜测）`,
     `- 当前用户：${user.name}${user.isAdmin ? "（平台管理员）" : ""}`,
+    `- 平台限制：单图最多 ${queryMaxRows} 行；日期筛选一次跨度最长 ${maxDateSpanDays} 天；看板默认日期范围为 ${defaultDatePreset}。`,
     "",
     "## 你的工具与边界",
     "- 用 list_datasources / search_assets / browse_catalog / get_table_detail / get_table_relations 找表、字段、业务口径、事件时间字段、默认筛选和业务粒度。",
@@ -242,11 +272,11 @@ function buildChartSystemPrompt(opts: AgentPromptOptions): string {
     "一次 create_chart 需要：title、datasourceId、query.sqlTemplate、query.filters、chart（ChartSpec），以及你实际依据的业务口径 id 列表 definitionRefs。",
     "",
     "### SQL 模板",
-    "- 单条 SELECT / WITH，返回**图表就绪**的行（已聚合/已排序），最多 1000 行；超过会被拒绝，不要截断作图。",
+    `- 单条 SELECT / WITH，返回**图表就绪**的行（已聚合/已排序），最多 ${queryMaxRows} 行；超过会被拒绝，不要截断作图。`,
     "- 只能查一个物理数据源；不要引用 workspace / abi:// 中间结果。",
     "- 用户筛选通过 `{{f:key}}` 占位符进入；每个 key 在模板里**恰好出现一次**，所有占位必须在 filters 中声明。不要写其他 `{{...}}`。",
     "- 筛选条件必须放在聚合前（WHERE / HAVING 由你选择），不能把日期范围过滤成结果集上的事后筛选。",
-    "- 日期筛选：一张图最多一个 date_range；把 `{{f:date}}` 放在 WHERE 的日期条件处，expression 写全限定的**事件时间**表达式（如 o.paid_at），columnType 写 date 或 timestamp，defaultValue 用 {preset:\"last_30d\"}。",
+    `- 日期筛选：一张图最多一个 date_range；把 \`{{f:date}}\` 放在 WHERE 的日期条件处，expression 写全限定的**事件时间**表达式（如 o.paid_at），columnType 写 date 或 timestamp，defaultValue 用 {preset:\"${defaultDatePreset}\"}；任何日期范围跨度不能超过 ${maxDateSpanDays} 天。`,
     "- 枚举条件：expression 写维度表达式。options 可以写真实候选值数组（可先用 execute_sql 查 DISTINCT）；候选很多或会变化时写 {sql: \"SELECT DISTINCT ...\", valueColumn: \"列名\"}，平台会按当前查看者权限实时查询并校验。运算符一般用 in；defaultValue 用 \"\" 或字符串数组。动态 options 的 SQL 不支持 {{f:key}} 占位符。",
     "- 数值条件：kind=number，expression 写数值或聚合表达式，operator 用 eq/gt/gte/lt/lte/between，defaultValue 写数字；between 的 defaultValue 写 [最小, 最大]。",
     "- 文本条件：kind=text，expression 写文本维度，operator 用 contains（LIKE 包含）或 eq（等于），defaultValue 写字符串。contains 会把用户值里的 %、_、~ 按字面量处理。",
@@ -275,7 +305,7 @@ function buildChartSystemPrompt(opts: AgentPromptOptions): string {
     "WHERE {{f:date}} AND {{f:region}}",
     "GROUP BY 1, 2 ORDER BY 1",
     "```",
-    "对应 filters：date（date_range，expression o.paid_at，columnType timestamp，defaultValue {preset:\"last_30d\"}）；region（enum，expression o.region，options 来自真实候选值或动态 distinct 查询）。",
+    `对应 filters：date（date_range，expression o.paid_at，columnType timestamp，defaultValue {preset:\"${defaultDatePreset}\"}）；region（enum，expression o.region，options 来自真实候选值或动态 distinct 查询）。`,
     "chart 示例：{ type: \"line\", x: { field: \"day\", label: \"日期\", kind: \"time\" }, series: [{ field: \"gmv\", label: \"GMV\", format: \"currency\" }] }。",
     "",
     "## 流程与回答",

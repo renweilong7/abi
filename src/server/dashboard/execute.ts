@@ -10,6 +10,7 @@ import type { SessionUser } from "@/server/auth";
 import { buildToolContext } from "@/server/tools/context-builder";
 import { executeSql } from "@/server/tools/execute-sql";
 import { ToolError, type ToolContext } from "@/server/tools/context";
+import { getSettings } from "@/server/settings";
 import { db } from "@/server/db";
 import { chartRuns } from "@/server/db/schema";
 import { newId, nowSeconds } from "@/lib/utils";
@@ -23,8 +24,6 @@ import type {
   FilterValue,
   TimeGrain,
 } from "@/types/dashboard";
-
-export const CHART_MAX_ROWS = 1000;
 
 export type ChartForExecution = {
   id: string;
@@ -121,6 +120,8 @@ export async function executeChart(params: {
   compiled?: CompiledChartQuery;
 }): Promise<ChartDataResponse> {
   const startedAt = Date.now();
+  const settings = await getSettings();
+  const maxRows = settings.query.maxRows;
   const compiled =
     params.compiled ??
     compileChartQuery({
@@ -128,6 +129,7 @@ export async function executeChart(params: {
       runtimeFilters: params.filters,
       timeZone: params.timeZone,
       bucket: params.bucket,
+      maxDateSpanDays: settings.dashboard.maxDateSpanDays,
     });
 
   const ctx = params.ctx ?? (await buildToolContext(params.user, { origin: "dashboard", enableAudit: false }));
@@ -137,8 +139,8 @@ export async function executeChart(params: {
       {
         datasourceId: params.chart.datasourceId,
         sql: compiled.sql,
-        maxRows: CHART_MAX_ROWS,
-        previewRows: CHART_MAX_ROWS,
+        maxRows,
+        previewRows: maxRows,
         purpose: "preview",
         label: "dashboard",
       },
@@ -208,7 +210,7 @@ export async function executeChart(params: {
 
   if (!out.isComplete) {
     const err = new ChartError(
-      `查询结果超过 ${CHART_MAX_ROWS} 行，不能截断作图。请让 Agent 调整 GROUP BY/时间粒度或缩小范围。`,
+      `查询结果超过 ${maxRows} 行，不能截断作图。请让 Agent 调整 GROUP BY/时间粒度或缩小范围。`,
       "too_many_rows",
     );
     if (params.log !== false) {
@@ -304,13 +306,15 @@ export async function runChartOptionsQuery(params: {
     ]);
   }
   const ctx = params.ctx ?? (await buildToolContext(params.user, { origin: "dashboard", enableAudit: false }));
+  const settings = await getSettings();
+  const maxRows = Math.min(500, settings.query.maxRows);
   let out;
   try {
     out = await executeSql(
       {
         datasourceId: params.datasourceId,
         sql: params.sql,
-        maxRows: 500,
+        maxRows,
         previewRows: 0,
         purpose: "preview",
         label: "dashboard-options",
@@ -358,15 +362,21 @@ export async function validateChartBuckets(params: {
   const { query } = params.chart;
   if (!query.buckets) return;
   const ctx = params.ctx ?? (await buildToolContext(params.user, { origin: "dashboard", enableAudit: false }));
+  const settings = await getSettings();
   for (const grain of ["week", "month"] as const) {
-    const compiled = compileChartQuery({ query, timeZone: "UTC", bucket: grain });
+    const compiled = compileChartQuery({
+      query,
+      timeZone: "UTC",
+      bucket: grain,
+      maxDateSpanDays: settings.dashboard.maxDateSpanDays,
+    });
     let out;
     try {
       out = await executeSql(
         {
           datasourceId: params.chart.datasourceId,
           sql: compiled.sql,
-          maxRows: CHART_MAX_ROWS,
+          maxRows: settings.query.maxRows,
           previewRows: 0,
           purpose: "preview",
           dryRun: true,

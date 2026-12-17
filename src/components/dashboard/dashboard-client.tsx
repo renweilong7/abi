@@ -16,6 +16,7 @@ import { api, useToast } from "@/components/ui/toast";
 import { cn } from "@/components/ui/cn";
 import type { DashboardPayload, DatePreset, DateRangeValue, FilterValue } from "@/types/dashboard";
 import { DATE_PRESETS } from "@/types/dashboard";
+import { DATE_PRESET_LABELS, datePresetMaxDays, inclusiveDateSpanDays } from "@/lib/query-limits";
 import { chartBuildPromptFromSeed, takeChartBuildSeed } from "@/lib/chart-build-seed";
 import { chartRepairPrompt } from "@/lib/chart-repair";
 import { DashboardGrid, buildLayoutItems, type GridLayoutItem } from "./dashboard-grid";
@@ -26,43 +27,43 @@ import { DashboardFilterBar } from "./dashboard-filter-bar";
 import { ChartPreview } from "./chart-preview";
 import { deriveDashboardFilterGroups } from "@/lib/dashboard-filter-bindings";
 
-const PRESET_LABEL: Record<DatePreset, string> = {
-  today: "今天",
-  yesterday: "昨天",
-  last_7d: "近 7 天",
-  last_30d: "近 30 天",
-  last_90d: "近 90 天",
-  this_month: "本月",
-  last_month: "上月",
-};
-
 function ymd(d: Date): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
-function last30Days(): { from: string; to: string } {
+function lastNDays(n: number): { from: string; to: string } {
   const to = new Date();
   const from = new Date();
-  from.setDate(from.getDate() - 29);
+  from.setDate(from.getDate() - Math.max(0, n - 1));
   return { from: ymd(from), to: ymd(to) };
 }
 
 function DateRangeControl({
   value,
   onChange,
+  maxSpanDays,
 }: {
   value: DateRangeValue | null;
   onChange: (v: DateRangeValue) => void;
+  maxSpanDays: number;
 }) {
   const [mode, setMode] = useState<"preset" | "custom">(value && !value.preset ? "custom" : "preset");
   const [custom, setCustom] = useState(() => {
     if (value && !value.preset && value.from && value.to) return { from: value.from, to: value.to };
-    return last30Days();
+    return lastNDays(Math.max(1, Math.min(30, maxSpanDays)));
   });
-  const invalid = Boolean(custom.from && custom.to && custom.from > custom.to);
+  const fromGreater = Boolean(custom.from && custom.to && custom.from > custom.to);
+  const tooWide = Boolean(
+    custom.from &&
+      custom.to &&
+      custom.from <= custom.to &&
+      (inclusiveDateSpanDays(custom.from, custom.to) ?? 0) > maxSpanDays,
+  );
   const updateCustom = (from: string, to: string) => {
     setCustom({ from, to });
-    if (from && to && from <= to) onChange({ from, to });
+    if (!from || !to || from > to) return;
+    const span = inclusiveDateSpanDays(from, to);
+    if (span !== null && span <= maxSpanDays) onChange({ from, to });
   };
 
   return (
@@ -75,7 +76,10 @@ function DateRangeControl({
           const next = e.target.value;
           if (next === "custom") {
             setMode("custom");
-            if (custom.from && custom.to && custom.from <= custom.to) onChange({ from: custom.from, to: custom.to });
+            if (custom.from && custom.to && custom.from <= custom.to) {
+              const span = inclusiveDateSpanDays(custom.from, custom.to);
+              if (span !== null && span <= maxSpanDays) onChange({ from: custom.from, to: custom.to });
+            }
           } else {
             setMode("preset");
             onChange({ preset: next as DatePreset });
@@ -83,8 +87,8 @@ function DateRangeControl({
         }}
       >
         {DATE_PRESETS.map((p) => (
-          <option key={p} value={p}>
-            {PRESET_LABEL[p]}
+          <option key={p} value={p} disabled={datePresetMaxDays(p) > maxSpanDays}>
+            {DATE_PRESET_LABELS[p]}
           </option>
         ))}
         <option value="custom">自定义…</option>
@@ -106,7 +110,10 @@ function DateRangeControl({
             value={custom.to}
             onChange={(e) => updateCustom(custom.from, e.target.value)}
           />
-          {invalid && <span className="text-[11px] text-red-600">开始日期不能晚于结束日期</span>}
+          {fromGreater && <span className="text-[11px] text-red-600">开始日期不能晚于结束日期</span>}
+          {tooWide && (
+            <span className="text-[11px] text-red-600">日期范围不能超过平台上限（{maxSpanDays} 天）</span>
+          )}
         </>
       )}
     </div>
@@ -120,17 +127,22 @@ export function DashboardClient({
   canCreate,
   canAsk,
   mode = "dashboard",
+  defaultDatePreset,
+  maxDateSpanDays,
 }: {
   initialPayload: DashboardPayload;
   canCreate: boolean;
   canAsk: boolean;
   /** library = 图表库独立页；不渲染看板网格 */
   mode?: "dashboard" | "library";
+  /** 管理员配置的看板默认日期范围与最大跨度 */
+  defaultDatePreset: DatePreset;
+  maxDateSpanDays: number;
 }) {
   const libraryOnly = mode === "library";
   const toast = useToast();
   const [payload, setPayload] = useState(initialPayload);
-  const [dateValue, setDateValue] = useState<DateRangeValue>({ preset: "last_30d" });
+  const [dateValue, setDateValue] = useState<DateRangeValue>({ preset: defaultDatePreset });
   const [editing, setEditing] = useState(false);
   const [libraryOpen, setLibraryOpen] = useState(false);
   const [builderOpen, setBuilderOpen] = useState(false);
@@ -381,9 +393,9 @@ export function DashboardClient({
       {hasDateFilters && (
         <div className="mb-4 flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2">
           <CalendarDays className="h-4 w-4 shrink-0 text-slate-400" />
-          <DateRangeControl value={dateValue} onChange={setDateValue} />
+          <DateRangeControl value={dateValue} onChange={setDateValue} maxSpanDays={maxDateSpanDays} />
           <span className="ml-auto text-[11px] text-slate-400">
-            {libraryOnly ? "仅影响预览的日期范围" : "对声明了时间字段的图表生效"}
+            {libraryOnly ? "仅影响预览的日期范围" : "对声明了时间字段的图表生效"} · 最长 {maxDateSpanDays} 天
           </span>
         </div>
       )}

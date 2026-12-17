@@ -34,6 +34,7 @@ import { guardSql } from "@/server/sql/guard";
 import { fixChineseIdentifiers } from "@/server/sql/fixup";
 import { buildSchemaIndex, qualifyTableRefs } from "@/server/sql/qualify";
 import { loadDefaultFilters } from "@/server/govern/default-filter";
+import { getSettings } from "@/server/settings";
 import { checkJoins, loadJoinGovernance, loadWorkspaceJoinGovernance, type JoinCheck } from "@/server/govern/join-check";
 import { logAudit } from "@/server/audit";
 import { shouldRetryExecution } from "@/server/sql/retry";
@@ -69,7 +70,7 @@ import { EXPORT_MAX_ROWS, buildExportSql, looksAggregated } from "@/server/expor
 export const executeSqlInput = z.object({
   datasourceId: z.string().describe("数据源 ID；对已有结果做二次计算时填 'workspace'"),
   sql: z.string().min(1).describe("要执行的 SELECT / WITH 查询（单条语句）"),
-  maxRows: z.number().int().min(1).max(1000).optional().describe("最大持久化及返回行数，默认 1000，上限 1000"),
+  maxRows: z.number().int().min(1).max(1000).optional().describe("最大持久化及返回行数；缺省用平台管理员配置的全局上限，硬上限 1000"),
   previewRows: z
     .number()
     .int()
@@ -202,7 +203,10 @@ export type ExecuteSqlOutput = {
 
 export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext, opts: ExecuteSqlOptions = {}): Promise<ExecuteSqlOutput> {
   const chartMode = opts.chart === true;
-  const maxRows = Math.min(input.maxRows ?? 1000, 1000);
+  /** 平台管理员配置的全局限额：问数与看板共用；schema 的 1000 仍是硬上限 */
+  const querySettings = await getSettings();
+  const allowedMaxRows = querySettings.query.maxRows;
+  const maxRows = Math.min(input.maxRows ?? allowedMaxRows, allowedMaxRows, 1000);
   /** 内联预览行数：zod 已给默认值 20；落盘失败时忽略它（那时全量返回是唯一的数据来源） */
   const previewRows = chartMode ? maxRows : Math.min(input.previewRows ?? 20, 100);
   const startedAt = Date.now();
@@ -1077,7 +1081,7 @@ export const executeSqlTool = {
     "数值列 min-max、小基数文本列 top3），这是判断结果形状、质量与取值范围的主要依据。" +
     "要看具体明细或对全部数据再计算，用 datasourceId='workspace' + `FROM abi://<runId>` 再查一次" +
     "（结果已持久化，数据不用搬进上下文；要看前 N 条请在 SQL 里写 ORDER BY）。" +
-    "**本工具单次最多返回 1000 行**（maxRows 上限 1000，这是给模型看的窗口，不是数据上限）。" +
+    "**本工具单次最多返回平台管理员配置的全局行数上限（硬上限 1000 行）**（这是给模型看的窗口，不是数据上限）。" +
     "用户要「导出 / 下载 / 全部明细 / 完整数据」时，**不要自己分批拉取、不要缩成单日或抽样示例**：" +
     "把 SQL 写成明细口径（不要 GROUP BY 聚合、时间范围按用户说的写全），传 purpose='export' 执行一次，" +
     "再调 export_data(runId) 就能把这条查询的全量（几十万行也可以）导出成文件交给用户。" +

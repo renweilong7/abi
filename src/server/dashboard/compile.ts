@@ -6,6 +6,7 @@
  */
 import type { ChartQuery, DateRangeValue, FilterDef, FilterValue, DatePreset, TimeGrain } from "@/types/dashboard";
 import { literalSql } from "@/server/govern/predicate";
+import { calendarDaysBetween } from "@/lib/query-limits";
 import { dateRangeValueSchema } from "./spec";
 import { ChartError } from "./errors";
 
@@ -307,6 +308,8 @@ export function compileChartQuery(params: {
   runtimeFilters?: Record<string, FilterValue>;
   timeZone?: string | null;
   bucket?: TimeGrain;
+  /** 管理员配置的看板日期筛选最大跨度（天）；未传则不做上限校验 */
+  maxDateSpanDays?: number;
 }): CompiledChartQuery {
   const { query } = params;
   const counts = validateFilterPlaceholders(query);
@@ -328,6 +331,16 @@ export function compileChartQuery(params: {
     const hasRuntime = runtime[filter.key] !== undefined;
     const raw = hasRuntime ? runtime[filter.key] : filter.defaultValue;
     const rendered = renderFilter(filter, raw, timeZone);
+    if (rendered.resolvedDate && params.maxDateSpanDays !== undefined) {
+      const span = calendarDaysBetween(rendered.resolvedDate.start, rendered.resolvedDate.end);
+      if (span !== null && span > params.maxDateSpanDays) {
+        throw new ChartError(
+          `筛选「${filter.label || filter.key}」的日期范围超过平台上限 ${params.maxDateSpanDays} 天`,
+          "invalid_filter",
+          ["缩短日期范围后再执行"],
+        );
+      }
+    }
     predicates.set(filter.key, rendered.predicate);
     applied[filter.key] = rendered.applied;
     if (rendered.resolvedDate) resolvedDates[filter.key] = rendered.resolvedDate;
