@@ -102,7 +102,10 @@ services:
       SANDBOX_MAX_UPLOAD_BYTES: ${ABI_SANDBOX_MAX_INPUT_BYTES:-134217728}
       SANDBOX_MAX_DOWNLOAD_BYTES: ${ABI_ARTIFACT_MAX_BYTES:-26214400}
       SANDBOX_MAX_SESSIONS: ${ABI_SANDBOX_MAX_SESSIONS:-8}
-      SANDBOX_MAX_SESSION_LIFETIME_SECONDS: ${ABI_SANDBOX_MAX_SESSION_LIFETIME_SECONDS:-7200}
+      SANDBOX_MAX_SESSION_LIFETIME_SECONDS: ${SANDBOX_MAX_SESSION_LIFETIME_SECONDS:-7200}
+      # child 容器接入 internal 网络，供沙箱内 Pi worker 调 app 的内部 MCP / LLM 代理
+      # （只接 app + sandbox，不接默认网络 / 外网；网络名随 compose 项目名变化）
+      SANDBOX_AGENT_NETWORK: ${SANDBOX_AGENT_NETWORK:-abi_sandboxnet}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     networks:

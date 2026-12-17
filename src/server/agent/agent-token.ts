@@ -17,7 +17,8 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { secret } from "@/server/crypto";
 
 export const AGENT_TOKEN_PREFIX = "abi_agent_";
-const DEFAULT_TTL_SECONDS = 2 * 60 * 60;
+// 略长于沙箱容器最长寿命（2h），保证常驻 worker 在同一容器生命周期内 token 不会先过期
+const DEFAULT_TTL_SECONDS = 3 * 60 * 60;
 
 export type AgentMode = "ask" | "govern";
 

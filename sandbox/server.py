@@ -53,8 +53,10 @@ from typing import Any
 
 import docker
 from docker.errors import APIError, DockerException, ImageNotFound, NotFound
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, Response
+
+from agent_worker import AgentWorker, AgentWorkerError
 
 # ------------------------------------------------------------------ 配置
 
@@ -78,6 +80,11 @@ PIDS_LIMIT = int(os.environ.get("SANDBOX_PIDS_LIMIT", "128"))
 MAX_SESSIONS = int(os.environ.get("SANDBOX_MAX_SESSIONS", "8"))
 SANDBOX_UID = int(os.environ.get("SANDBOX_UID", "1000"))
 SANDBOX_GID = int(os.environ.get("SANDBOX_GID", "1000"))
+# 沙箱内 Pi worker 需要调用 app 的内部 MCP / LLM 代理。只接入内部网络，
+# 不接默认 bridge / 外网；未配置时保持 network_mode=none（旧行为）。
+AGENT_NETWORK = os.environ.get("SANDBOX_AGENT_NETWORK", "").strip()
+AGENT_DIR = ".abi/pi"
+MAX_AGENT_CONFIG_BYTES = 2 * 1024 * 1024
 
 LABEL_OWNER = "abi.sandbox"
 LABEL_SESSION = "abi.sandbox.id"
@@ -100,6 +107,8 @@ class SandboxSession:
     created_at: float
     last_used: float
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # Pi RPC 常驻 worker（仅 Agent 会话使用；Python-only 会话保持 None）
+    agent: Any = None
 
     def touch(self) -> None:
         self.last_used = time.time()
@@ -212,6 +221,12 @@ class SandboxManager:
 
     def create_container(self, workspace_key: str, volume_name: str) -> tuple[str, str]:
         sid = "sbx_" + secrets.token_urlsafe(12)
+        network_kwargs: dict[str, Any]
+        if AGENT_NETWORK:
+            # 仅接入 internal 网络（app + sandbox 服务）；没有默认网关 / 外网
+            network_kwargs = {"network": AGENT_NETWORK}
+        else:
+            network_kwargs = {"network_mode": "none"}
         container = self.client.containers.run(
             self.image,
             command=["sleep", "infinity"],
@@ -219,7 +234,6 @@ class SandboxManager:
             name=f"abi-{sid}",
             user=f"{SANDBOX_UID}:{SANDBOX_GID}",
             working_dir=WORKSPACE,
-            network_mode="none",
             read_only=True,
             volumes={volume_name: {"bind": WORKSPACE, "mode": "rw"}},
             tmpfs={"/tmp": f"rw,size={TMP_SIZE},mode=1777"},
@@ -246,6 +260,7 @@ class SandboxManager:
                 "LC_ALL": "C.UTF-8",
             },
             auto_remove=False,
+            **network_kwargs,
         )
         return sid, container.id
 
@@ -296,11 +311,17 @@ class SandboxManager:
         return session
 
     def remove_container(self, sid: str) -> None:
-        """销毁容器但保留工作区卷。"""
+        """销毁容器但保留工作区卷；Pi worker 随容器一起结束。"""
         with self._lock:
             session = self.sessions.get(sid)
             if not session:
                 return
+            if session.agent is not None:
+                try:
+                    session.agent.close()
+                except Exception:
+                    pass
+                session.agent = None
             try:
                 self.client.containers.get(session.container_id).remove(force=True)
             except NotFound:
@@ -341,6 +362,9 @@ class SandboxManager:
             for sid, session in list(self.sessions.items()):
                 if session.lock.locked():
                     continue
+                # 正在与 app 保持 RPC 连接的 worker 不回收；空闲 / 断连后再按 TTL 回收
+                if session.agent is not None and session.agent.alive and session.agent.ws_active:
+                    continue
                 idle = now - session.last_used
                 age = now - session.created_at
                 if idle > SESSION_TTL_SECONDS or age > MAX_SESSION_LIFETIME_SECONDS:
@@ -350,6 +374,58 @@ class SandboxManager:
                     except Exception:
                         pass
         return removed
+
+    # ---- Pi RPC worker ----
+
+    @staticmethod
+    def _agent_env(extra: dict[str, str]) -> dict[str, str]:
+        env = {
+            "PATH": "/usr/local/bin:/usr/bin:/bin",
+            "HOME": "/tmp",
+            "TMPDIR": "/tmp",
+            "MPLCONFIGDIR": "/tmp/mpl",
+            "MPLBACKEND": "Agg",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONUNBUFFERED": "1",
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+        }
+        env.update(extra)
+        return env
+
+    def start_agent(
+        self,
+        session: SandboxSession,
+        command: list[str],
+        env: dict[str, str],
+        fingerprint: str | None,
+    ) -> tuple[AgentWorker, bool]:
+        """启动/复用会话的 Pi RPC worker；返回 (worker, 是否新启动)。"""
+        existing = session.agent
+        if (
+            existing is not None
+            and existing.alive
+            and (fingerprint is None or existing.fingerprint == fingerprint)
+        ):
+            return existing, False
+        if existing is not None:
+            try:
+                existing.close()
+            except Exception:
+                pass
+            session.agent = None
+        worker = AgentWorker(
+            api=self.client.api,
+            container_id=session.container_id,
+            command=command,
+            environment=self._agent_env(env),
+            user=f"{SANDBOX_UID}:{SANDBOX_GID}",
+            workdir=WORKSPACE,
+            fingerprint=fingerprint,
+        )
+        worker.start()
+        session.agent = worker
+        return worker, True
 
     # ---- 文件 ----
 
@@ -451,6 +527,14 @@ class SandboxManager:
 
     def put_bytes(self, session: SandboxSession, rel_path: str, data: bytes) -> None:
         self._write_remote_file(session, rel_path, [data])
+
+    def put_agent_config(self, session: SandboxSession, rel_path: str, content: str) -> None:
+        """写入 Pi agent-dir 的配置（SYSTEM.md / mcp.json / models.json 等）。
+
+        配置在 `.abi/pi` 下；文件 API 刻意屏蔽 `.abi`，避免这些内部控制文件被列表 / 发布。
+        只有持有 sandbox token 的 app 能通过这个专用 endpoint 写。
+        """
+        self.put_bytes(session, f"{AGENT_DIR}/{rel_path}", content.encode("utf-8"))
 
     def list_files(self, session: SandboxSession) -> list[dict[str, Any]]:
         script = (
@@ -642,13 +726,18 @@ class SandboxManager:
 # ------------------------------------------------------------------ 全局管理器 / 生命周期
 
 
+def _token_ok(authorization: str | None) -> bool:
+    if not TOKEN or not authorization or not authorization.startswith("Bearer "):
+        return False
+    return hmac.compare_digest(authorization[len("Bearer ") :].strip(), TOKEN)
+
+
 def _require_token(authorization: str | None = Header(default=None)) -> None:
     if not TOKEN:
         raise HTTPException(status_code=503, detail="SANDBOX_TOKEN 未配置")
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="缺少 Bearer token")
-    supplied = authorization[len("Bearer ") :].strip()
-    if not hmac.compare_digest(supplied, TOKEN):
+    if not _token_ok(authorization):
         raise HTTPException(status_code=401, detail="token 不正确")
 
 
@@ -660,6 +749,15 @@ def safe_rel_path(raw: str) -> str:
         raise HTTPException(status_code=400, detail="路径不合法")
     if p == ".abi" or p.startswith(".abi/"):
         raise HTTPException(status_code=400, detail="不能访问内部路径")
+    return p
+
+
+def safe_agent_config_path(raw: str) -> str:
+    if not raw or "\x00" in raw or "\\" in raw:
+        raise HTTPException(status_code=400, detail="配置路径不合法")
+    p = posixpath.normpath(raw.strip())
+    if p in ("", ".", "..") or p.startswith("/") or p.startswith("../"):
+        raise HTTPException(status_code=400, detail="配置路径不合法")
     return p
 
 
@@ -874,3 +972,194 @@ async def delete_session(sid: str):
     # 销毁容器必须立刻发生（force remove 会中断容器里的进程）。
     await asyncio.to_thread(_manager().remove_container, sid)
     return {"status": "ok"}
+
+
+# ------------------------------------------------------------------ Pi RPC worker
+
+
+def _validate_agent_start(body: dict[str, Any]) -> tuple[list[str], dict[str, str], str | None]:
+    command = body.get("command")
+    if (
+        not isinstance(command, list)
+        or not command
+        or len(command) > 64
+        or any(not isinstance(v, str) or not v or len(v) > 8192 or "\x00" in v for v in command)
+    ):
+        raise HTTPException(status_code=400, detail="command 必须是非空字符串数组")
+    # 只允许启动 Pi CLI；解析参数由 app 构造，服务不拼 shell
+    if command[0] not in ("pi", "/usr/local/bin/pi"):
+        raise HTTPException(status_code=400, detail="只允许启动 pi CLI")
+    if "--mode" not in command or "rpc" not in command:
+        raise HTTPException(status_code=400, detail="Pi worker 必须以 --mode rpc 启动")
+
+    env_raw = body.get("env") or {}
+    if not isinstance(env_raw, dict) or len(env_raw) > 60:
+        raise HTTPException(status_code=400, detail="env 不合法")
+    env: dict[str, str] = {}
+    for k, v in env_raw.items():
+        if not isinstance(k, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+            raise HTTPException(status_code=400, detail="env 变量名不合法")
+        if not isinstance(v, str) or len(v) > 16384:
+            raise HTTPException(status_code=400, detail="env 变量值不合法")
+        env[k] = v
+
+    fingerprint = body.get("fingerprint")
+    if fingerprint is not None:
+        if not isinstance(fingerprint, str) or len(fingerprint) > 500:
+            raise HTTPException(status_code=400, detail="fingerprint 不合法")
+    return command, env, fingerprint
+
+
+@app.post("/v1/sessions/{sid}/agent/start", dependencies=[Depends(_require_token)])
+async def start_agent(sid: str, body: dict[str, Any]):
+    command, env, fingerprint = _validate_agent_start(body)
+    session = await _get_session(sid)
+    async with session.lock:
+        session.touch()
+        try:
+            worker, started = await asyncio.to_thread(
+                _manager().start_agent, session, command, env, fingerprint
+            )
+        except AgentWorkerError as e:
+            raise HTTPException(status_code=502, detail=str(e)[:500])
+        except (NotFound, DockerException) as e:
+            raise HTTPException(status_code=502, detail=f"启动 Pi worker 失败：{str(e)[:300]}")
+    return {
+        "status": "started" if started else "running",
+        "execId": worker.exec_id,
+        "fingerprint": worker.fingerprint,
+    }
+
+
+@app.put("/v1/sessions/{sid}/agent/config", dependencies=[Depends(_require_token)])
+async def put_agent_config(sid: str, body: dict[str, Any]):
+    files = body.get("files")
+    if not isinstance(files, dict) or not files:
+        raise HTTPException(status_code=400, detail="files 不能为空")
+    if len(files) > 40:
+        raise HTTPException(status_code=400, detail="配置文件过多")
+    normalized: dict[str, str] = {}
+    total = 0
+    for rel, content in files.items():
+        if not isinstance(rel, str) or not isinstance(content, str):
+            raise HTTPException(status_code=400, detail="files 必须是 路径 → 文本")
+        clean = safe_agent_config_path(rel)
+        total += len(content.encode("utf-8"))
+        if total > MAX_AGENT_CONFIG_BYTES:
+            raise HTTPException(status_code=413, detail="agent 配置过大")
+        normalized[clean] = content
+    session = await _get_session(sid)
+    async with session.lock:
+        session.touch()
+        try:
+            for rel, content in normalized.items():
+                await asyncio.to_thread(_manager().put_agent_config, session, rel, content)
+        except (NotFound, DockerException) as e:
+            raise HTTPException(status_code=502, detail=f"写入 agent 配置失败：{str(e)[:300]}")
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"写入 agent 配置失败：{str(e)[:300]}")
+    return {"status": "ok", "files": sorted(normalized)}
+
+
+@app.delete("/v1/sessions/{sid}/agent", dependencies=[Depends(_require_token)])
+async def stop_agent(sid: str):
+    session = await _get_session(sid)
+    async with session.lock:
+        worker = session.agent
+        if worker is not None:
+            await asyncio.to_thread(worker.close)
+            session.agent = None
+        session.touch()
+    return {"status": "ok"}
+
+
+@app.websocket("/v1/sessions/{sid}/agent/rpc")
+async def agent_rpc(websocket: WebSocket, sid: str):
+    """把 app 的 WebSocket 与容器内 Pi RPC stdin/stdout 连通。
+
+    app 连接前需先调用 /agent/start。WS 断开不结束 Pi 进程；worker 常驻，下一次
+    连接可继续（同一会话、同一 session-id）。Pi 进程退出时 WS 会收到
+    `abi_worker_exit` 后关闭。
+    """
+    if not TOKEN:
+        await websocket.close(code=1013)
+        return
+    if not _token_ok(websocket.headers.get("authorization")):
+        await websocket.close(code=1008)
+        return
+
+    try:
+        session = _manager().get_session(sid)
+    except KeyError:
+        await websocket.close(code=4404)
+        return
+
+    worker = session.agent
+    if worker is None or not worker.alive:
+        await websocket.accept()
+        await websocket.send_text(json.dumps({"type": "abi_worker_error", "message": "Pi worker 尚未启动或已退出"}))
+        await websocket.close(code=1011)
+        return
+    if not worker.try_attach_ws():
+        await websocket.close(code=1008)
+        return
+
+    await websocket.accept()
+    session.touch()
+
+    async def pump_out() -> None:
+        while True:
+            for line in await asyncio.to_thread(worker.drain):
+                await websocket.send_text(line)
+            if worker.closed:
+                await websocket.send_text(
+                    json.dumps(
+                        {
+                            "type": "abi_worker_exit",
+                            "code": worker.exit_code,
+                            "stderr": worker.stderr_tail(),
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                return
+            await asyncio.to_thread(worker.wait_for, 0.2)
+
+    async def pump_in() -> None:
+        while True:
+            try:
+                text = await websocket.receive_text()
+            except WebSocketDisconnect:
+                return
+            if len(text) > 8 * 1024 * 1024:
+                await websocket.send_text(
+                    json.dumps({"type": "abi_worker_error", "message": "单条 RPC 命令超过 8MB，已拒绝"})
+                )
+                return
+            try:
+                await asyncio.to_thread(worker.send_line, text)
+            except AgentWorkerError as e:
+                await websocket.send_text(json.dumps({"type": "abi_worker_error", "message": str(e)}))
+                return
+
+    out_task = asyncio.create_task(pump_out())
+    in_task = asyncio.create_task(pump_in())
+    try:
+        done, pending = await asyncio.wait({out_task, in_task}, return_when=asyncio.FIRST_COMPLETED)
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        for task in done:
+            try:
+                task.result()
+            except (WebSocketDisconnect, RuntimeError):
+                pass
+    finally:
+        worker.detach_ws()
+        for task in (out_task, in_task):
+            if not task.done():
+                task.cancel()
+        try:
+            await websocket.close()
+        except Exception:
+            pass
