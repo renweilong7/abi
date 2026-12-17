@@ -5,6 +5,7 @@ import { Filter, Pencil, PinOff, RefreshCw, GripVertical, Sparkles } from "lucid
 import { cn } from "@/components/ui/cn";
 import { MultiSelect } from "@/components/ui/select";
 import { ChartView } from "./chart-view";
+import { ChartDetails } from "./chart-details";
 import { enqueueChartRequest } from "@/lib/chart-queue";
 import type {
   ChartDataResponse,
@@ -70,6 +71,7 @@ export function ChartCard({
   const rootRef = useRef<HTMLDivElement>(null);
   const [inView, setInView] = useState(false);
   const [filterOpen, setFilterOpen] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useState(false);
   const [enumValues, setEnumValues] = useState<Record<string, string[]>>(() => defaultsOf(chart));
 
   const enumFilters = useMemo(
@@ -277,11 +279,23 @@ export function ChartCard({
       </div>
 
       <div className="flex h-7 shrink-0 items-center justify-between border-t border-slate-100 px-3 text-[10.5px] text-slate-400">
-        <span title={data?.meta.cached ? "60 秒内复用上次结果；点刷新可立即重查" : undefined}>
-          {loading && data ? "更新中…" : data?.meta.cached ? "缓存结果" : "数据按当前权限实时查询"}
-        </span>
+        <div className="flex min-w-0 items-center gap-2">
+          <span title={data?.meta.cached ? "60 秒内复用上次结果；点刷新可立即重查" : undefined}>
+            {loading && data ? "更新中…" : data?.meta.cached ? "缓存结果" : "数据按当前权限实时查询"}
+          </span>
+          <button
+            type="button"
+            onClick={() => setDetailsOpen(true)}
+            className="no-drag text-brand-700 hover:underline"
+            title="查看口径、SQL 与图表编码"
+          >
+            SQL/口径
+          </button>
+        </div>
         {data && <span title={data.meta.executedAt ? new Date(data.meta.executedAt * 1000).toLocaleString("zh-CN") : ""}>{timeText(data.meta.executedAt)}</span>}
       </div>
+
+      {detailsOpen && <ChartDetails chart={chart} data={data} onClose={() => setDetailsOpen(false)} />}
     </div>
   );
 }

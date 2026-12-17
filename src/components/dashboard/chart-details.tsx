@@ -1,0 +1,176 @@
+"use client";
+
+import { createPortal } from "react-dom";
+import { X } from "lucide-react";
+import type { ChartDataResponse, DashboardChart } from "@/types/dashboard";
+
+function timeText(ts?: number): string {
+  if (!ts) return "—";
+  return new Date(ts * 1000).toLocaleString("zh-CN");
+}
+
+function defaultText(v: unknown): string {
+  if (v == null || v === "") return "全部";
+  if (Array.isArray(v)) return v.length ? v.join("、") : "全部";
+  if (typeof v === "object") {
+    const o = v as { preset?: string; from?: string; to?: string };
+    if (o.preset) return o.preset;
+    if (o.from && o.to) return `${o.from} ~ ${o.to}`;
+  }
+  return String(v);
+}
+
+export function ChartDetails({
+  chart,
+  data,
+  onClose,
+}: {
+  chart: DashboardChart;
+  data: ChartDataResponse | null;
+  onClose: () => void;
+}) {
+  const checks = new Map((data?.meta.definitionChecks ?? []).map((c) => [c.definitionId, c]));
+  // 卡片在 react-grid-layout 的 transform 容器里；fixed 会相对该容器定位，必须 portal 到 body
+  if (typeof document === "undefined") return null;
+  return createPortal(
+    <div className="fixed inset-0 z-[45]">
+      <div className="absolute inset-0 bg-slate-900/25" onClick={onClose} aria-hidden />
+      <aside
+        className="absolute inset-y-0 right-0 flex w-full max-w-[520px] flex-col border-l border-slate-200 bg-white shadow-2xl"
+        role="dialog"
+        aria-modal="true"
+        aria-label="图表口径与明细"
+      >
+        <header className="flex h-14 shrink-0 items-center gap-2 border-b border-slate-200 px-4">
+          <div className="min-w-0 flex-1">
+            <h2 className="truncate text-[14px] font-semibold text-slate-900">{chart.title}</h2>
+            <p className="text-[11px] text-slate-500">口径、SQL 与图表编码</p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="关闭"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-md text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </header>
+
+        <div className="min-h-0 flex-1 space-y-5 overflow-y-auto p-4 text-[12px]">
+          <section className="space-y-1 text-slate-600">
+            {chart.description && <p className="text-[12.5px] leading-relaxed text-slate-700">{chart.description}</p>}
+            <p>
+              数据源：{chart.datasourceName || chart.datasourceId} · 版本 v{chart.version}
+              {chart.meta.source ? ` · 来源 ${chart.meta.source}` : ""}
+            </p>
+            <p>更新时间：{timeText(chart.updatedAt)}</p>
+            {chart.meta.prompt && <p className="text-slate-500">建图描述：{chart.meta.prompt}</p>}
+          </section>
+
+          {chart.meta.assumptions?.length ? (
+            <section>
+              <h3 className="mb-1.5 text-[12px] font-semibold text-slate-800">口径假设</h3>
+              <ul className="list-disc space-y-1 pl-5 leading-relaxed text-slate-600">
+                {chart.meta.assumptions.map((a, i) => (
+                  <li key={i}>{a}</li>
+                ))}
+              </ul>
+            </section>
+          ) : null}
+
+          <section>
+            <h3 className="mb-1.5 text-[12px] font-semibold text-slate-800">依据的业务口径</h3>
+            {!chart.meta.definitionRefs?.length ? (
+              <p className="text-slate-400">未引用业务口径（探索性图表）。</p>
+            ) : (
+              <ul className="space-y-1.5">
+                {chart.meta.definitionRefs.map((r) => {
+                  const current = checks.get(r.definitionId);
+                  return (
+                    <li key={r.definitionId} className="rounded-lg border border-slate-200 px-2.5 py-2">
+                      <p className="font-medium text-slate-800">
+                        {r.name}
+                        <span className="ml-1.5 text-[11px] font-normal text-slate-400">建图版本 {r.version || "未标注"}</span>
+                      </p>
+                      {current && current.status !== "ok" && (
+                        <p className="mt-1 text-[11.5px] text-amber-700">当前状态：{current.status} · {current.message}</p>
+                      )}
+                      {r.snapshot?.definition && (
+                        <p className="mt-1 line-clamp-3 whitespace-pre-wrap text-[11.5px] leading-relaxed text-slate-500">
+                          {r.snapshot.definition}
+                        </p>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </section>
+
+          <section>
+            <h3 className="mb-1.5 text-[12px] font-semibold text-slate-800">筛选器</h3>
+            {chart.query.filters.length === 0 ? (
+              <p className="text-slate-400">没有声明筛选器。</p>
+            ) : (
+              <ul className="space-y-1.5">
+                {chart.query.filters.map((f) => (
+                  <li key={f.key} className="rounded-md bg-slate-50 px-2.5 py-1.5">
+                    <p className="text-slate-700">
+                      {f.label} <span className="text-[11px] text-slate-400">({f.kind}{f.active === false ? " · 已隐藏" : ""})</span>
+                    </p>
+                    <p className="mt-0.5 font-mono text-[11px] text-slate-500">{f.expression}</p>
+                    <p className="mt-0.5 text-[11px] text-slate-400">默认值：{defaultText(f.defaultValue)}</p>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+
+          <section>
+            <h3 className="mb-1.5 text-[12px] font-semibold text-slate-800">SQL 模板</h3>
+            <pre className="overflow-x-auto whitespace-pre-wrap break-words rounded-lg bg-slate-950 p-3 font-mono text-[11px] leading-relaxed text-slate-100">
+              {chart.query.sqlTemplate}
+            </pre>
+            <p className="mt-1.5 text-[11px] leading-relaxed text-slate-400">
+              {"{{f:key}}"} 是筛选占位符；每次加载由服务端按当前查看者权限替换并重新执行。SQL 由 Agent 维护，手动编辑只改图表编码与筛选器配置。
+            </p>
+          </section>
+
+          <section>
+            <h3 className="mb-1.5 text-[12px] font-semibold text-slate-800">图表编码</h3>
+            <p className="text-slate-600">
+              类型：{chart.chart.type}
+              {chart.chart.x ? ` · X 轴：${chart.chart.x.field}` : ""}
+            </p>
+            {chart.chart.series.length > 0 && (
+              <p className="mt-1 text-slate-600">
+                系列：{chart.chart.series.map((s) => `${s.field}${s.label ? `（${s.label}）` : ""}`).join("、")}
+              </p>
+            )}
+            {chart.chart.columns?.length ? (
+              <p className="mt-1 text-slate-600">表格列：{chart.chart.columns.map((c) => c.field).join("、")}</p>
+            ) : null}
+          </section>
+
+          {data && (
+            <section className="rounded-lg border border-slate-200 p-2.5">
+              <h3 className="mb-1.5 text-[12px] font-semibold text-slate-800">最近一次查询</h3>
+              <p className="text-slate-500">
+                数据时间：{timeText(data.meta.executedAt)} · {data.meta.rowCount} 行 · {data.meta.durationMs}ms
+                {data.meta.cached ? " · 缓存命中" : ""}
+              </p>
+              {data.warnings.length > 0 && (
+                <ul className="mt-1.5 list-disc space-y-1 pl-5 text-[11.5px] text-amber-700">
+                  {data.warnings.map((w, i) => (
+                    <li key={i}>{w}</li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          )}
+        </div>
+      </aside>
+    </div>,
+    document.body,
+  );
+}
