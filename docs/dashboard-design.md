@@ -3,6 +3,8 @@
 > 状态：方案稿，待确认
 > 范围：总览页改造、图表定义、筛选、Agent 建图。不含团队共享 / 订阅 / 告警。
 > 相关实现：`src/server/tools/execute-sql.ts`（唯一 SQL 网关）、`src/server/agent/run-stream.ts`（模式与工具集）、`src/app/(console)/page.tsx`（现总览）。
+>
+> 已定（2026-12-17）：口径更新采用「锁定建图时的口径版本」，不自动跟随；口径变了只标 stale，用户确认后再重建（§2.5）。
 
 ---
 
@@ -10,9 +12,10 @@
 
 **图表不是一张图，而是一份可重复执行的契约。**
 
-用户和 Agent 只负责产出「图表定义」：一条带受控筛选占位的 SQL、筛选器声明、图表编码。
+用户和 Agent 只负责产出「图表定义」：一条带受控筛选占位的 SQL、筛选器声明、图表编码，
+外加建图当时所依据的业务口径版本（§2.5）。
 每次打开看板，平台拿这份定义 + 当前筛选值 + **当前查看者的权限** 重新执行，
-再由前端用 Recharts 渲染。 Agent 只写定义，不拥有执行特权；不保存截图，也不保存结果。
+再由前端用 Recharts 渲染。Agent 只写定义，不拥有执行特权；不保存截图，也不保存结果。
 
 这样日期/条件筛选、数据新鲜度、行级权限、列级脱敏、默认筛选这五件事才能同时成立。
 
@@ -68,7 +71,8 @@ type ChartDefinition = {
     source: "agent" | "chat" | "manual";
     prompt?: string;
     conversationId?: string;
-    usedDefinitions?: string[];   // business_definitions.id
+    /** 建图时用到的业务口径，连同当时的版本与内容指纹一起锁定（§2.5）；可为空数组 */
+    definitionRefs: DefinitionRef[];
     assumptions?: string[];       // 例如「金额取已支付订单的实付金额」
   };
 };
@@ -179,8 +183,52 @@ type ChartSpec = {
 - `draft`：Agent 正在校验/用户还没确认（只在构建器里可见）。
 - `active`：校验通过，可固定。
 - `invalid`：上次执行失败/被权限拦截/表或字段已变化。卡上给出原因和「让 AI 修复」，**不自动删除**。
+- `stale`：查询仍能执行，但建图时引用的业务口径已变化/停用（§2.5）。数据继续按旧语义计算并展示，同时给出明确提示。
+  `stale` 与 `invalid` 独立；查询本身失败时是 `invalid`。
 - 0 行 ≠ 错误：显示「当前条件下无数据」，并提示放宽时间范围。
 - 超过点数上限 ≠ 可以截断画：可能造成误导。**不画截断数据**，返回明确错误（见 §4.3）。
+
+### 2.5 口径版本锁定（已定）
+
+业务口径是自然语言定义，平台不解析、不执行。因此图表在创建时把 Agent 实际用到的口径按**当时的内容**锁定：
+
+```ts
+type DefinitionRef = {
+  definitionId: string;
+  key: string;
+  name: string;
+  /** 建图当时的规则版本（人工维护的文本，可能是空串） */
+  version: string;
+  /** 语义内容指纹：定义文本 + version + effectiveFrom + 输入绑定 */
+  semanticHash: string;
+  statusAtBuild: "draft" | "certified" | "deprecated";
+  enabledAtBuild: boolean;
+  /** 快照，用于口径变化时展示 old / new 差异 */
+  snapshot: {
+    definition: string;
+    effectiveFrom: number;
+    inputs: { alias: string; fieldId: string }[];
+  };
+};
+```
+
+- 指纹只包含影响语义的字段：定义文本、规则版本、生效时间、输入绑定。
+  名称、别名、标签/关键词、owner 等展示或召回字段变化不算口径变更。
+- **输入绑定必须进指纹**：绑定换了字段，即使定义文本没改，语义也变了。
+  名称变了不算；`status` / `enabled` 作为可用性单独检查（认证→废弃、停用都要提示）。
+- **口径变化不自动改图**。存下的 SQL 继续按旧语义执行 —— 注意这是每次按旧逻辑重新查当前数据，
+  不是冻结旧结果。卡片上明确提示：「当前按 2026-Q3 口径计算；最新口径为 2026-Q4（已变更）」。
+- 加载时把当前口径重新算出的指纹/状态与快照比对，给每张图返回：
+  `ok | changed | binding_changed | disabled | deprecated | deleted`。
+  数据照常显示，只做标注；涉及多个口径时全部列出，卡片摘要取最严重的一级。
+- 用户点「更新图表」→ chart 模式拿到旧定义 + 当前口径及差异，生成新版本、真实执行校验、
+  展示预览/差异；**用户确认后才切换**。旧版本保留，可回滚。
+- 图表可以显式不引用任何业务口径（探索性图）；此时 UI 要显示「未引用业务口径」，
+  不能假装有治理背书。
+- 口径引用由 Agent 在 `create_chart` / `update_chart` 里显式声明，服务端校验 id 存在并保存快照。
+  **局限**：Agent 漏报就检测不到变更；这是「SQL 模板 + 声明式引用」的固有代价，
+  彻底解决需要把口径做成可执行语义层。
+- 构建期校验、口径比对、`stale` 计算都不改 SQL、不写回业务口径，也不触发自动重建。
 
 ---
 
@@ -243,8 +291,8 @@ Agent 修正，直到通过；保存版本；按意图固定（pin）
 | 工具 | 语义 |
 | --- | --- |
 | `list_charts` / `get_chart` | 找已有图、读完整定义（用于修改） |
-| `create_chart` | 提交完整定义；服务端校验、执行、保存版本；可选 pin |
-| `update_chart` | 整份替换（SQL/筛选/图表/标题）；写新版本；同样先校验 |
+| `create_chart` | 提交完整定义 + 口径引用（`definitionRefs`）；服务端快照口径、校验、执行、保存版本；可选 pin |
+| `update_chart` | 整份替换（SQL/筛选/图表/标题/口径引用）；写新版本；同样先校验 |
 | `pin_chart` | 固定/取消固定到个人看板 |
 | `delete_chart` | 删除（必须用户明确要求；保留版本供审计/恢复） |
 
@@ -273,7 +321,8 @@ Agent 修正，直到通过；保存版本；按意图固定（pin）
 
 保存时必须记录（看板/详情里展示）：
 
-- 用到的业务口径 id、表、字段、事件时间字段；
+- 用到的业务口径 id **+ 版本 + 语义指纹 + 快照**（§2.5）；未引用时明确记为空数组；
+- 用到的表、字段、事件时间字段；
 - Agent 的假设与默认值；
 - prompt 与模型信息（"由 AI 创建"要有出处）。
 
@@ -297,6 +346,9 @@ SQL 里可能带着当时的权限改写结果。因此**不能直接把已执�
 - 修改由 Agent 生成完整新版本，旧版本保留；UI 提供「撤回上一版」。
 - 运行时失败（表删除/字段停用/权限变化）→ 卡片置 `invalid`。
   「让 AI 修复」把旧定义 + 最近错误 + 新资产上下文交给 Agent，产出新版本。
+- 所引用的业务口径变化/停用 → 卡片置 `stale`（§2.5），**不自动重建**。
+  「更新图表」把旧定义 + 当前口径（含 old/new 差异）交给 Agent；生成新版本、校验、预览，
+  用户确认后切换。旧版本与旧口径快照继续可用于对照/回滚。
 - 数据库扫描发现表 missing、字段停用时，可以用血缘定位受影响卡片并标记，而不是等用户点开才发现。
   （可先做懒校验，再做主动标记。）
 
@@ -373,17 +425,21 @@ SQL 里可能带着当时的权限改写结果。因此**不能直接把已执�
 ```
 
 - 卡片独立加载：骨架 → 图 / 空态 / 错误 / 无权限；卡上有刷新和更多菜单（让 AI 修改、筛选、固定/取消、复制、删除）。
+- `stale` 卡片在图上持续显示口径提示条（当前口径 vs 最新口径）与「更新图表」；
+  提示的是**语义版本**，不是「数据过期」——两者不能混为一谈。
 - 日期筛选放看板顶栏，对声明了日期筛选的卡生效（顶部统一选，卡片内显示各卡的时间字段）。
   条件筛选先放卡片自己的筛选条（P1 再支持提升为看板级，显式绑定到具体卡片，不做"同名就自动生效"）。
 - 编辑态：调整尺寸（1/3、2/3、整行）、拖拽/上下移动、隐藏；只有一个看板时也不做多标签页。
-- 每张卡必须能打开「口径与明细」抽屉：定义、筛选器、SQL、使用的业务口径、默认筛选、数据时间。
+- 每张卡必须能打开「口径与明细」抽屉：定义、筛选器、SQL、使用的业务口径（含锁定版本/当前版本）、
+  默认筛选、数据时间。口径变化时能看到建图快照与当前口径的差异。
 - AI 构建器：侧边抽屉，复用问数已有的步骤时间线和实时活动条；看到逐步探索，最后显示预览；
   完成后卡片直接出现在看板（用户说「固定到总览」时 pin；否则进「我的图表」）。
 - 空状态给 3～4 个可点示例：「近30天各渠道销售额趋势」「本月订单量按大区分布」等。
 - 可访问性：图不能是唯一载体，悬停/表格视图/坐标含义要可读；颜色不单独承载信息。
 - 响应式：窄屏单列堆叠，卡片高度自适应。
 
-交互中的状态要诚实：加载中、无数据、数据被截断、无权限、数据源离线是五种不同状态，不能都显示成空图。
+交互中的状态要诚实：加载中、无数据、数据不完整、无权限、数据源离线、口径已变更、口径已停用
+是不同的状态，不能都显示成空图或同一条错误。
 
 ---
 
@@ -394,7 +450,8 @@ SQL 里可能带着当时的权限改写结果。因此**不能直接把已执�
 | 表 | 关键列 | 用途 |
 | --- | --- | --- |
 | `charts` | id, user_id, title, description, datasource_id, query_json, chart_json, meta_json, default_filters_json, current_version, created_at, updated_at | 图表定义 |
-| `chart_versions` | id, chart_id, version, spec_json, actor_id, reason, created_at | 修改历史、撤销、审计 |
+| `chart_versions` | id, chart_id, version, spec_json, actor_id, reason, created_at | 修改历史、撤销、审计（含口径引用快照） |
+| `chart_definition_refs` | id, chart_id, chart_version, definition_id, definition_key, definition_name, definition_version, semantic_hash, snapshot_json, created_at | 当前版本引用的业务口径，支撑变更检测/影响面查询 |
 | `dashboards` | id, user_id, name, is_default, created_at, updated_at | 个人看板（MVP 每人一块默认） |
 | `dashboard_items` | id, dashboard_id, chart_id, x, y, w, h, visible, pinned_at | 固定关系与布局 |
 | `chart_runs` | id, chart_id, user_id, filters_json, status, duration_ms, row_count, error_code, executed_sql, created_at | 执行轨迹与排障 |
@@ -405,6 +462,11 @@ SQL 里可能带着当时的权限改写结果。因此**不能直接把已执�
 - `query_json` / `chart_json` 只存结构化 spec，不存 HTML；加 `schema_version` 便于后续迁移。
 - 布局不进 `charts`，否则同一张图固定到两个看板时会互相覆盖。
 - 权限上：`charts.user_id` 是所有者；MVP 只有所有者可读写。未来共享时数据接口仍按查看者执行。
+- `chart_definition_refs` 只存图表**当前版本**的引用，`(chart_id, definition_id)` 唯一；历史引用随
+  `chart_versions.spec_json` 保留。在 `definition_id` 上建索引，用于「这个口径变了，哪些图受影响」。
+- 更新图表版本、重构引用要在同一事务里完成；不能出现「SQL 是新版、口径引用还是旧版」的中间态。
+- 口径内容指纹由独立纯函数计算（定义文本 + version + effectiveFrom + 输入绑定），
+  创建/更新/加载都调用同一函数，避免两处算法不一致。
 
 ---
 
@@ -417,6 +479,7 @@ SQL 里可能带着当时的权限改写结果。因此**不能直接把已执�
 | `src/server/query/execute-governed.ts` | 从 `execute-sql.ts` 抽出的共享执行管线（看板/问数共用） |
 | `src/server/dashboard/service.ts` | 图表 CRUD、版本、pin、布局 |
 | `src/server/dashboard/data.ts` | 单卡取数、校验、缓存、`chart_runs` |
+| `src/server/dashboard/definition-refs.ts` | 口径指纹、快照、变更比对（shared 纯函数，创建/加载共用） |
 | `src/server/agent/chart-tools.ts` | create/update/pin/list 等 Agent 工具 |
 | `src/app/api/dashboards/**` | 图表定义读取、单卡数据、筛选选项、布局保存 |
 | `src/app/api/conversations/turn` + `run-stream.ts` | `mode: "chart"`、图表工具、SSE 事件 |
@@ -425,7 +488,8 @@ SQL 里可能带着当时的权限改写结果。因此**不能直接把已执�
 接口（示意）：
 
 - `GET /api/dashboards/default`：看板 + 卡片定义 + 布局（不含数据）。
-- `POST /api/dashboards/cards/[chartId]/data`：传入筛选值，返回列、行、警告、数据时间。
+- `POST /api/dashboards/cards/[chartId]/data`：传入筛选值，返回列、行、警告、数据时间、
+  **口径检查结果**（`ok/changed/disabled/deprecated/deleted` 及 old/new 版本）。
   筛选值校验在服务端；不走 GET 是为了避免把大参数/中文塞进 URL，也便于统一审计。
 - `GET /api/dashboards/cards/[chartId]/options?filter=region`：动态枚举值（保留受治理执行）。
 - `PATCH /api/dashboards/items`：固定/取消/布局（仅所有者）。
@@ -452,18 +516,19 @@ SQL 里可能带着当时的权限改写结果。因此**不能直接把已执�
 
 **P0 · 地基（先证明契约成立）**
 图表定义 schema、模板筛选编译、共享执行管线、单卡数据接口、Recharts 图表卡、
-顶部日期筛选、固定/取消固定、布局保存、错误/空/无权限状态、缓存与 `chart_runs`。
-用一张种子卡完成端到端。
+顶部日期筛选、固定/取消固定、布局保存、错误/空/无权限状态、缓存与 `chart_runs`、
+`chart_definition_refs` 与口径指纹纯函数。用一张种子卡完成端到端。
 
 **P1 · Agent 真正可用**
 `chart` 模式 + 建图工具（create/update/pin/list）、真实执行校验与结构化错误、
-构建器 UI/预览/撤销、条件筛选（枚举 + 动态选项）、每卡独立加载；
+构建器 UI/预览/撤销、条件筛选（枚举 + 动态选项）、每卡独立加载、
+**口径引用快照 + 变更检测 + `stale` 提示**（§2.5）；
 保留现有平台统计为内置卡片。
 
 **P2 · 体验与边界**
 chat 结果固定（带模板化改写）、图表库、兼容图表类型切换、
 粒度切换 `{{b:time}}`、数值/文本筛选器、看板级条件筛选、版本历史与「让 AI 修复」、
-扫描后主动标记坏卡。
+「更新图表」的口径差异预览、扫描后主动标记坏卡。
 
 **P3 · 规模与协作**
 共享看板（查看者权限执行、隐藏不可见 SQL 元数据）、定时快照/预热、
@@ -472,6 +537,9 @@ chat 结果固定（带模板化改写）、图表库、兼容图表类型切换
 ---
 
 ## 11. 需要拍板的点
+
+已定（2026-12-17）：**口径更新策略**采用「锁定建图时的口径版本」：不自动跟随，口径变更只标 `stale`，
+用户确认后再让 Agent 重建（§2.5）。
 
 1. **共享**：V1 是否严格个人？建议是。共享会把「查看者权限 + 隐藏 SQL/元数据」的设计压力提前，等契约稳定后再做。
 2. **Agent 自动固定**：建议按意图——「做个图」= 建到图表库，「固定到总览」= 建并固定；
