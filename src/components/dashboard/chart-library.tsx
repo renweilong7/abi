@@ -125,15 +125,15 @@ export function ChartLibrary({
               <li
                 key={chart.id}
                 className={cn(
-                  "rounded-lg border p-3 transition-colors",
+                  "flex h-full flex-col rounded-lg border p-3 transition-colors",
                   chart.pinned ? "border-brand-200 bg-brand-50/40" : "border-slate-200 bg-white",
                 )}
               >
-                <div className="flex items-start gap-2">
+                <div className="flex min-h-0 flex-1 items-start gap-2">
                   <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-slate-100 text-slate-500">
                     <TypeIcon type={chart.chart.type} />
                   </div>
-                  <div className="min-w-0 flex-1">
+                  <div className="flex min-h-0 min-w-0 flex-1 flex-col">
                     <div className="flex items-start gap-2">
                       <p className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-slate-900">{chart.title}</p>
                       {chart.health?.status === "invalid" && (
@@ -156,7 +156,7 @@ export function ChartLibrary({
                         健康检查失败：{chart.health.reason || "定义可能已失效"}
                       </p>
                     )}
-                    <div className="mt-2 flex flex-wrap justify-end gap-1.5">
+                    <div className="mt-auto flex flex-wrap justify-end gap-1.5 pt-2">
                       {onPreview && (
                         <button
                           type="button"
