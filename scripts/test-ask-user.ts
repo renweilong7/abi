@@ -220,6 +220,23 @@ await test("提示词说明 ask_user 是最后手段，平台能查到的不问"
   assert.match(prompt, /假设/, "必须写明「能推断就先按默认继续并把假设写进结论」");
 });
 
+await test("提示词带上管理员配置的行数与看板日期限制", () => {
+  const ask = buildAgentSystemPrompt({ user: asUser, today: "2026-01-01", queryMaxRows: 250 });
+  assert.match(ask, /单次查询最多返回 250 行/);
+  assert.doesNotMatch(ask, /单次查询最多返回 1000 行/);
+  const chart = buildAgentSystemPrompt({
+    user: asUser,
+    mode: "chart",
+    today: "2026-01-01",
+    queryMaxRows: 250,
+    dashboardDefaultDatePreset: "last_7d",
+    dashboardMaxDateSpanDays: 30,
+  });
+  assert.match(chart, /单图最多 250 行/);
+  assert.match(chart, /日期筛选一次跨度最长 30 天/);
+  assert.match(chart, /看板默认日期范围为 last_7d/);
+});
+
 /* ================================================================== 汇总 */
 
 console.log(`\n${failed === 0 ? "全部通过" : "存在失败"}：${passed} passed, ${failed} failed`);

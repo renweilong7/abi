@@ -130,7 +130,7 @@ export type RunAgentParams = {
    */
   history?: { question: string; answer: string; sql?: string; tables?: string[] }[];
   /**
-   * 会话模式：ask（智能问数）| govern（资产治理）。
+   * 会话模式：ask（智能问数）| govern（资产治理）| chart（AI 建图）。
    *
    * 决定内部 MCP 工具池与提示词：治理模式拿不到 execute_sql 等问数工具，
    * 问数模式拿不到治理工具。

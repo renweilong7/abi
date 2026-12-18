@@ -15,6 +15,8 @@ import { createHash } from "node:crypto";
 import WebSocket, { type RawData } from "ws";
 import { resolveLlm } from "@/server/llm/client";
 import { getSandboxConfig } from "@/server/sandbox/config";
+import { getSettings } from "@/server/settings";
+import type { DatePreset } from "@/types/dashboard";
 import {
   SandboxError,
   putSandboxAgentConfig,
@@ -94,6 +96,9 @@ function buildAgentFiles(params: {
   history: RunAgentParams["history"];
   llm: NonNullable<Awaited<ReturnType<typeof resolveLlm>>>;
   token: string;
+  queryMaxRows: number;
+  dashboardDefaultDatePreset: DatePreset;
+  dashboardMaxDateSpanDays: number;
 }): { files: Record<string, string>; command: string[]; sessionId: string; fingerprint: string } {
   const { llm } = params;
   const app = appBaseUrl();
@@ -104,6 +109,9 @@ function buildAgentFiles(params: {
     mode: params.mode,
     scope: params.scope ?? null,
     hasHistory: (params.history?.length ?? 0) > 0,
+    queryMaxRows: params.queryMaxRows,
+    dashboardDefaultDatePreset: params.dashboardDefaultDatePreset,
+    dashboardMaxDateSpanDays: params.dashboardMaxDateSpanDays,
   });
 
   const models = {
@@ -339,6 +347,7 @@ export async function runPiWorker(params: RunAgentParams): Promise<RunAgentResul
   }
 
   const token = getAgentToken(params.user.id, conversationId, mode);
+  const querySettings = await getSettings();
   const { files, command, fingerprint } = buildAgentFiles({
     user: params.user,
     conversationId,
@@ -348,6 +357,9 @@ export async function runPiWorker(params: RunAgentParams): Promise<RunAgentResul
     history: params.history,
     llm,
     token,
+    queryMaxRows: querySettings.query.maxRows,
+    dashboardDefaultDatePreset: querySettings.dashboard.defaultDatePreset,
+    dashboardMaxDateSpanDays: querySettings.dashboard.maxDateSpanDays,
   });
 
   const toolTrace: AgentToolTrace[] = [];

@@ -3,7 +3,7 @@
  *
  * 沙箱里的 Pi worker 通过 `/api/agent/mcp` 调用平台工具。它与公开 `/api/mcp`
  * 的差别：
- *   - 工具池随会话模式变化（ask = 问数工具；govern = 治理工具）；
+ *   - 工具池随会话模式变化（ask = 问数工具；govern = 治理工具；chart = 建图工具）；
  *   - 额外带上只给内置侧的数据/产物桥（`sandbox_load_data` / `sandbox_publish_artifact`），
  *     但**不再暴露 `sandbox_run_python`**：Pi 自己就在沙箱里，可直接用 Python；
  *   - `ask_user` 由 Pi 扩展 UI 提供，不走 MCP；
@@ -18,6 +18,8 @@ import { sandboxLoadDataTool, sandboxPublishArtifactTool } from "@/server/agent/
 import { isSandboxConfigured } from "@/server/sandbox/config";
 import type { ProposalToolApi } from "@/server/govern/proposal-api";
 import type { ToolContext } from "@/server/tools/context";
+import type { ConversationMode } from "@/server/agent/turns";
+import { CHART_TOOLS } from "@/server/agent/chart-tools";
 
 export type AgentToolProfile = {
   tools: ToolDef<any, any>[];
@@ -44,12 +46,30 @@ function sandboxDataTools(user: SessionUser): ToolDef<any, any>[] {
 
 export function buildAgentToolProfile(params: {
   user: SessionUser;
-  mode: "ask" | "govern";
+  mode: ConversationMode;
   /** 治理工具执行时按当前活跃轮次解析提案通道；tools/list 阶段不要求存在 */
   getProposalApi?: () => ProposalToolApi | undefined;
 }): AgentToolProfile {
   if (params.mode === "ask") {
     return { tools: [...ALL_TOOLS, ...sandboxDataTools(params.user)] };
+  }
+
+  if (params.mode === "chart") {
+    // 建图只给受治理只读工具 + 图表工具；不给 sandbox、导出或治理写工具。
+    const chartReadTools = new Set([
+      "list_datasources",
+      "search_assets",
+      "browse_catalog",
+      "get_table_detail",
+      "get_table_relations",
+      "execute_sql",
+    ]);
+    return {
+      tools: [
+        ...ALL_TOOLS.filter((t) => chartReadTools.has(t.name)),
+        ...(CHART_TOOLS as unknown as ToolDef<any, any>[]),
+      ],
+    };
   }
 
   const tools: ToolDef<any, any>[] = [governInspectTool as unknown as ToolDef<any, any>];

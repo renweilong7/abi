@@ -24,6 +24,8 @@ export type BuildContextOptions = {
   conversationId?: string | null;
   /** 轮次 ID（= turns.id）：台账用它把同一句提问跑过的多次查询归到一起 */
   turnId?: string | null;
+  /** 当前轮次的用户原始输入（图表 provenance） */
+  question?: string | null;
   clientInfo?: { name?: string; version?: string } | null;
   /** 凭证信息（PAT 名称 / 末 4 位），写进审计便于定位是哪个令牌在调用 */
   credential?: { kind: "pat" | "session" | "agent"; patName?: string; patLast4?: string } | null;
@@ -120,6 +122,7 @@ export async function buildToolContext(user: SessionUser, opts: BuildContextOpti
     origin: opts.origin,
     conversationId: opts.conversationId ?? null,
     turnId: opts.turnId ?? null,
+    question: opts.question ?? null,
     clientInfo: opts.clientInfo ?? null,
     scopeKey,
     accessPlan,

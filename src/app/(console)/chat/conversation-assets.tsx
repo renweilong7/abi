@@ -21,9 +21,11 @@
  * 塞进对话流会和每一轮的内容重复，还会把对话拉长。
  */
 import { useCallback, useEffect, useState } from "react";
-import { AlertTriangle, Check, ChevronDown, ChevronRight, Copy, Database, History, Loader2, RefreshCw } from "lucide-react";
+import { useRouter } from "next/navigation";
+import { AlertTriangle, BarChart3, Check, ChevronDown, ChevronRight, Copy, Database, History, Loader2, RefreshCw } from "lucide-react";
 import { cn } from "@/components/ui/cn";
 import { formatNumber } from "@/lib/utils";
+import { stashChartBuildSeed } from "@/lib/chart-build-seed";
 import { groupAssets, type ConversationAsset } from "./asset-grouping";
 
 export type { ConversationAsset };
@@ -153,6 +155,7 @@ export function ConversationAssets({
 }
 
 function AssetRow({ asset }: { asset: ConversationAsset }) {
+  const router = useRouter();
   const [copied, setCopied] = useState(false);
   const [open, setOpen] = useState(false);
   /** 数据只在**展开时**拉：列表里几十个资产，不该一进来就全请求一遍 */
@@ -195,6 +198,18 @@ function AssetRow({ asset }: { asset: ConversationAsset }) {
     } catch {
       /* 剪贴板不可用：用户仍可手动选中 */
     }
+  };
+
+  const buildChart = () => {
+    stashChartBuildSeed({
+      runId: asset.runId,
+      question: asset.question,
+      datasourceId: asset.datasourceId,
+      label: asset.label,
+      columns: asset.columns,
+      isPrimary: asset.isPrimary,
+    });
+    router.push("/");
   };
 
   /**
@@ -279,6 +294,15 @@ function AssetRow({ asset }: { asset: ConversationAsset }) {
             脱敏 {asset.maskedColumns.length} 列
           </span>
         )}
+        <button
+          type="button"
+          onClick={buildChart}
+          title="带着这次查询去建图：AI 会重新提炼日期/条件筛选，不会直接固定"
+          className="inline-flex items-center gap-1 rounded border border-brand-200 bg-brand-50 px-1.5 py-0.5 text-[10.5px] font-medium text-brand-700 hover:bg-brand-100"
+        >
+          <BarChart3 className="h-2.5 w-2.5" />
+          做成图表
+        </button>
       </div>
 
       {asset.status === "expired" && (

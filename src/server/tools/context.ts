@@ -21,10 +21,12 @@ import type { AskUserInput, AskUserOutput } from "@/server/agent/ask-user";
  */
 export type ToolContext = {
   user: SessionUser;
-  /** 本次请求来自哪里：MCP 外部 Agent / ABI 内置 Agent SDK / 评测脚本 */
-  origin: "mcp" | "agent" | "eval";
+  /** 本次请求来自哪里：MCP 外部 Agent / ABI 内置 Agent SDK / 评测脚本 / 看板取数 */
+  origin: "mcp" | "agent" | "eval" | "dashboard";
   /** 可选的会话 ID（ABI 内置问数时会带上，用于把工具调用串成一次问数记录） */
   conversationId?: string | null;
+  /** 当前轮次的用户原始输入（图表来源/审计标注用；没有会话的工具调用为空） */
+  question?: string | null;
   /**
    * 可选的**轮次** ID（= `turns.id` / `runTask` 的 taskId）。
    *

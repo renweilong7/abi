@@ -1,7 +1,7 @@
 /**
  * Pi worker 的系统提示词。
  *
- * 复用 ABI 原来的 ask / govern 提示词，但做两处适配：
+ * 复用 ABI 原来的 ask / govern / chart 提示词，但做两处适配：
  *   1. 平台工具在 Pi 里以 MCP 名 `mcp__abi__<tool>` 出现；提示词里的裸工具名统一加前缀，
  *      避免模型按原名称调用而找不到工具。
  *   2. 只有 ask 模式 + 有 sandbox:use 权限时，才告诉模型可以使用沙箱里的本地代码工具。
@@ -16,6 +16,8 @@ import { isSandboxConfigured } from "@/server/sandbox/config";
 import type { TaskScope } from "./run-stream";
 import type { ConversationMode } from "./turns";
 import { buildAgentSystemPrompt } from "./system-prompt";
+import { CHART_TOOLS } from "./chart-tools";
+import type { DatePreset } from "@/types/dashboard";
 
 const MCP_PREFIX = "mcp__abi__";
 
@@ -32,6 +34,7 @@ function escapeRegExp(value: string): string {
 function platformToolNames(user: SessionUser): string[] {
   const names = new Set<string>();
   for (const t of ALL_TOOLS) names.add(t.name);
+  for (const t of CHART_TOOLS) names.add(t.name);
   names.add(sandboxLoadDataTool.name);
   names.add(sandboxPublishArtifactTool.name);
   names.add(governInspectTool.name);
@@ -69,6 +72,9 @@ export function buildPiSystemPrompt(params: {
   mode: ConversationMode;
   scope?: TaskScope | null;
   hasHistory?: boolean;
+  queryMaxRows?: number;
+  dashboardDefaultDatePreset?: DatePreset;
+  dashboardMaxDateSpanDays?: number;
 }): string {
   const base = buildAgentSystemPrompt({
     user: params.user,
@@ -76,6 +82,9 @@ export function buildPiSystemPrompt(params: {
     scope: params.scope ?? null,
     today: todayString(),
     hasHistory: params.hasHistory ?? false,
+    queryMaxRows: params.queryMaxRows,
+    dashboardDefaultDatePreset: params.dashboardDefaultDatePreset,
+    dashboardMaxDateSpanDays: params.dashboardMaxDateSpanDays,
   });
 
   let prompt = prefixToolNames(base, platformToolNames(params.user));

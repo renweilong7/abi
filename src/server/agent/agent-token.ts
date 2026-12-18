@@ -7,7 +7,7 @@
  * 这里签发一个**按会话绑定、短时有效**的 HMAC token：
  *   - sub  = 用户 id
  *   - conv = 会话 id（同一个会话的长驻 Pi worker 复用它）
- *   - mode = ask / govern（token 只对当前模式有效）
+ *   - mode = ask / govern / chart（token 只对当前模式有效）
  *   - exp  = 过期时间（默认跟随沙箱会话最长寿命）
  *
  * 真正是否允许一次工具/模型调用，还要由接收端检查「这个会话当前是否有一个进行中的轮次」
@@ -20,7 +20,7 @@ export const AGENT_TOKEN_PREFIX = "abi_agent_";
 // 略长于沙箱容器最长寿命（2h），保证常驻 worker 在同一容器生命周期内 token 不会先过期
 const DEFAULT_TTL_SECONDS = 3 * 60 * 60;
 
-export type AgentMode = "ask" | "govern";
+export type AgentMode = "ask" | "govern" | "chart";
 
 export type AgentTokenClaims = {
   v: 1;
@@ -92,7 +92,7 @@ export function verifyAgentToken(token: string): AgentTokenClaims | null {
     !claims.sub ||
     typeof claims.conv !== "string" ||
     !claims.conv ||
-    (claims.mode !== "ask" && claims.mode !== "govern") ||
+    (claims.mode !== "ask" && claims.mode !== "govern" && claims.mode !== "chart") ||
     typeof claims.exp !== "number" ||
     claims.exp <= Math.floor(Date.now() / 1000)
   ) {

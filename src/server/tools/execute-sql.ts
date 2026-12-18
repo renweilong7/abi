@@ -34,6 +34,7 @@ import { guardSql } from "@/server/sql/guard";
 import { fixChineseIdentifiers } from "@/server/sql/fixup";
 import { buildSchemaIndex, qualifyTableRefs } from "@/server/sql/qualify";
 import { loadDefaultFilters } from "@/server/govern/default-filter";
+import { getSettings } from "@/server/settings";
 import { checkJoins, loadJoinGovernance, loadWorkspaceJoinGovernance, type JoinCheck } from "@/server/govern/join-check";
 import { logAudit } from "@/server/audit";
 import { shouldRetryExecution } from "@/server/sql/retry";
@@ -69,7 +70,7 @@ import { EXPORT_MAX_ROWS, buildExportSql, looksAggregated } from "@/server/expor
 export const executeSqlInput = z.object({
   datasourceId: z.string().describe("数据源 ID；对已有结果做二次计算时填 'workspace'"),
   sql: z.string().min(1).describe("要执行的 SELECT / WITH 查询（单条语句）"),
-  maxRows: z.number().int().min(1).max(1000).optional().describe("最大持久化及返回行数，默认 1000，上限 1000"),
+  maxRows: z.number().int().min(1).max(1000).optional().describe("最大持久化及返回行数；缺省用平台管理员配置的全局上限，硬上限 1000"),
   previewRows: z
     .number()
     .int()
@@ -99,6 +100,16 @@ export const executeSqlInput = z.object({
 }).strict();
 
 export type ExecuteSqlInput = z.infer<typeof executeSqlInput>;
+
+/**
+ * 内部调用选项（工具表里不暴露）。
+ *
+ * `chart`：看板取数。走完全相同的安全改写链，但不写 `query_runs`、不物化结果、
+ * 不分页、不返回 profile —— 图表需要的是一份完整的、≤ maxRows 的图数据。
+ */
+export type ExecuteSqlOptions = {
+  chart?: boolean;
+};
 
 /** `workspace` 是虚拟数据源 id：代表「对已有结果表做二次计算」 */
 export const WORKSPACE_DATASOURCE = "workspace";
@@ -190,10 +201,14 @@ export type ExecuteSqlOutput = {
   exportHint?: string;
 };
 
-export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Promise<ExecuteSqlOutput> {
-  const maxRows = Math.min(input.maxRows ?? 1000, 1000);
+export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext, opts: ExecuteSqlOptions = {}): Promise<ExecuteSqlOutput> {
+  const chartMode = opts.chart === true;
+  /** 平台管理员配置的全局限额：问数与看板共用；schema 的 1000 仍是硬上限 */
+  const querySettings = await getSettings();
+  const allowedMaxRows = querySettings.query.maxRows;
+  const maxRows = Math.min(input.maxRows ?? allowedMaxRows, allowedMaxRows, 1000);
   /** 内联预览行数：zod 已给默认值 20；落盘失败时忽略它（那时全量返回是唯一的数据来源） */
-  const previewRows = Math.min(input.previewRows ?? 20, 100);
+  const previewRows = chartMode ? maxRows : Math.min(input.previewRows ?? 20, 100);
   const startedAt = Date.now();
   /** 本次查询的目的：`export` 表示「用户要导出全量」，见下方 `exportCapable` 的说明 */
   const purpose = input.purpose ?? "preview";
@@ -453,8 +468,8 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
    * 探针值 = `maxRows + 1`（`guardSql` 自动追加的那个数，见 guard.ts 的说明）。
    * 导出时把它换成导出上限；模型自己写的 LIMIT 不受影响。
    */
-  const exportSqlText = isWorkspace ? "" : buildExportSql(sql, dialect, EXPORT_MAX_ROWS, maxRows + 1);
-  const exportCapable = !isWorkspace && exportSqlText !== "";
+  const exportSqlText = isWorkspace || chartMode ? "" : buildExportSql(sql, dialect, EXPORT_MAX_ROWS, maxRows + 1);
+  const exportCapable = !chartMode && !isWorkspace && exportSqlText !== "";
   /**
    * 「可当**明细**导出」：用户明确要导出（purpose=export）且 SQL 不是聚合。
    * 聚合结果**照样允许导出**（用户可能就是要汇总表），只是标记出来，
@@ -591,7 +606,7 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
    * lazy GC：每次真正执行前顺手清一批过期表（fire-and-forget）。
    * 单实例部署靠它就够了；多实例另有 `/api/cron/gc`。
    */
-  void gcExpiredRuns({ limit: 20 }).catch(() => {});
+  if (!chartMode) void gcExpiredRuns({ limit: 20 }).catch(() => {});
 
   const runId = newId("run").slice(0, 14); // run_[0-9a-z]{10}
   try {
@@ -625,42 +640,46 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
       knowTypes,
     );
 
-    /* ---- 落盘（失败只降级） */
-    const cached = await persistResult({
-      runId,
-      userId: ctx.user.id,
-      columns,
-      rows,
-      warnings,
-    });
+    /* ---- 落盘（失败只降级）。图表取数不落盘、不写台账 */
+    const cached = chartMode
+      ? false
+      : await persistResult({
+          runId,
+          userId: ctx.user.id,
+          columns,
+          rows,
+          warnings,
+        });
 
-    /* ---- query_runs 台账：成功与降级都写，失败由 catch 写 */
-    await registerRunRow({
-      runId,
-      userId: ctx.user.id,
-      scopeKey: ctx.scopeKey ?? "",
-      conversationId: ctx.conversationId ?? null,
-      turnId: ctx.turnId ?? "",
-      datasourceId: input.datasourceId,
-      datasourceName,
-      label: input.label ?? "",
-      inputSql: input.sql,
-      executedSql: sql,
-      columns,
-      maskedColumns: [...new Set(rewrites.columnMasks.map((m) => m.column))],
-      totalRows: rows.length,
-      isComplete,
-      cacheActive: cached,
-      status: "success",
-      errorCode: "",
-      errorMessage: "",
-      durationMs,
-      sourceRunIds: rewrites.resolvedRefs ?? [],
-      sourceTables,
-      contextUsed: { origin: ctx.origin, rewrites },
-      exportSql: exportSqlText,
-      exportReady,
-    });
+    /* ---- query_runs 台账：成功与降级都写，失败由 catch 写。图表取数跳过 */
+    if (!chartMode) {
+      await registerRunRow({
+        runId,
+        userId: ctx.user.id,
+        scopeKey: ctx.scopeKey ?? "",
+        conversationId: ctx.conversationId ?? null,
+        turnId: ctx.turnId ?? "",
+        datasourceId: input.datasourceId,
+        datasourceName,
+        label: input.label ?? "",
+        inputSql: input.sql,
+        executedSql: sql,
+        columns,
+        maskedColumns: [...new Set(rewrites.columnMasks.map((m) => m.column))],
+        totalRows: rows.length,
+        isComplete,
+        cacheActive: cached,
+        status: "success",
+        errorCode: "",
+        errorMessage: "",
+        durationMs,
+        sourceRunIds: rewrites.resolvedRefs ?? [],
+        sourceTables,
+        contextUsed: { origin: ctx.origin, rewrites },
+        exportSql: exportSqlText,
+        exportReady,
+      });
+    }
 
     /**
      * 内联行数上限（硬约束）：**任何情况下都不超过 `previewRows`**。
@@ -672,9 +691,9 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
      *     工作区异常、配额打满时最容易发生的。改成「行数 + 前 previewRows 行 + 明确提示」，
      *     用户还能用导出 / 重新执行拿到全量，比塞满更有用。
      */
-    const inline = rows.slice(0, previewRows);
+    const inline = chartMode ? rows : rows.slice(0, previewRows);
     const withheld = rows.length - inline.length;
-    if (!cached && withheld > 0) {
+    if (!chartMode && !cached && withheld > 0) {
       /**
        * 降级提示必须自己说清楚「还有多少行没给你、去哪拿」。
        * 不说的话，模型看到 20 行会当成全部，或在另一条路径上被
@@ -693,7 +712,7 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
      * （以前靠把全部行塞进上下文，现在没有那个通道了）。`scope` 会如实标注统计口径。
      */
     const profile =
-      rows.length > previewRows
+      !chartMode && rows.length > previewRows
         ? buildResultProfile(columns, rows, {
             maskedColumns: [...new Set(rewrites.columnMasks.map((m) => m.column))],
             isComplete,
@@ -727,29 +746,31 @@ export async function executeSql(input: ExecuteSqlInput, ctx: ToolContext): Prom
     const durationMs = Date.now() - startedAt;
 
     /** 失败也落一条台账（runId 保留），便于 list_query_runs 回溯「当时干了什么」 */
-    await registerRunRow({
-      runId,
-      userId: ctx.user.id,
-      scopeKey: ctx.scopeKey ?? "",
-      conversationId: ctx.conversationId ?? null,
-      turnId: ctx.turnId ?? "",
-      datasourceId: input.datasourceId,
-      label: input.label ?? "",
-      inputSql: input.sql,
-      executedSql: sql,
-      columns: [],
-      maskedColumns: [],
-      totalRows: 0,
-      isComplete: true,
-      cacheActive: false,
-      status: "error",
-      errorCode: ranked.code,
-      errorMessage: ranked.message.slice(0, 2000),
-      durationMs,
-      sourceRunIds: rewrites.resolvedRefs ?? [],
-      sourceTables,
-      contextUsed: { origin: ctx.origin, rewrites },
-    }).catch(() => {});
+    if (!chartMode) {
+      await registerRunRow({
+        runId,
+        userId: ctx.user.id,
+        scopeKey: ctx.scopeKey ?? "",
+        conversationId: ctx.conversationId ?? null,
+        turnId: ctx.turnId ?? "",
+        datasourceId: input.datasourceId,
+        label: input.label ?? "",
+        inputSql: input.sql,
+        executedSql: sql,
+        columns: [],
+        maskedColumns: [],
+        totalRows: 0,
+        isComplete: true,
+        cacheActive: false,
+        status: "error",
+        errorCode: ranked.code,
+        errorMessage: ranked.message.slice(0, 2000),
+        durationMs,
+        sourceRunIds: rewrites.resolvedRefs ?? [],
+        sourceTables,
+        contextUsed: { origin: ctx.origin, rewrites },
+      }).catch(() => {});
+    }
 
     return {
       runId,
@@ -1060,7 +1081,7 @@ export const executeSqlTool = {
     "数值列 min-max、小基数文本列 top3），这是判断结果形状、质量与取值范围的主要依据。" +
     "要看具体明细或对全部数据再计算，用 datasourceId='workspace' + `FROM abi://<runId>` 再查一次" +
     "（结果已持久化，数据不用搬进上下文；要看前 N 条请在 SQL 里写 ORDER BY）。" +
-    "**本工具单次最多返回 1000 行**（maxRows 上限 1000，这是给模型看的窗口，不是数据上限）。" +
+    "**本工具单次最多返回平台管理员配置的全局行数上限（硬上限 1000 行）**（这是给模型看的窗口，不是数据上限）。" +
     "用户要「导出 / 下载 / 全部明细 / 完整数据」时，**不要自己分批拉取、不要缩成单日或抽样示例**：" +
     "把 SQL 写成明细口径（不要 GROUP BY 聚合、时间范围按用户说的写全），传 purpose='export' 执行一次，" +
     "再调 export_data(runId) 就能把这条查询的全量（几十万行也可以）导出成文件交给用户。" +
@@ -1071,7 +1092,8 @@ export const executeSqlTool = {
     "dryRun=true 时只跑改写与 EXPLAIN（不拉数据、不落盘）。",
   input: executeSqlInput,
   mutates: true,
-  handler: executeSql,
+  // 工具入口不暴露 chart 内部模式；看板取数由 dashboard/execute.ts 直接调 executeSql
+  handler: (input: ExecuteSqlInput, ctx: ToolContext) => executeSql(input, ctx),
 };
 
 export { RESULT_TTL_SECONDS };

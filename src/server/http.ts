@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { ZodError } from "zod";
 import { HttpError } from "@/server/auth";
 import { GovernError } from "@/server/govern/audit-meta";
+import { ChartError, chartErrorStatus } from "@/server/dashboard/errors";
 
 export class ApiError extends Error {
   constructor(
@@ -37,6 +38,12 @@ export async function handle(fn: () => Promise<Response>): Promise<Response> {
      * 前端把「你没有权限」显示成「服务器内部错误」，用户完全不知道该怎么办。
      */
     if (e instanceof GovernError) return fail(e.status, e.message);
+    if (e instanceof ChartError) {
+      return NextResponse.json(
+        { error: e.message, code: e.code, ...(e.hints.length ? { hints: e.hints } : {}) },
+        { status: chartErrorStatus(e.code) },
+      );
+    }
     const msg = (e as Error).message ?? "服务器内部错误";
     console.error("[api]", e);
     // 常见数据源报错翻译

@@ -11,6 +11,10 @@ import { assetStatus, canPageMore, evidenceTableKey, formatExpiry, shownRatio } 
 import { groupAssets } from "../src/app/(console)/chat/asset-grouping";
 import type { ConversationAsset } from "../src/app/(console)/chat/asset-grouping";
 import { displayFilename, exportNotes, isAggregated, rowsLabel, safeDownloadHref } from "../src/app/(console)/chat/export-logic";
+import { chartBuildPromptFromSeed } from "../src/lib/chart-build-seed";
+import { chartRepairPrompt } from "../src/lib/chart-repair";
+import { chartStaleUpdatePrompt } from "../src/lib/chart-stale-update";
+import type { DashboardChart } from "../src/types/dashboard";
 
 let passed = 0;
 let failed = 0;
@@ -152,6 +156,7 @@ console.log("\n[groupAssets · 按轮分组]");
  */
 const asset = (over: Partial<ConversationAsset>): ConversationAsset => ({
   runId: "run_x",
+  datasourceId: "",
   label: "",
   columns: [],
   totalRows: 1,
@@ -258,6 +263,55 @@ test("只有 maskedColumns 没有对应 warning 时，补一条脱敏说明", ()
 test("聚合口径被显式识别（文件是汇总，不是逐行明细）", () => {
   assert.equal(isAggregated({ aggregated: true }), true);
   assert.equal(isAggregated({ aggregated: false }), false);
+});
+
+test("口径变更更新提示词带差异且不超长", () => {
+  const chart = {
+    meta: {
+      definitionRefs: Array.from({ length: 5 }, (_, i) => ({
+        definitionId: `d${i}`,
+        version: "v1",
+        name: `口径${i}`,
+        snapshot: { definition: `建图时的定义 ${i} ${"很长的文本".repeat(40)}` },
+      })),
+    },
+  } as unknown as DashboardChart;
+  const stale = Array.from({ length: 5 }, (_, i) => ({
+    definitionId: `d${i}`,
+    name: `口径${i}${"名字".repeat(30)}`,
+    version: "v1",
+    currentVersion: "v2",
+    status: "changed" as const,
+    currentDefinition: `当前定义 ${i} ${"很长的文本".repeat(40)}`,
+  }));
+  const prompt = chartStaleUpdatePrompt(chart, stale);
+  assert.ok(prompt.length <= 1800, `stale update prompt too long: ${prompt.length}`);
+  assert.match(prompt, /建图时/);
+  assert.match(prompt, /当前/);
+  assert.match(prompt, /get_chart/);
+  assert.match(prompt, /update_chart/);
+  assert.match(prompt, /另有 2 项/);
+});
+
+test("AI 修复提示词携带错误", () => {
+  const prompt = chartRepairPrompt("错误".repeat(2000));
+  assert.ok(prompt.length < 1500, `repair prompt too long: ${prompt.length}`);
+  assert.match(prompt, /错误信息/);
+  assert.match(prompt, /update_chart/);
+});
+
+test("从问数结果交接建图的提示词", () => {
+  const prompt = chartBuildPromptFromSeed({
+    runId: "run_x",
+    question: "长".repeat(2000),
+    datasourceId: "ds_x",
+    label: "标".repeat(500),
+    columns: Array.from({ length: 50 }, (_, i) => ({ name: `column_${i}_${"x".repeat(80)}`, type: "TEXT" })),
+  });
+  assert.ok(prompt.length <= 2000, `prompt too long: ${prompt.length}`);
+  assert.match(prompt, /run_x/);
+  assert.match(prompt, /get_query_run/);
+  assert.match(prompt, /不要自动固定/);
 });
 
 console.log(`\n${failed === 0 ? "全部通过" : "有失败"}：${passed} passed, ${failed} failed`);

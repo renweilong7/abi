@@ -13,6 +13,7 @@
 /** 与 `/api/conversations/assets` 返回的资产形状一致（字段多了不影响这里） */
 export type ConversationAsset = {
   runId: string;
+  datasourceId: string;
   label: string;
   totalRows: number;
   isComplete: boolean;

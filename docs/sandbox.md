@@ -6,7 +6,7 @@
 
 ## 1. 运行时形态
 
-内置 Agent 的 ask / govern 两种模式都**必须在沙箱内运行**；旧的 app 内 Pi SDK 运行时已经删除。
+内置 Agent 的 ask / govern / chart 三种模式都**必须在沙箱内运行**；旧的 app 内 Pi SDK 运行时已经删除。
 `ABI_SANDBOX_URL` / `ABI_SANDBOX_TOKEN` 未配置时，ABI 仍可管理数据源与资产，但会话提问会失败并提示沙箱未配置。
 `ABI_SANDBOX_TOKEN` 现在是 Compose 的必填项。
 

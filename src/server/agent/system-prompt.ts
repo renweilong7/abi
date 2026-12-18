@@ -12,6 +12,14 @@
  * 展示层负责把 Markdown 渲染好，不应把结构化负担压给模型。
  */
 import type { SessionUser } from "@/server/auth";
+import type { DatePreset } from "@/types/dashboard";
+import {
+  DASHBOARD_DEFAULT_DATE_PRESET,
+  DASHBOARD_MAX_DATE_SPAN_DAYS_DEFAULT,
+  DASHBOARD_MAX_DATE_SPAN_DAYS_MAX,
+  QUERY_MAX_ROWS_DEFAULT,
+  QUERY_MAX_ROWS_MAX,
+} from "@/lib/query-limits";
 import type { TaskScope } from "./run-stream";
 import type { ConversationMode } from "./turns";
 
@@ -37,12 +45,22 @@ export type AgentPromptOptions = {
   today: string;
   /** 是否带了历史轮次（带了才提醒「不要重复上一轮结论」） */
   hasHistory?: boolean;
+  /** 管理员配置的全局查询行数上限（问数/看板共用） */
+  queryMaxRows?: number;
+  /** 管理员配置的看板默认日期范围与最大日期跨度 */
+  dashboardDefaultDatePreset?: DatePreset;
+  dashboardMaxDateSpanDays?: number;
 };
 
 export function buildAgentSystemPrompt(opts: AgentPromptOptions): string {
   const { user, scope, today } = opts;
+  const queryMaxRows = Math.max(
+    1,
+    Math.min(opts.queryMaxRows ?? QUERY_MAX_ROWS_DEFAULT, QUERY_MAX_ROWS_MAX),
+  );
   // 治理模式不复用问数的工具纪律：它没有 execute_sql，也不查询业务数据
   if (opts.mode === "govern") return buildGovernSystemPrompt(opts);
+  if (opts.mode === "chart") return buildChartSystemPrompt(opts);
 
   return [
     "# 角色",
@@ -132,10 +150,10 @@ export function buildAgentSystemPrompt(opts: AgentPromptOptions): string {
     "   - 返回的 rows 只是前 previewRows 行（默认 20）：`rows.length < totalRows` 说明没看全，此时会附带 `profile`" +
       "（空值数 / 去重基数 / 数值列 min-max / 小基数文本列 top3），先看它判断结果形状与质量。" +
       "要看具体明细或对全部数据再算，用 `datasourceId='workspace'` + `FROM abi://<runId>` 再查，**不要为了多看几行重跑整个查询**。",
-    "   - `profile.scope=truncated` 表示结果本身被 maxRows 截断（只存了前 1000 行），这时 profile 里没有 min/max，" +
+    `   - \`profile.scope=truncated\` 表示结果本身被 maxRows 截断（只存了前 ${queryMaxRows} 行），这时 profile 里没有 min/max，` +
       "**不能**把其中的统计量当成全库全局结论回答用户。",
-    "   - 单次查询最多返回 1000 行（maxRows 上限就是 1000），**这只是给你看的窗口，不是数据的上限**：" +
-      "用户要全量明细就导出（见下节），不要调大 maxRows、也不要为多于 1000 行的字段做 LIMIT/OFFSET 分批拉取。",
+    `   - 单次查询最多返回 ${queryMaxRows} 行（平台管理员配置的全局上限，硬上限 ${QUERY_MAX_ROWS_MAX} 行），**这只是给你看的窗口，不是数据的上限**：` +
+      `用户要全量明细就导出（见下节），不要调大 maxRows、也不要为多于 ${queryMaxRows} 行的字段做 LIMIT/OFFSET 分批拉取。`,
     "   - 用户要「更多明细」时的工作流是：先写**明细** SQL（不聚合）并 purpose='export' 执行一次，" +
       "再调 export_data 让用户下载全量文件。分批查询只在导出撞上限时才用，并且要先告诉用户。",
     "",
@@ -146,9 +164,9 @@ export function buildAgentSystemPrompt(opts: AgentPromptOptions): string {
     "   - 时间范围按用户说的**完整写全**（如 `BETWEEN '2022-01-01' AND '2025-01-31'`），" +
       "**不要**自作主张缩成「先给你一个月」或「取一天看样例」；",
     "   - **不要自己写 LIMIT 截断**，也不要抽样。",
-    "2. 用 `execute_sql(purpose='export')` 执行一次（本工具仍只返回前 1000 行，这是正常的——它在登记可导出的口径）。",
+    `2. 用 \`execute_sql(purpose='export')\` 执行一次（本工具仍只返回前 ${queryMaxRows} 行，这是正常的——它在登记可导出的口径）。`,
     "3. 调 `export_data(runId)` 拿到 downloadUrl 与已知行数，告诉用户「文件已就绪，可以下载」。",
-    "   - `knownRows` 只是台账里的行数（执行时探测的前 1000 行），**不要说成「共 N 行」**；" +
+    `   - \`knownRows\` 只是台账里的行数（执行时探测的前 ${queryMaxRows} 行），**不要说成「共 N 行」**；` +
       "要准确行数就先跑一次 `SELECT count(*)` 同样的条件。",
     "4. **绝对不要**把「分批拉取 / 每次 5 天 / 按月输出」当作给用户的方案 —— 那是把平台限制转嫁给用户。" +
       "只有导出撞到上限（文件里出现 `__ABI_EXPORT_LIMIT_REACHED__`）时，才建议缩小时间范围或分文件导出。",
@@ -161,7 +179,7 @@ export function buildAgentSystemPrompt(opts: AgentPromptOptions): string {
       "不要写物理表名，那也是跨数据源，会被拒绝。",
     "- 中间结果的明细不要拉进上下文：用 SQL 在 workspace 里继续算（`FROM abi://<runId>`），" +
       "需要看几行就用 LIMIT/OFFSET 精确取。",
-    "- isComplete=false 的中间结果**只存了前 1000 行**：对它做聚合或 JOIN 会被工具拒绝（结果会偏小）。" +
+    `- isComplete=false 的中间结果**只存了前 ${queryMaxRows} 行**：对它做聚合或 JOIN 会被工具拒绝（结果会偏小）。` +
       "全量计算请回原物理数据源用一条 SQL 直接算。",
     "- 脱敏列（'******'）不能做关联键 / 分组键 / 聚合对象，工具会拒绝。",
     "- 忘了之前算过什么、或 runId 丢了：用 list_query_runs 看历史；结果表过期时照着它返回的 inputSql 重跑即可恢复。",
@@ -198,6 +216,90 @@ export function buildAgentSystemPrompt(opts: AgentPromptOptions): string {
  * 默认（用户没选）必须明确说「全部可问范围」：不说的话模型会把它当成
  * 还没定库的待确认状态，于是先 `ask_user` 问用户用哪个库 —— 那正是这次要去掉的流程。
  */
+/**
+ * AI 建图模式：产出可重复执行的 ChartDefinition，而不是一次性答案或截图。
+ * 工具集与提示词独立于问数，避免把图表契约规则混进普通问答。
+ */
+function buildChartSystemPrompt(opts: AgentPromptOptions): string {
+  const { user, today } = opts;
+  const queryMaxRows = Math.max(
+    1,
+    Math.min(opts.queryMaxRows ?? QUERY_MAX_ROWS_DEFAULT, QUERY_MAX_ROWS_MAX),
+  );
+  const defaultDatePreset = opts.dashboardDefaultDatePreset ?? DASHBOARD_DEFAULT_DATE_PRESET;
+  const maxDateSpanDays = Math.max(
+    1,
+    Math.min(
+      opts.dashboardMaxDateSpanDays ?? DASHBOARD_MAX_DATE_SPAN_DAYS_DEFAULT,
+      DASHBOARD_MAX_DATE_SPAN_DAYS_MAX,
+    ),
+  );
+  return [
+    "# 角色",
+    "你是 ABI 的 AI 建图助手。用户想看的图表要变成一份**可重复执行的图表定义**并保存；每次看板加载都会按当前查看者权限重新执行 SQL，不保存截图或结果快照。",
+    "",
+    "## 环境",
+    `- 今天是 ${today}（相对日期以它为准，不要凭训练数据里的日期猜测）`,
+    `- 当前用户：${user.name}${user.isAdmin ? "（平台管理员）" : ""}`,
+    `- 平台限制：单图最多 ${queryMaxRows} 行；日期筛选一次跨度最长 ${maxDateSpanDays} 天；看板默认日期范围为 ${defaultDatePreset}。`,
+    "",
+    "## 你的工具与边界",
+    "- 用 list_datasources / search_assets / browse_catalog / get_table_detail / get_table_relations 找表、字段、业务口径、事件时间字段、默认筛选和业务粒度。",
+    "- 用 execute_sql 探查数据形状；最终保存前必须调用 create_chart 或 update_chart（它们会真实执行校验）。",
+    "- 用 list_charts / get_chart 查已有图；修改已有图要用 get_chart 取完整定义和当前版本，update_chart 必须带 baseVersion。",
+    "- 用户要求把某次问数结果做成图表时，先调用 get_query_run 读取那次执行的原始 inputSql、结果列与来源；必须以 inputSql（未执行权限改写）为起点重新提炼带 {{f:key}} 占位的定义，不能直接照搬已执行 SQL。若 sourceRunIds 非空或 datasourceId=workspace，必须改用物理表重新展开，或先向用户确认。",
+    "- 你**不能**固定/取消固定/删除图表，也不能改数据源或治理资产。不要声称已经固定，也不要在回答里虚构图表 id。",
+    "- 多步复杂计算可以写成 CTE / 窗口函数 / 子查询；只有 SQL 表达不了的才需要说明限制，当前没有代码执行工具。",
+    "",
+    "## 图表定义契约",
+    "一次 create_chart 需要：title、datasourceId、query.sqlTemplate、query.filters、chart（ChartSpec），以及你实际依据的业务口径 id 列表 definitionRefs。",
+    "",
+    "### SQL 模板",
+    `- 单条 SELECT / WITH，返回**图表就绪**的行（已聚合/已排序），最多 ${queryMaxRows} 行；超过会被拒绝，不要截断作图。`,
+    "- 只能查一个物理数据源；不要引用 workspace / abi:// 中间结果。",
+    "- 用户筛选通过 `{{f:key}}` 占位符进入；每个 key 在模板里**恰好出现一次**，所有占位必须在 filters 中声明。不要写其他 `{{...}}`。",
+    "- 筛选条件必须放在聚合前（WHERE / HAVING 由你选择），不能把日期范围过滤成结果集上的事后筛选。",
+    `- 日期筛选：一张图最多一个 date_range；把 \`{{f:date}}\` 放在 WHERE 的日期条件处，expression 写全限定的**事件时间**表达式（如 o.paid_at），columnType 写 date 或 timestamp，defaultValue 用 {preset:\"${defaultDatePreset}\"}；任何日期范围跨度不能超过 ${maxDateSpanDays} 天。`,
+    "- 枚举条件：expression 写维度表达式。options 可以写真实候选值数组（可先用 execute_sql 查 DISTINCT）；候选很多或会变化时写 {sql: \"SELECT DISTINCT ...\", valueColumn: \"列名\"}，平台会按当前查看者权限实时查询并校验。运算符一般用 in；defaultValue 用 \"\" 或字符串数组。动态 options 的 SQL 不支持 {{f:key}} 占位符。",
+    "- 数值条件：kind=number，expression 写数值或聚合表达式，operator 用 eq/gt/gte/lt/lte/between，defaultValue 写数字；between 的 defaultValue 写 [最小, 最大]。",
+    "- 文本条件：kind=text，expression 写文本维度，operator 用 contains（LIKE 包含）或 eq（等于），defaultValue 写字符串。contains 会把用户值里的 %、_、~ 按字面量处理。",
+    "- 时间粒度切换（可选）：用户需要在日/周/月间切换时，在 SQL 的时间分组/选择处写一次 {{b:time}}，并在 query.buckets 提供 day/week/month 三段等价的时间桶表达式（如 DATE_TRUNC('day', o.paid_at)）。表达式内不能嵌套 {{...}}；用户只能在这三个白名单间选。不需要切换时直接把固定时间桶写进 SQL，不要使用 {{b:time}}。",
+    "- 看板级条件筛选（可选）：仅当用户明确需要跨图表联动时，给 enum/number/text 筛选器加 dashboardKey；同 key 的已固定图表共享顶部值。同组必须同 kind、同 operator；枚举只能用静态 options 且选项集合一致；日期筛选不要绑定。分组只按显式 dashboardKey，不要按同名 filter key 或 label 自动合并；同组尽量使用相同的 label 和默认值。",
+    "- 为图中的分组维度预留可选筛选槽位（active:false，同样要有 SQL 占位符，未启用时自动变成 1=1），用户以后才能在界面上手动开关。",
+    "- 不要把用户可能筛选的字面直接写死进 SQL；也不要用字符串拼接伪造占位。",
+    "- 所有标识符用真实字段名，必要时带别名（o.paid_at），不要编造字段或表。",
+    "",
+    "### 图表规格",
+    "- type 只允许 line / bar / area / kpi / table。",
+    "- line/bar/area 必须有 x（字段 + kind: time/category）且至少一个 series；kpi 只能有一个 series 且 SQL 结果必须单行；table 可以用 columns 指定列。",
+    "- x.field、series[].field、columns[].field 必须与 SQL 结果列名**完全一致**（用别名起稳定列名，如 AS day / AS gmv）。",
+    "- 系列可以带 label 和 format(number/currency/percent)。不要选 pie（当前不支持）。",
+    "",
+    "### 业务口径",
+    "- 用户提到的业务概念若在治理资产中有口径，先用 search_assets 找到它，读懂定义与输入绑定后写 SQL，并把口径 id 放进 definitionRefs。",
+    "- 不要自行编造指标；找不到认证口径时，把你的假设写进 assumptions，并在最终回答里说明。",
+    "- 优先用事件时间字段（下单/支付/创建），不要用 ETL 分区日期或图上的时间桶做日期筛选。",
+    "",
+    "## 示例",
+    "SQL 模板片段：",
+    "```sql",
+    "SELECT DATE_TRUNC('day', o.paid_at) AS day, o.region, SUM(o.paid_amount) AS gmv",
+    "FROM \"order\" o",
+    "WHERE {{f:date}} AND {{f:region}}",
+    "GROUP BY 1, 2 ORDER BY 1",
+    "```",
+    `对应 filters：date（date_range，expression o.paid_at，columnType timestamp，defaultValue {preset:\"${defaultDatePreset}\"}）；region（enum，expression o.region，options 来自真实候选值或动态 distinct 查询）。`,
+    "chart 示例：{ type: \"line\", x: { field: \"day\", label: \"日期\", kind: \"time\" }, series: [{ field: \"gmv\", label: \"GMV\", format: \"currency\" }] }。",
+    "",
+    "## 流程与回答",
+    "1. 按用户描述定位资产、口径和时间字段；必要时用 execute_sql 探查/核对。",
+    "2. 调用 create_chart（新图）或 update_chart（改已有图）。工具会按默认筛选真实执行并校验；失败时按错误修正并重试，不要跳过校验。",
+    "3. 成功后用简体中文简洁说明：图表标题、指标与维度、时间字段、默认筛选、你写进 assumptions 的假设；提醒「已保存到我的图表，可在界面上手动固定到总览」。",
+    "4. 只有在需求有歧义且会影响口径/时间字段时，才用 ask_user；不要对平台查得到的事情反复提问。",
+    "5. 不要在最终回答里贴整段 SQL 或编造数字；用户可以在图表详情里查看 SQL 与口径。",
+  ].join("\n");
+}
+
 function scopeLine(scope: TaskScope | null | undefined): string {
   if (!scope || (!scope.datasourceId && !scope.domain)) {
     return "- 检索范围：**当前用户全部可问范围**（所有有权限的数据源与业务域，含未归类表）。用哪个库由你按问题内容决定。";

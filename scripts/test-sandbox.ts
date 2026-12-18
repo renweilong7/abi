@@ -225,6 +225,10 @@ test("签发后可验证，且绑定用户 / 会话 / 模式", () => {
   assert.equal(c.conv, "conv_1");
   assert.equal(c.mode, "ask");
   assert.ok(c.exp > Math.floor(Date.now() / 1000));
+  // 建图是第三种模式，同样需要能签发/校验会话级令牌
+  const chartToken = createAgentToken({ userId: "u1", conversationId: "conv_1", mode: "chart" });
+  const chartClaims = verifyAgentToken(chartToken);
+  assert.equal(chartClaims?.mode, "chart");
 });
 
 test("篡改签名 / 过期 / 错误前缀都会被拒绝", () => {
@@ -330,6 +334,20 @@ test("平台工具名统一加 mcp__abi__ 前缀；sandbox:use 才出现本地�
     const govern = buildPiSystemPrompt({ user: withSandbox, mode: "govern" });
     assert.ok(govern.includes("mcp__abi__govern_inspect"));
     assert.ok(!govern.includes("## 本地代码与产物"));
+
+    const chart = buildPiSystemPrompt({
+      user: withSandbox,
+      mode: "chart",
+      queryMaxRows: 250,
+      dashboardDefaultDatePreset: "last_7d",
+      dashboardMaxDateSpanDays: 30,
+    });
+    assert.ok(chart.includes("mcp__abi__create_chart"));
+    assert.ok(!/(?<!mcp__abi__)create_chart/.test(chart));
+    assert.ok(chart.includes("单图最多 250 行"));
+    assert.ok(chart.includes("看板默认日期范围为 last_7d"));
+    assert.ok(chart.includes("日期筛选一次跨度最长 30 天"));
+    assert.ok(!chart.includes("## 本地代码与产物"));
   } finally {
     if (oldUrl === undefined) delete process.env.ABI_SANDBOX_URL;
     else process.env.ABI_SANDBOX_URL = oldUrl;
@@ -338,7 +356,7 @@ test("平台工具名统一加 mcp__abi__ 前缀；sandbox:use 才出现本地�
   }
 });
 
-test("内部 MCP 工具池：ask 带数据桥、govern 带治理工具，且都不暴露 ask_user / run_python", () => {
+test("内部 MCP 工具池：ask 带数据桥、govern 带治理工具、chart 带建图工具，且都不暴露 ask_user / run_python", () => {
   const oldUrl = process.env.ABI_SANDBOX_URL;
   const oldToken = process.env.ABI_SANDBOX_TOKEN;
   process.env.ABI_SANDBOX_URL = "http://sandbox";
@@ -377,6 +395,18 @@ test("内部 MCP 工具池：ask 带数据桥、govern 带治理工具，且都�
     assert.ok(!govern.includes("execute_sql"));
     assert.ok(!govern.includes("sandbox_load_data"));
     assert.ok(!govern.includes("ask_user"));
+
+    const chartTools = buildAgentToolProfile({ user: askUser, mode: "chart" }).tools.map((t) => t.name);
+    assert.ok(chartTools.includes("execute_sql"));
+    assert.ok(chartTools.includes("get_table_detail"));
+    assert.ok(chartTools.includes("create_chart"));
+    assert.ok(chartTools.includes("update_chart"));
+    assert.ok(chartTools.includes("list_charts"));
+    assert.ok(chartTools.includes("get_query_run"));
+    assert.ok(!chartTools.includes("sandbox_load_data"));
+    assert.ok(!chartTools.includes("export_data"));
+    assert.ok(!chartTools.includes("govern_inspect"));
+    assert.ok(!chartTools.includes("ask_user"));
   } finally {
     if (oldUrl === undefined) delete process.env.ABI_SANDBOX_URL;
     else process.env.ABI_SANDBOX_URL = oldUrl;

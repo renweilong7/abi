@@ -27,7 +27,7 @@ docker compose exec app npm run admin:create -- --email you@example.com
 
 > 角色 `abi` 与数据库 `abi` 只在 Postgres 数据卷**首次初始化**时创建；之后修改 `.env` 里的 `ABI_DB_PASSWORD` 不会自动改已有角色密码，需要 `ALTER ROLE` 或删除数据卷重建（`docker compose down -v` 会清掉平台库数据卷）。
 >
-> **代码沙箱 / Pi worker**：内置 Agent 的 ask / govern 都运行在沙箱 Pi RPC worker 里，旧 app 内运行时已删除；
+> **代码沙箱 / Pi worker**：内置 Agent 的 ask / govern / chart 都运行在沙箱 Pi RPC worker 里，旧 app 内运行时已删除；
 > Compose 会起 `sandbox` 服务，`ABI_SANDBOX_TOKEN` 必填。设置后可用沙箱里的 Python 做深度分析、生成图表/HTML/PDF/Excel 报表并发布为可下载产物。
 > 部署、隔离边界与限制见 [docs/sandbox.md](docs/sandbox.md)。
 

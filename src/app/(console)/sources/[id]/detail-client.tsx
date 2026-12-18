@@ -115,14 +115,14 @@ export function DatasourceDetail({
   async function rescan(profile: boolean) {
     setScanning(true);
     try {
-      const r = await api<{ tablesFound: number; tablesAdded: number; profiledTables: number }>("/api/scan", {
+      const r = await api<{ tablesFound: number; tablesAdded: number; profiledTables: number; chartsInvalidated?: number }>("/api/scan", {
         method: "POST",
         body: JSON.stringify({ datasourceId: datasource.id, profile }),
       });
       toast.push({
         kind: "success",
         title: "扫描完成",
-        description: `发现 ${r.tablesFound} 张表，新增 ${r.tablesAdded}${profile ? `，画像 ${r.profiledTables} 张` : ""}`,
+        description: `发现 ${r.tablesFound} 张表，新增 ${r.tablesAdded}${profile ? `，画像 ${r.profiledTables} 张` : ""}${r.chartsInvalidated ? `，看板失效 ${r.chartsInvalidated} 张` : ""}`,
       });
       router.refresh();
     } catch (e) {

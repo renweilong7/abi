@@ -5,6 +5,8 @@ import { usePathname, useRouter } from "next/navigation";
 import Link from "next/link";
 import {
   LayoutDashboard,
+  BarChart3,
+  Gauge,
   Database,
   Layers,
   Network,
@@ -35,6 +37,8 @@ const NAV: NavGroup[] = [
     title: "工作台",
     items: [
       { href: "/", label: "总览", icon: LayoutDashboard },
+      { href: "/charts", label: "图表库", icon: BarChart3 },
+      { href: "/platform", label: "平台概况", icon: Gauge },
       { href: "/chat", label: "智能问数", icon: Sparkles, perm: "ask:use" },
       { href: "/history", label: "问数记录", icon: History, perm: "audit:read" },
     ],
