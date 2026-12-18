@@ -129,8 +129,8 @@ export function ChartLibrary({
                   chart.pinned ? "border-brand-200 bg-brand-50/40" : "border-slate-200 bg-white",
                 )}
               >
-                <div className="flex min-h-0 flex-1 items-start gap-2">
-                  <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-slate-100 text-slate-500">
+                <div className="flex min-h-0 flex-1 items-stretch gap-2">
+                  <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center self-start rounded-md bg-slate-100 text-slate-500">
                     <TypeIcon type={chart.chart.type} />
                   </div>
                   <div className="flex min-h-0 min-w-0 flex-1 flex-col">
