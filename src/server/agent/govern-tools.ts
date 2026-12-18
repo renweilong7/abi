@@ -12,7 +12,6 @@ import type { ToolContext } from "@/server/tools/context";
 import { ToolError } from "@/server/tools/context";
 import { can } from "@/server/auth";
 import {
-  countSubmittedProposalsOfTurn,
   getDraftRowOfTurn,
   getProposalView,
   stageDraftOp,
@@ -23,7 +22,7 @@ import {
   waitForProposal,
   type ProposalOutcome,
 } from "@/server/govern/proposal-broker";
-import { MAX_PROPOSALS_PER_RUN, type ProposalToolApi } from "@/server/govern/proposal-api";
+import type { ProposalToolApi } from "@/server/govern/proposal-api";
 import {
   columnToolInput,
   definitionToolInput,
@@ -150,7 +149,16 @@ async function relationHandler(input: RelationToolInput, ctx: ToolContext, api?:
 
 type SubmitResult =
   | { status: "noop"; message: string; skippedAlreadyMatchedCount: number }
-  | { status: "applied"; proposalId: string; appliedCount: number; skippedCount: number; revertable: boolean; message: string }
+  | {
+      status: "applied";
+      proposalId: string;
+      appliedCount: number;
+      skippedCount: number;
+      /** 逐条审批时被用户明确取消的动作数（不计入 skipped 明细行） */
+      rejectedCount: number;
+      revertable: boolean;
+      message: string;
+    }
   | { status: "rejected"; proposalId: string; message: string }
   | { status: "pending_offline"; proposalId: string; pendingCount: number; message: string };
 
@@ -164,15 +172,6 @@ async function submitHandler(
     throw new ToolError("提交提案需要会话与轮次信息，当前上下文缺失", "internal");
   }
   const session = api.session;
-  /** 额度按轮算：查这一轮已提交的提案数（草稿不计；数据库是真相） */
-  const submitted = await countSubmittedProposalsOfTurn(ctx.conversationId, ctx.turnId);
-  if (submitted >= MAX_PROPOSALS_PER_RUN) {
-    throw new ToolError(
-      `本轮已经提交过 ${MAX_PROPOSALS_PER_RUN} 份提案，不能再提交了。请用一句话总结已经提交的内容，让用户在对话记录里审批。`,
-      "invalid_input",
-    );
-  }
-
   const draft = await getDraftRowOfTurn(ctx.conversationId, ctx.turnId, ctx.user.id);
   if (!draft) {
     throw new ToolError("当前轮次还没有暂存任何变更。先用 govern_domain / govern_table / govern_column 等工具暂存，再提交。", "invalid_input");
@@ -214,6 +213,7 @@ function toSubmitResult(
       proposalId,
       appliedCount: outcome.appliedCount,
       skippedCount: preview.conflictCount + preview.skippedAlreadyMatchedCount,
+      rejectedCount: outcome.rejectedCount ?? 0,
       revertable: true,
       message: proposalOutcomeMessage(outcome),
     };
@@ -300,7 +300,7 @@ export const governSubmitTool: GovernTool = {
   name: "govern_submit",
   description:
     "把本轮暂存的治理变更合并成一份提案，交人审批。**这是唯一让变更进入审批的入口**：" +
-    "不调用它，暂存的操作不会生效。调用后本轮会暂停等用户点「确认应用 / 取消」；" +
+    "不调用它，暂存的操作不会生效。调用后本轮会暂停，等用户在卡片里逐个动作确认或取消；" +
     "只有拿到 status=\"applied\" 才能对用户说已修改。",
   input: submitToolInput,
   handler: submitHandler as unknown as GovernTool["handler"],

@@ -30,7 +30,7 @@ import {
   objects,
   semanticRelations,
 } from "@/server/db/schema";
-import { and, desc, eq, inArray, ne, or } from "drizzle-orm";
+import { and, desc, eq, inArray, or, sql, type SQLWrapper } from "drizzle-orm";
 import { newId, nowSeconds, parseJson } from "@/lib/utils";
 import type { SessionUser } from "@/server/auth";
 import { can } from "@/server/auth";
@@ -183,8 +183,8 @@ function emptyPreview(): ProposalPreview {
   return { headline: "", counts: { tables: 0, columns: 0, domains: 0, datasources: 0 }, conflictCount: 0, skippedAlreadyMatchedCount: 0, warnings: [] };
 }
 
-export async function getProposalRow(id: string): Promise<ProposalRow | null> {
-  const [row] = await db.select().from(governanceProposals).where(eq(governanceProposals.id, id)).limit(1);
+export async function getProposalRow(id: string, handle: DbHandle = db): Promise<ProposalRow | null> {
+  const [row] = await handle.select().from(governanceProposals).where(eq(governanceProposals.id, id)).limit(1);
   return row ?? null;
 }
 
@@ -339,34 +339,14 @@ export type DraftStageResult =
   | { status: "staged"; draftId: string; preview: ProposalPreview; appended: boolean }
   | { status: "noop"; preview: ProposalPreview; message: string };
 
-/**
- * 本轮（turnId）已经提交过几份提案。
- *
- * 额度按**轮**算：用户新问一轮 → 新 turnId → 自动从 0 开始，不需要谁去重置内存。
- * 以数据库为真相也意味着进程重启 / 跨进程续跑不会把同一轮已用的额度丢掉。
- * 草稿不算（只有真正进入审批的提案才占额度）。
- */
-export async function countSubmittedProposalsOfTurn(conversationId: string, turnId: string): Promise<number> {
-  const rows = await db
-    .select({ id: governanceProposals.id })
-    .from(governanceProposals)
-    .where(
-      and(
-        eq(governanceProposals.conversationId, conversationId),
-        eq(governanceProposals.turnId, turnId),
-        ne(governanceProposals.status, "draft"),
-      ),
-    );
-  return rows.length;
-}
-
 /** 当前轮次是否已有一份草稿 */
 export async function getDraftRowOfTurn(
   conversationId: string,
   turnId: string,
   userId: string,
+  handle: DbHandle = db,
 ): Promise<ProposalRow | null> {
-  const [row] = await db
+  const [row] = await handle
     .select()
     .from(governanceProposals)
     .where(
@@ -392,6 +372,57 @@ function draftEnvelope(raw: RawProposalOp[], expanded: ProposalOp[]): string {
 }
 
 /**
+ * 同一轮次 + 同一用户的草稿槽位串行化锁。
+ *
+ * 模型经常会**并行**发起多个 govern_* 工具调用。没有锁时，它们会同时
+ * `SELECT` 到「还没有草稿」，于是各自 INSERT 一份草稿 —— 用户看到的就是十几张
+ * 草稿卡片，并且后续 submit 只会提交其中一份，其它动作静默丢失。
+ *
+ * 锁必须放在同一个事务里：拿到锁之后再读草稿、追加、写回，事务提交时释放。
+ * 用数据库 advisory lock 而不是进程内 Map，进程重启 / 多实例也能正确串行。
+ */
+function draftLockKey(conversationId: string, turnId: string, userId: string): [string, string] {
+  return [`govern:draft:${conversationId}:${turnId}`, userId];
+}
+
+async function lockDraftSlot(
+  tx: { execute: (query: SQLWrapper) => Promise<unknown> },
+  conversationId: string,
+  turnId: string,
+  userId: string,
+): Promise<void> {
+  const [key, user] = draftLockKey(conversationId, turnId, userId);
+  await tx.execute(
+    sql`select pg_advisory_xact_lock(hashtext(${key}::text), hashtext(${user}::text))`,
+  );
+}
+
+/**
+ * 进程内的草稿写队列。
+ *
+ * 上面的数据库锁解决「多个进程/实例」的并发；但单个进程里如果同时开几十个
+ * `db.transaction` 去等锁，连接池会被等待中的事务占满，而拿到锁的那个事务
+ * 展开时还需要一条连接，反而死锁。这里先把进程内的草稿写操作排成一条队，
+ * 保证同一时刻只有一个事务在跑；跨实例仍然由 advisory lock 串行。
+ */
+let draftMutationTail: Promise<void> = Promise.resolve();
+
+async function withDraftMutation<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = draftMutationTail;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  draftMutationTail = prev.catch(() => {}).then(() => gate);
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
+}
+
+/**
  * 暂存一个原始操作。
  *
  * **只读**：展开、幂等剔除、冲突扫描都发生在 `expandProposal` 里，资产表零改动。
@@ -403,60 +434,65 @@ export async function stageDraftOp(params: {
   user: SessionUser;
   op: RawProposalOp;
 }): Promise<DraftStageResult> {
-  const existing = await getDraftRowOfTurn(params.conversationId, params.turnId, params.user.id);
-  const prevRaw = existing ? draftRawOps(existing) : [];
-  if (prevRaw.length >= MAX_OPS) {
-    throw new GovernError(400, `一份提案最多 ${MAX_OPS} 组操作，请先提交当前草稿`);
-  }
+  return withDraftMutation(() =>
+    db.transaction(async (tx) => {
+      await lockDraftSlot(tx, params.conversationId, params.turnId, params.user.id);
+      const existing = await getDraftRowOfTurn(params.conversationId, params.turnId, params.user.id, tx);
+      const prevRaw = existing ? draftRawOps(existing) : [];
+      if (prevRaw.length >= MAX_OPS) {
+        throw new GovernError(400, `一份提案最多 ${MAX_OPS} 组操作，请先提交当前草稿`);
+      }
 
-  const nextRaw = [...prevRaw, params.op];
-  const expanded = await expandProposal({
-    title: "草稿",
-    summary: "草稿",
-    operations: nextRaw,
-  });
+      const nextRaw = [...prevRaw, params.op];
+      const expanded = await expandProposal({
+        title: "草稿",
+        summary: "草稿",
+        operations: nextRaw,
+      });
 
-  if (expanded.empty) {
-    return {
-      status: "noop",
-      preview: existing ? parseJson<ProposalPreview>(existing.previewJson, emptyPreview()) : expanded.preview,
-      message: "这次操作的目标已经是目标状态，没有产生新的变更",
-    };
-  }
+      if (expanded.empty) {
+        return {
+          status: "noop",
+          preview: existing ? parseJson<ProposalPreview>(existing.previewJson, emptyPreview()) : expanded.preview,
+          message: "这次操作的目标已经是目标状态，没有产生新的变更",
+        };
+      }
 
-  if (existing) {
-    const updated = await db
-      .update(governanceProposals)
-      .set({
+      if (existing) {
+        const updated = await tx
+          .update(governanceProposals)
+          .set({
+            operationsJson: draftEnvelope(nextRaw, expanded.operations),
+            previewJson: JSON.stringify(expanded.preview),
+          })
+          .where(and(eq(governanceProposals.id, existing.id), eq(governanceProposals.status, "draft")))
+          .returning({ id: governanceProposals.id });
+        if (updated.length === 0) throw new GovernError(409, "草稿已被提交或丢弃，请重新暂存");
+        return { status: "staged", draftId: existing.id, preview: expanded.preview, appended: true };
+      }
+
+      const id = newId("prop");
+      const row: ProposalRow = {
+        id,
+        conversationId: params.conversationId,
+        turnId: params.turnId,
+        userId: params.user.id,
+        title: "待提交的治理草稿",
+        summary: "",
+        status: "draft",
         operationsJson: draftEnvelope(nextRaw, expanded.operations),
         previewJson: JSON.stringify(expanded.preview),
-      })
-      .where(and(eq(governanceProposals.id, existing.id), eq(governanceProposals.status, "draft")))
-      .returning({ id: governanceProposals.id });
-    if (updated.length === 0) throw new GovernError(409, "草稿已被提交或丢弃，请重新暂存");
-    return { status: "staged", draftId: existing.id, preview: expanded.preview, appended: true };
-  }
-
-  const id = newId("prop");
-  const row: ProposalRow = {
-    id,
-    conversationId: params.conversationId,
-    turnId: params.turnId,
-    userId: params.user.id,
-    title: "待提交的治理草稿",
-    summary: "",
-    status: "draft",
-    operationsJson: draftEnvelope(nextRaw, expanded.operations),
-    previewJson: JSON.stringify(expanded.preview),
-    beforeSnapshotJson: "[]",
-    userEditsJson: "{}",
-    errorMessage: "",
-    createdAt: nowSeconds(),
-    resolvedAt: null,
-    revertedAt: null,
-  };
-  await db.insert(governanceProposals).values(row);
-  return { status: "staged", draftId: id, preview: expanded.preview, appended: false };
+        beforeSnapshotJson: "[]",
+        userEditsJson: "{}",
+        errorMessage: "",
+        createdAt: nowSeconds(),
+        resolvedAt: null,
+        revertedAt: null,
+      };
+      await tx.insert(governanceProposals).values(row);
+      return { status: "staged", draftId: id, preview: expanded.preview, appended: false };
+    }),
+  );
 }
 
 /** 冻结草稿 → pending。空草稿直接删掉并返回 empty，不生成卡片。 */
@@ -465,53 +501,69 @@ export async function submitDraft(
   user: SessionUser,
   input: { title: string; summary: string },
 ): Promise<{ row: ProposalRow; expanded: ExpandedProposal } | { empty: true; preview: ProposalPreview }> {
-  const row = await getProposalRow(id);
-  if (!row) throw new GovernError(404, "草稿不存在");
-  assertDraftOwner(user, row);
+  const initial = await getProposalRow(id);
+  if (!initial) throw new GovernError(404, "草稿不存在");
 
-  const raw = draftRawOps(row);
-  if (raw.length === 0) {
-    await db.delete(governanceProposals).where(and(eq(governanceProposals.id, id), eq(governanceProposals.status, "draft")));
-    return { empty: true, preview: emptyPreview() };
-  }
+  return withDraftMutation(() =>
+    db.transaction(async (tx) => {
+      await lockDraftSlot(tx, initial.conversationId, initial.turnId, initial.userId);
+      const row = await getProposalRow(id, tx);
+      if (!row) throw new GovernError(404, "草稿不存在");
+      assertDraftOwner(user, row);
 
-  const expanded = await expandProposal({
-    title: input.title,
-    summary: input.summary,
-    operations: raw,
-  });
-  if (expanded.empty) {
-    await db.delete(governanceProposals).where(and(eq(governanceProposals.id, id), eq(governanceProposals.status, "draft")));
-    return { empty: true, preview: expanded.preview };
-  }
+      const raw = draftRawOps(row);
+      if (raw.length === 0) {
+        await tx.delete(governanceProposals).where(and(eq(governanceProposals.id, id), eq(governanceProposals.status, "draft")));
+        return { empty: true as const, preview: emptyPreview() };
+      }
 
-  const updated = await db
-    .update(governanceProposals)
-    .set({
-      title: input.title.slice(0, 80),
-      summary: input.summary.slice(0, 500),
-      status: "pending",
-      operationsJson: JSON.stringify(expanded.operations),
-      previewJson: JSON.stringify(expanded.preview),
-      errorMessage: "",
-      resolvedAt: null,
-    })
-    .where(and(eq(governanceProposals.id, id), eq(governanceProposals.status, "draft")))
-    .returning();
-  if (updated.length === 0) throw new GovernError(409, "草稿已被提交或丢弃，请刷新后重试");
-  return { row: updated[0], expanded };
+      const expanded = await expandProposal({
+        title: input.title,
+        summary: input.summary,
+        operations: raw,
+      });
+      if (expanded.empty) {
+        await tx.delete(governanceProposals).where(and(eq(governanceProposals.id, id), eq(governanceProposals.status, "draft")));
+        return { empty: true as const, preview: expanded.preview };
+      }
+
+      const updated = await tx
+        .update(governanceProposals)
+        .set({
+          title: input.title.slice(0, 80),
+          summary: input.summary.slice(0, 500),
+          status: "pending",
+          operationsJson: JSON.stringify(expanded.operations),
+          previewJson: JSON.stringify(expanded.preview),
+          errorMessage: "",
+          resolvedAt: null,
+        })
+        .where(and(eq(governanceProposals.id, id), eq(governanceProposals.status, "draft")))
+        .returning();
+      if (updated.length === 0) throw new GovernError(409, "草稿已被提交或丢弃，请刷新后重试");
+      return { row: updated[0], expanded };
+    }),
+  );
 }
 
 /** 丢弃草稿（仅 draft 可删） */
 export async function discardDraft(id: string, user: SessionUser): Promise<void> {
-  const row = await getProposalRow(id);
-  if (!row) throw new GovernError(404, "草稿不存在");
-  assertDraftOwner(user, row);
-  const deleted = await db
-    .delete(governanceProposals)
-    .where(and(eq(governanceProposals.id, id), eq(governanceProposals.status, "draft")))
-    .returning({ id: governanceProposals.id });
-  if (deleted.length === 0) throw new GovernError(409, "草稿已被提交，无法丢弃");
+  const initial = await getProposalRow(id);
+  if (!initial) throw new GovernError(404, "草稿不存在");
+
+  await withDraftMutation(() =>
+    db.transaction(async (tx) => {
+      await lockDraftSlot(tx, initial.conversationId, initial.turnId, initial.userId);
+      const row = await getProposalRow(id, tx);
+      if (!row) throw new GovernError(404, "草稿不存在");
+      assertDraftOwner(user, row);
+      const deleted = await tx
+        .delete(governanceProposals)
+        .where(and(eq(governanceProposals.id, id), eq(governanceProposals.status, "draft")))
+        .returning({ id: governanceProposals.id });
+      if (deleted.length === 0) throw new GovernError(409, "草稿已被提交，无法丢弃");
+    }),
+  );
 }
 
 function assertDraftOwner(user: SessionUser, row: ProposalRow): void {
@@ -527,29 +579,70 @@ function assertDraftOwner(user: SessionUser, row: ProposalRow): void {
 
 /* ------------------------------------------------------------------ 审批：apply / reject / revert */
 
+type ProposalOpResolution = {
+  applied: Set<number>;
+  rejected: Set<number>;
+};
+
+function opResolution(userEdits: ProposalUserEdits): ProposalOpResolution {
+  return {
+    applied: new Set(userEdits.appliedOpIndexes ?? []),
+    rejected: new Set(userEdits.rejectedOpIndexes ?? []),
+  };
+}
+
+function uniqueOpIndexes(indexes: number[] | undefined): number[] {
+  return [...new Set((indexes ?? []).filter((n) => Number.isInteger(n)))];
+}
+
+/** 统计一组操作实际会应用的变更数：明细按行计，目标级动作按 1 个动作计 */
+function countAppliedChanges(operations: ProposalOp[], excluded: Set<string>, applied: Set<number>): number {
+  let n = 0;
+  for (const op of operations) {
+    if (!applied.has(op.opIndex)) continue;
+    if (op.items.length > 0) n += op.items.filter((it) => !excluded.has(it.itemId)).length;
+    else n += 1;
+  }
+  return n;
+}
+
 export type ApplyOptions = {
   /** 用户反选掉的行（`ProposalItem.itemId`） */
   excludedItemIds?: string[];
   /** 卡内微调：键是 `opIndex`（字符串），值是要覆盖的字段 */
   overrides?: Record<string, ProposalPatch>;
+  /**
+   * 只处理指定的动作。不传 = 处理这份提案里所有**尚未处理**的动作。
+   * 前端现在是逐动作调用（每次传一个 opIndex）；不传的整单 apply 只留给旧客户端 / 测试。
+   */
+  opIndexes?: number[];
 };
 
 export type ApplyResult = {
   proposalId: string;
-  status: "applied";
+  /** 本次调用后的总体状态；还有动作未处理时仍是 pending */
+  status: "pending" | "applied" | "rejected";
+  /** 本次调用实际应用的变更数 */
   appliedCount: number;
+  /** 整份提案累计已应用的变更数（用于收尾通知模型） */
+  totalAppliedCount: number;
+  /** 本次调用跳过的明细行数 */
   skippedCount: number;
   conflictsIncluded: number;
+  /** 还未处理的动作数 */
+  remainingCount: number;
 };
 
 /**
- * 应用提案：二次校验 → 抢占状态 → 事务内采集快照 + 应用变更 → 写审计 → 标 applied。
+ * 应用提案：二次校验 → 抢占状态 → 事务内采集快照 + 应用变更 → 写审计。
+ *
+ * 支持**逐动作应用**：一次只应用一个（或指定的几个）op，其余动作继续 pending。
+ * 全部动作都被处理（应用或取消）后，提案才进入最终状态 applied / rejected。
  *
  * **幂等**：`UPDATE … SET status='applying' WHERE id=? AND status='pending'` 抢占，
- * 双击提交时第二次抢不到，直接返回「已在处理中」而不是再执行一遍。
+ * 双击 / 并发时第二次抢不到，直接返回「正在处理」而不是再执行一遍。
  *
- * **原子**：快照与变更在同一个事务里 —— 中途失败时资产表回滚、状态回 `pending`，
- * 不会留下「改了一半、快照只有前一半」的状态（那样 rollback 会覆盖别人的值）。
+ * **原子**：每个动作的快照与变更在同一个事务里；中途失败时资产表回滚、状态回 `pending`。
  */
 export async function applyProposal(
   id: string,
@@ -558,11 +651,30 @@ export async function applyProposal(
 ): Promise<ApplyResult> {
   const row = await getProposalRow(id);
   if (!row) throw new GovernError(404, "提案不存在");
-  const { operations } = hydrate(row);
-  assertApprovable(user, row, operations);
+  const { operations: allOperations, userEdits: initialEdits } = hydrate(row);
+  assertApprovable(user, row, allOperations);
   if (row.status !== "pending") {
     throw new GovernError(409, row.status === "applied" ? "该提案已应用，如需回退请点「撤销」" : `该提案当前状态为 ${row.status}，无法应用`);
   }
+
+  const requested = opts.opIndexes ? uniqueOpIndexes(opts.opIndexes) : null;
+  const initialResolution = opResolution(initialEdits);
+  const allIndexes = new Set(allOperations.map((op) => op.opIndex));
+  if (requested) {
+    if (requested.length === 0) throw new GovernError(400, "没有指定要应用的动作");
+    for (const i of requested) {
+      if (!allIndexes.has(i)) throw new GovernError(404, `动作不存在：${i}`);
+      if (initialResolution.applied.has(i) || initialResolution.rejected.has(i)) {
+        throw new GovernError(409, "该动作已处理，请刷新后重试");
+      }
+    }
+  }
+  const initialTargetIndexes = requested
+    ? requested
+    : allOperations
+        .filter((op) => !initialResolution.applied.has(op.opIndex) && !initialResolution.rejected.has(op.opIndex))
+        .map((op) => op.opIndex);
+  if (initialTargetIndexes.length === 0) throw new GovernError(409, "这份提案没有待处理的动作");
 
   // 抢占：并发 / 双击时只有一个请求能把它从 pending 推到 applying
   const claimed = await db
@@ -572,15 +684,39 @@ export async function applyProposal(
     .returning({ id: governanceProposals.id });
   if (claimed.length === 0) throw new GovernError(409, "该提案正在被处理，请勿重复提交");
 
-  const excluded = new Set(opts.excludedItemIds ?? []);
-  const overrides = opts.overrides ?? {};
-
-  const snapshots: ProposalSnapshot[] = [];
-  let appliedCount = 0;
-  let skippedCount = 0;
-  let conflictsIncluded = 0;
-
   try {
+    // claim 之后重新读，拿到最新进度（上一个动作可能刚处理完）
+    const fresh = await getProposalRow(id);
+    if (!fresh) throw new GovernError(404, "提案不存在");
+    const hydrated = hydrate(fresh);
+    const operations = hydrated.operations;
+    const resolution = opResolution(hydrated.userEdits);
+    const targetIndexes = requested
+      ? requested
+      : operations
+          .filter((op) => !resolution.applied.has(op.opIndex) && !resolution.rejected.has(op.opIndex))
+          .map((op) => op.opIndex);
+    if (requested) {
+      for (const i of requested) {
+        if (resolution.applied.has(i) || resolution.rejected.has(i)) {
+          throw new GovernError(409, "该动作已处理，请刷新后重试");
+        }
+      }
+    }
+    const targetSet = new Set(targetIndexes);
+    const targetOps = operations.filter((op) => targetSet.has(op.opIndex));
+    if (targetOps.length === 0) throw new GovernError(409, "这份提案没有待处理的动作");
+
+    const excluded = new Set(opts.excludedItemIds ?? hydrated.userEdits.excludedItemIds ?? []);
+    const overrides = opts.overrides ?? hydrated.userEdits.overrides ?? {};
+    const existingSnapshots = hydrated.snapshots;
+    const nextApplied = new Set(resolution.applied);
+    const nextRejected = new Set(resolution.rejected);
+    const snapshots: ProposalSnapshot[] = [];
+    let appliedCount = 0;
+    let skippedCount = 0;
+    let conflictsIncluded = 0;
+
     /**
      * **先在事务外把要用到的行全部读好**。
      *
@@ -588,45 +724,73 @@ export async function applyProposal(
      * 走的是另一条隐式事务 —— 在写事务进行中插入一条读，会得到 `SQLITE_BUSY: database is locked`。
      * 服务层函数因此都接受可选的「已知当前行」参数：事务内只写不读。
      */
-    const ctx = await collectApplyContext(operations, excluded, overrides);
+    const ctx = await collectApplyContext(targetOps, excluded, overrides);
 
-    const summary = await db.transaction(async (tx) => {
-      for (const op of operations) {
+    await db.transaction(async (tx) => {
+      for (const op of targetOps) {
         const ov = overrides[String(op.opIndex)] as Record<string, PatchValue> | undefined;
-        // 域级操作没有明细节：整条要么执行、要么被用户排除（`op:<opIndex>`）
         if (op.items.length === 0) {
+          // 目标级操作没有明细：被 op:<opIndex> 排除视作明确跳过，否则整条应用
           if (excluded.has(`op:${op.opIndex}`)) {
+            nextRejected.add(op.opIndex);
             skippedCount++;
             continue;
           }
           const n = await applyTargetOperation(op, ov, ctx, snapshots, tx, user, id);
+          if (n <= 0) throw new GovernError(400, `这个动作没有可应用的变化：${op.label}`);
+          nextApplied.add(op.opIndex);
           appliedCount += n;
           continue;
         }
         const selected = op.items.filter((it) => !excluded.has(it.itemId));
         skippedCount += op.items.length - selected.length;
         conflictsIncluded += selected.filter((it) => it.conflict).length;
-        if (selected.length === 0) continue;
+        if (selected.length === 0) {
+          nextRejected.add(op.opIndex);
+          continue;
+        }
         await applyItems(op, selected, ov, ctx, snapshots, tx, user, id);
+        nextApplied.add(op.opIndex);
         appliedCount += selected.length;
       }
       if (appliedCount === 0) throw new GovernError(400, "没有选中任何一项变更，提案未应用");
-      return { appliedCount, skippedCount, conflictsIncluded };
     });
 
-    // 事务提交之后才标 applied：中断在中间时状态仍是 applying，便于排查
+    const allResolved = operations.every(
+      (op) => nextApplied.has(op.opIndex) || nextRejected.has(op.opIndex),
+    );
+    const anyApplied = nextApplied.size > 0;
+    const finalStatus: ApplyResult["status"] = allResolved ? (anyApplied ? "applied" : "rejected") : "pending";
+    const totalAppliedCount = countAppliedChanges(operations, excluded, nextApplied);
+    const remainingCount = operations.length - nextApplied.size - nextRejected.size;
+    const userEdits: ProposalUserEdits = {
+      ...hydrated.userEdits,
+      excludedItemIds: [...excluded],
+      overrides: overrides as never,
+      appliedOpIndexes: [...nextApplied],
+      rejectedOpIndexes: [...nextRejected],
+    };
+
     await db
       .update(governanceProposals)
       .set({
-        status: "applied",
-        beforeSnapshotJson: JSON.stringify(snapshots),
-        userEditsJson: JSON.stringify({ excludedItemIds: [...excluded], overrides: overrides as never }),
-        resolvedAt: nowSeconds(),
+        status: finalStatus,
+        beforeSnapshotJson: JSON.stringify([...existingSnapshots, ...snapshots]),
+        userEditsJson: JSON.stringify(userEdits),
+        resolvedAt: finalStatus === "pending" ? fresh.resolvedAt : nowSeconds(),
         errorMessage: "",
       })
       .where(eq(governanceProposals.id, id));
 
-    return { proposalId: id, status: "applied", ...summary };
+    return {
+      proposalId: id,
+      status: finalStatus,
+      appliedCount,
+      totalAppliedCount,
+      skippedCount,
+      conflictsIncluded,
+      remainingCount,
+    };
   } catch (e) {
     /**
      * 失败要把状态放回 pending（并记原因），否则提案卡会永远停在「应用失败」且不能再点。
@@ -775,25 +939,124 @@ async function applyItems(
   if (!handled) throw new GovernError(400, `未注册的治理操作：${op.op}`);
 }
 
-/** 取消提案 */
-export async function rejectProposal(id: string, user: SessionUser, reason?: string): Promise<{ proposalId: string }> {
+export type RejectOptions = {
+  /** 只取消指定的动作；不传 = 取消所有尚未处理的动作 */
+  opIndexes?: number[];
+};
+
+export type RejectResult = {
+  proposalId: string;
+  /** 本次调用后的总体状态；还有动作未处理时仍是 pending */
+  status: "pending" | "applied" | "rejected";
+  totalAppliedCount: number;
+  rejectedCount: number;
+  remainingCount: number;
+};
+
+/**
+ * 取消提案 / 取消其中的某个动作。
+ *
+ * 已应用的动作不会被取消（它们已经写库，回滚请走 revert）；这里只处理尚未应用的动作。
+ */
+export async function rejectProposal(
+  id: string,
+  user: SessionUser,
+  reason?: string,
+  opts: RejectOptions = {},
+): Promise<RejectResult> {
   const row = await getProposalRow(id);
   if (!row) throw new GovernError(404, "提案不存在");
-  assertApprovable(user, row, hydrate(row).operations);
+  const hydrated = hydrate(row);
+  assertApprovable(user, row, hydrated.operations);
   if (row.status !== "pending") throw new GovernError(409, `该提案当前状态为 ${row.status}，无法取消`);
-  const updated = await db
+
+  const requested = opts.opIndexes ? uniqueOpIndexes(opts.opIndexes) : null;
+  const initialResolution = opResolution(hydrated.userEdits);
+  const allIndexes = new Set(hydrated.operations.map((op) => op.opIndex));
+  if (requested) {
+    if (requested.length === 0) throw new GovernError(400, "没有指定要取消的动作");
+    for (const i of requested) {
+      if (!allIndexes.has(i)) throw new GovernError(404, `动作不存在：${i}`);
+      if (initialResolution.applied.has(i) || initialResolution.rejected.has(i)) {
+        throw new GovernError(409, "该动作已处理，请刷新后重试");
+      }
+    }
+  }
+  const initialTargetCount = requested
+    ? requested.length
+    : hydrated.operations.filter(
+        (op) => !initialResolution.applied.has(op.opIndex) && !initialResolution.rejected.has(op.opIndex),
+      ).length;
+  if (initialTargetCount === 0) throw new GovernError(409, "这份提案没有待处理的动作");
+
+  const claimed = await db
     .update(governanceProposals)
-    .set({
-      status: "rejected",
-      resolvedAt: nowSeconds(),
-      userEditsJson: reason ? JSON.stringify({ excludedItemIds: [], overrides: {}, reason }) : row.userEditsJson,
-    })
+    .set({ status: "applying" })
     .where(and(eq(governanceProposals.id, id), eq(governanceProposals.status, "pending")))
     .returning({ id: governanceProposals.id });
-  if (updated.length === 0) throw new GovernError(409, "该提案状态已变化，请刷新后重试");
-  return { proposalId: id };
-}
+  if (claimed.length === 0) throw new GovernError(409, "该提案正在被处理，请勿重复提交");
 
+  try {
+    const fresh = await getProposalRow(id);
+    if (!fresh) throw new GovernError(404, "提案不存在");
+    const freshHydrated = hydrate(fresh);
+    const operations = freshHydrated.operations;
+    const resolution = opResolution(freshHydrated.userEdits);
+    const requestedIndexes = requested;
+    if (requestedIndexes) {
+      for (const i of requestedIndexes) {
+        if (resolution.applied.has(i) || resolution.rejected.has(i)) {
+          throw new GovernError(409, "该动作已处理，请刷新后重试");
+        }
+      }
+    }
+    const targetIndexes = requestedIndexes
+      ? requestedIndexes
+      : operations
+          .filter((op) => !resolution.applied.has(op.opIndex) && !resolution.rejected.has(op.opIndex))
+          .map((op) => op.opIndex);
+    if (targetIndexes.length === 0) throw new GovernError(409, "这份提案没有待处理的动作");
+    const nextRejected = new Set(resolution.rejected);
+    for (const i of targetIndexes) nextRejected.add(i);
+    const allResolved = operations.every(
+      (op) => resolution.applied.has(op.opIndex) || nextRejected.has(op.opIndex),
+    );
+    const anyApplied = resolution.applied.size > 0;
+    const finalStatus: RejectResult["status"] = allResolved ? (anyApplied ? "applied" : "rejected") : "pending";
+    const excluded = new Set(freshHydrated.userEdits.excludedItemIds ?? []);
+    const totalAppliedCount = countAppliedChanges(operations, excluded, resolution.applied);
+    const remainingCount = operations.length - resolution.applied.size - nextRejected.size;
+    const userEdits: ProposalUserEdits = {
+      ...freshHydrated.userEdits,
+      appliedOpIndexes: [...resolution.applied],
+      rejectedOpIndexes: [...nextRejected],
+      ...(reason ? { reason } : {}),
+    };
+    await db
+      .update(governanceProposals)
+      .set({
+        status: finalStatus,
+        userEditsJson: JSON.stringify(userEdits),
+        resolvedAt: finalStatus === "pending" ? fresh.resolvedAt : nowSeconds(),
+        errorMessage: "",
+      })
+      .where(eq(governanceProposals.id, id));
+    return {
+      proposalId: id,
+      status: finalStatus,
+      totalAppliedCount,
+      rejectedCount: targetIndexes.length,
+      remainingCount,
+    };
+  } catch (e) {
+    const gErr = e as GovernErrorType | Error;
+    await db
+      .update(governanceProposals)
+      .set({ status: "pending", errorMessage: String(gErr.message ?? "取消失败").slice(0, 500) })
+      .where(eq(governanceProposals.id, id));
+    throw e;
+  }
+}
 
 /**
  * 整单撤销：按 `beforeSnapshotJson` 逐项恢复。

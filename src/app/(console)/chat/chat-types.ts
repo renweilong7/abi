@@ -247,7 +247,14 @@ export type ProposalView = {
   status: ProposalStatus;
   operations: ProposalOp[];
   preview: ProposalPreview;
-  userEdits: { excludedItemIds?: string[]; overrides?: Record<string, Record<string, ProposalValue>> };
+  userEdits: {
+    excludedItemIds?: string[];
+    overrides?: Record<string, Record<string, ProposalValue>>;
+    /** 已逐个确认应用 / 取消的操作（按 opIndex） */
+    appliedOpIndexes?: number[];
+    rejectedOpIndexes?: number[];
+    reason?: string;
+  };
   errorMessage: string;
   createdAt: number;
   resolvedAt: number | null;

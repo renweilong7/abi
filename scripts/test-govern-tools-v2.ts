@@ -752,6 +752,37 @@ await test("metric:write 用户可以暂存口径（草稿隔离到自己的会�
   assert.ok(draft);
 });
 
+/* ------------------------------------------------------------------ 5.5 并发暂存 */
+
+console.log("\n[并发暂存：同一轮动作合并到同一份草稿]");
+
+await test("并行 govern_table 调用不会产生多份草稿", async () => {
+  const ids = Array.from({ length: 10 }, (_, i) => `obj_race_${i}`);
+  for (const id of ids) {
+    await ins("INSERT INTO objects (id,datasource_id,schema_name,name,enabled,missing) VALUES (?,?,?,?,1,0)", [
+      id,
+      "ds_1",
+      "main",
+      `t_race_${id}`,
+    ]);
+  }
+  const raceCtx = { ...(ctx as Record<string, unknown>), conversationId: "conv_race", turnId: "turn_race" } as never;
+  await Promise.all(
+    ids.map((id) =>
+      governTableTool.handler({ action: "set_recall", objectIds: [id], enabled: false }, raceCtx, apiFor()),
+    ),
+  );
+
+  const rows = await q(
+    "SELECT id FROM governance_proposals WHERE conversation_id='conv_race' AND turn_id='turn_race' AND status='draft'",
+  );
+  assert.equal(rows.length, 1, "并发暂存只应产生一份草稿");
+  const draft = await getDraftRowOfTurn("conv_race", "turn_race", "u_admin");
+  assert.ok(draft);
+  const view = await getProposalView(draft!.id, admin);
+  assert.equal(view?.operations.length, 10, "10 个动作都应在同一份草稿里");
+});
+
 /* ------------------------------------------------------------------ 6. 丢弃 */
 
 console.log("\n[草稿丢弃]");

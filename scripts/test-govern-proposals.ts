@@ -24,7 +24,7 @@ const { client } = await import("../src/server/db");
 const { ensureSchema } = await import("../src/server/db/ddl");
 const { migrate } = await import("../src/server/db/migrate");
 const { ALL_TOOLS } = await import("../src/server/tools/registry");
-const { expandProposal, createProposal, applyProposal, rejectProposal, revertProposal, getProposalView, countSubmittedProposalsOfTurn, RevertConflictError } =
+const { expandProposal, createProposal, applyProposal, rejectProposal, revertProposal, getProposalView, RevertConflictError } =
   await import("../src/server/govern/proposals");
 const { GovernError } = await import("../src/server/govern/audit-meta");
 const { treeReferencesColumn } = await import("../src/server/govern/conflicts");
@@ -396,6 +396,89 @@ await test("apply 只应用选中项，冲突项默认跳过", async () => {
   assert.equal(by.get("fld_c_order_amount"), 1, "不在提案里的列不应被动");
 });
 
+/* ------------------------------------------------------------------ 4.1 逐动作审批 */
+
+console.log("\n[逐动作审批：确认一个只应用一个，不再整单批量确认]");
+
+function grainProposalInput() {
+  return proposeGovernanceInput.parse({
+    title: "两张表分别配粒度",
+    summary: "逐动作审批测试",
+    operations: [
+      { op: "table.set_grain", objectId: "obj_user", grain: ["name"], grainNote: "逐动作 A" },
+      { op: "table.set_grain", objectId: "obj_vpp", grain: ["electricity"], grainNote: "逐动作 B" },
+    ],
+  });
+}
+
+async function resetGrains() {
+  await ins("UPDATE objects SET grain='[]', grain_note='' WHERE id IN ('obj_user','obj_vpp')");
+}
+
+await test("逐动作 apply：只应用指定动作，其余继续 pending；全部处理后才 applied", async () => {
+  await resetGrains();
+  const created = await createProposal({ input: grainProposalInput(), conversationId: "conv_1", turnId: "turn_per_op_1", user: admin });
+  const id = created.row.id;
+
+  const r1 = await applyProposal(id, admin, { opIndexes: [0] });
+  assert.equal(r1.status, "pending", "只处理了一个动作，提案应继续 pending");
+  assert.equal(r1.appliedCount, 1);
+  assert.equal(r1.remainingCount, 1);
+  let view = await getProposalView(id, admin);
+  assert.deepEqual(view?.userEdits.appliedOpIndexes, [0]);
+  assert.equal(view?.status, "pending");
+  const afterFirst = await q<{ id: string; grain: string }>("SELECT id,grain FROM objects WHERE id IN ('obj_user','obj_vpp') ORDER BY id");
+  assert.equal(afterFirst.find((r) => r.id === "obj_user")?.grain, '["name"]', "第一个动作应已生效");
+  assert.equal(afterFirst.find((r) => r.id === "obj_vpp")?.grain, "[]", "第二个动作还没确认，不应生效");
+
+  const r2 = await applyProposal(id, admin, { opIndexes: [1] });
+  assert.equal(r2.status, "applied", "全部动作处理完后提案进入 applied");
+  assert.equal(r2.totalAppliedCount, 2);
+  assert.equal(r2.remainingCount, 0);
+  view = await getProposalView(id, admin);
+  assert.deepEqual(view?.userEdits.appliedOpIndexes, [0, 1]);
+
+  await revertProposal(id, admin);
+  const afterRevert = await q<{ id: string; grain: string }>("SELECT id,grain FROM objects WHERE id IN ('obj_user','obj_vpp') ORDER BY id");
+  assert.ok(afterRevert.every((r) => r.grain === "[]"), "撤销应恢复两个动作涉及的对象");
+});
+
+await test("逐动作 cancel：已应用的部分保留，剩余动作取消后整体收尾", async () => {
+  await resetGrains();
+  const created = await createProposal({ input: grainProposalInput(), conversationId: "conv_1", turnId: "turn_per_op_2", user: admin });
+  const id = created.row.id;
+
+  await applyProposal(id, admin, { opIndexes: [0] });
+  const r = await rejectProposal(id, admin, undefined, { opIndexes: [1] });
+  assert.equal(r.status, "applied", "取消剩余动作后，已有应用动作的提案应收尾为 applied");
+  assert.equal(r.rejectedCount, 1);
+  const view = await getProposalView(id, admin);
+  assert.deepEqual(view?.userEdits.appliedOpIndexes, [0]);
+  assert.deepEqual(view?.userEdits.rejectedOpIndexes, [1]);
+  const rows = await q<{ id: string; grain: string }>("SELECT id,grain FROM objects WHERE id IN ('obj_user','obj_vpp') ORDER BY id");
+  assert.equal(rows.find((x) => x.id === "obj_user")?.grain, '["name"]');
+  assert.equal(rows.find((x) => x.id === "obj_vpp")?.grain, "[]", "被取消的动作不应生效");
+
+  await revertProposal(id, admin);
+  const after = await q<{ id: string; grain: string }>("SELECT id,grain FROM objects WHERE id IN ('obj_user','obj_vpp') ORDER BY id");
+  assert.ok(after.every((x) => x.grain === "[]"), "撤销只恢复已应用的动作");
+});
+
+await test("逐动作 cancel：全部取消后提案才是 rejected", async () => {
+  await resetGrains();
+  const created = await createProposal({ input: grainProposalInput(), conversationId: "conv_1", turnId: "turn_per_op_3", user: admin });
+  const id = created.row.id;
+  const r1 = await rejectProposal(id, admin, undefined, { opIndexes: [0] });
+  assert.equal(r1.status, "pending");
+  const r2 = await rejectProposal(id, admin, undefined, { opIndexes: [1] });
+  assert.equal(r2.status, "rejected");
+  const view = await getProposalView(id, admin);
+  assert.equal(view?.status, "rejected");
+  assert.deepEqual(view?.userEdits.rejectedOpIndexes, [0, 1]);
+  const rows = await q<{ id: string; grain: string }>("SELECT id,grain FROM objects WHERE id IN ('obj_user','obj_vpp')");
+  assert.ok(rows.every((x) => x.grain === "[]"), "全部取消不应有任何资产变化");
+});
+
 await test("审计能精确回溯到提案（via=ai_proposal proposalId=）", async () => {
   const rows = await q<{ action: string; detail: string }>(
     "SELECT action,detail FROM audit_logs WHERE detail LIKE ?",
@@ -539,30 +622,6 @@ await test("条件树引用检测覆盖嵌套分组与大小写", () => {
   assert.equal(treeReferencesColumn(tree, "status"), true);
   assert.equal(treeReferencesColumn(tree, "nope"), false);
   assert.equal(treeReferencesColumn("", "status"), false);
-});
-
-/* ------------------------------------------------------------------ 7. 提案额度 */
-
-console.log("\n[提案额度：按轮计数，不跨轮累计]");
-
-await test("同一轮只统计已提交的提案（草稿不算），新一轮的计数为 0", async () => {
-  const conv = "conv_quota";
-  const turn = "turn_quota_1";
-  for (const [id, status] of [
-    ["prop_q1", "pending"],
-    ["prop_q2", "rejected"],
-    ["prop_q3", "applied"],
-    ["prop_q_draft", "draft"],
-  ]) {
-    await ins(
-      `INSERT INTO governance_proposals
-         (id, conversation_id, turn_id, user_id, title, status, operations_json, preview_json)
-       VALUES (?, ?, ?, ?, ?, ?, '[]', '{}')`,
-      [id, conv, turn, "u_admin", id, status],
-    );
-  }
-  assert.equal(await countSubmittedProposalsOfTurn(conv, turn), 3, "3 份已提交 + 1 份草稿 → 只算 3");
-  assert.equal(await countSubmittedProposalsOfTurn(conv, "turn_quota_2"), 0, "新一轮（新 turnId）重新从 0 计数");
 });
 
 /* ------------------------------------------------------------------ 收尾 */

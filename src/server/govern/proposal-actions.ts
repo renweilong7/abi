@@ -19,28 +19,62 @@ export type ProposalActionBody = {
   excludedItemIds?: string[];
   /** apply：卡内微调，键是 `opIndex`，值是 `PatchDiff.field` 同名的字段覆盖 */
   overrides?: Record<string, unknown>;
+  /** apply / reject：只处理这些动作；不传 = 整份提案的全部未处理动作 */
+  opIndexes?: number[];
   /** reject：取消原因（可选，写进 userEdits 留痕） */
   reason?: string;
 };
+
+function opIndexesOf(body: ProposalActionBody): number[] | undefined {
+  if (!Array.isArray(body.opIndexes)) return undefined;
+  return body.opIndexes.filter((x): x is number => Number.isInteger(x));
+}
 
 export async function runProposalAction(id: string, action: ProposalAction, body: ProposalActionBody): Promise<Response> {
   const user = await requireUser();
 
   if (action === "apply") {
     const r = await applyProposal(id, user, {
-      excludedItemIds: Array.isArray(body.excludedItemIds) ? body.excludedItemIds.filter((x): x is string => typeof x === "string") : [],
-      overrides: (body.overrides ?? {}) as never,
+      excludedItemIds: Array.isArray(body.excludedItemIds)
+        ? body.excludedItemIds.filter((x): x is string => typeof x === "string")
+        : undefined,
+      overrides: body.overrides === undefined ? undefined : (body.overrides as never),
+      opIndexes: opIndexesOf(body),
     });
     const view = await getProposalView(id, user);
-    if (view) settleProposal(view.conversationId, { status: "applied", proposalId: id, appliedCount: r.appliedCount });
+    if (view) {
+      if (r.status === "applied") {
+        settleProposal(view.conversationId, {
+          status: "applied",
+          proposalId: id,
+          appliedCount: r.totalAppliedCount,
+          rejectedCount: view.userEdits.rejectedOpIndexes?.length ?? 0,
+        });
+      } else if (r.status === "rejected") {
+        settleProposal(view.conversationId, { status: "rejected", proposalId: id });
+      }
+    }
     return Response.json({ ok: true, ...r, proposal: view });
   }
 
   if (action === "reject") {
-    await rejectProposal(id, user, typeof body.reason === "string" ? body.reason : undefined);
+    const r = await rejectProposal(id, user, typeof body.reason === "string" ? body.reason : undefined, {
+      opIndexes: opIndexesOf(body),
+    });
     const view = await getProposalView(id, user);
-    if (view) settleProposal(view.conversationId, { status: "rejected", proposalId: id });
-    return Response.json({ ok: true, proposal: view });
+    if (view) {
+      if (r.status === "applied") {
+        settleProposal(view.conversationId, {
+          status: "applied",
+          proposalId: id,
+          appliedCount: r.totalAppliedCount,
+          rejectedCount: view.userEdits.rejectedOpIndexes?.length ?? 0,
+        });
+      } else if (r.status === "rejected") {
+        settleProposal(view.conversationId, { status: "rejected", proposalId: id });
+      }
+    }
+    return Response.json({ ok: true, ...r, proposal: view });
   }
 
   /**

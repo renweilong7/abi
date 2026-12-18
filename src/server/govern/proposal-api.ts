@@ -6,9 +6,6 @@
  */
 import type { ProposalSession } from "./proposal-broker";
 
-/** 一轮（一次用户提问）里最多提交几份治理提案 */
-export const MAX_PROPOSALS_PER_RUN = 3;
-
 /** 治理工具执行所需的提案通道 */
 export type ProposalToolApi = {
   /** 本次 run 的提案会话 */

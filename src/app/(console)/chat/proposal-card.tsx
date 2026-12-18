@@ -7,7 +7,8 @@
  *
  * 三种形态（状态决定长相，用户不该去猜现在能不能点）：
  *
- *   pending   —— 逐行复选框（冲突行默认不勾）+ 域/表文本可**就地编辑** + 「确认应用（N 项）」「取消」
+ *   pending   —— 按动作轮播（前后切换查看），逐行复选框（冲突行默认不勾）+ 域/表文本可**就地编辑**；
+ *                每个动作单独「确认应用此动作 / 取消此动作」，不再整单批量确认
  *   applied   —— 执行结果摘要 + 「撤销此次变更」（二次确认）
  *   rejected / reverted —— 灰色只读，说明已经发生了什么
  *
@@ -25,7 +26,7 @@ import {
   Undo2,
   AlertTriangle,
   Loader2,
-  ChevronDown,
+  ChevronLeft,
   ChevronRight,
   FileEdit,
   ShieldCheck,
@@ -34,7 +35,6 @@ import {
 import { cn } from "@/components/ui/cn";
 import { api } from "@/components/ui/toast";
 import type { ProposalDiff, ProposalItem, ProposalOp, ProposalValue, ProposalView } from "./chat-types";
-import { groupProposalOps, isBatchProposal, type ProposalOpGroup } from "./proposal-groups";
 
 type Props = {
   proposal: ProposalView;
@@ -66,6 +66,9 @@ export function GovernanceProposalCard({ proposal, onChange, onError }: Props) {
      * 再往 excluded 里塞冲突项会把这一行显示成「未选中」，与实际结果不符。
      */
     if (proposal.status === "pending" || proposal.status === "draft") {
+      // 旧交互曾用 op:<opIndex> 表示「跳过整个目标级动作」；现在动作级有独立的取消按钮，
+      // 未处理的提案里这类旧标记不再生效，避免目标动作变成无法重新勾选。
+      for (const id of [...init]) if (id.startsWith("op:")) init.delete(id);
       for (const op of proposal.operations) {
         for (const item of op.items) if (item.conflict) init.add(item.itemId);
       }
@@ -75,43 +78,18 @@ export function GovernanceProposalCard({ proposal, onChange, onError }: Props) {
   /** 卡内文本微调：`overrides[opIndex][field]` */
   const [overrides, setOverrides] = useState<Record<string, Record<string, ProposalValue>>>(() => proposal.userEdits.overrides ?? {});
   const [busy, setBusy] = useState<null | "apply" | "reject" | "revert" | "submit" | "discard">(null);
+  const [busyOp, setBusyOp] = useState<number | null>(null);
   const [draftTitle, setDraftTitle] = useState(proposal.title === "待提交的治理草稿" ? "" : proposal.title);
   const [draftSummary, setDraftSummary] = useState(proposal.summary);
-  const [expanded, setExpanded] = useState<Record<number, boolean>>({});
-  /**
-   * 批量提案的分组展开状态。默认全部收起 —— 这正是「批量操作弹出一堆配置卡」的解药：
-   * 聊天里只留一张紧凑的提案卡，变更明细按组展开。
-   */
-  const [groupExpanded, setGroupExpanded] = useState<Record<string, boolean>>({});
   const [confirmRevert, setConfirmRevert] = useState(false);
-  const [confirmConflict, setConfirmConflict] = useState(false);
+  /** 当前动作里选了冲突项时，先提示一次；点「仍然应用」才真的提交 */
+  const [confirmConflictOp, setConfirmConflictOp] = useState<number | null>(null);
 
-  /** 所有可勾选的明细行（域级操作没有明细，不参与逐行反选） */
-  const allItems = useMemo(
-    () => proposal.operations.flatMap((op) => op.items.map((item) => ({ op, item }))),
-    [proposal.operations],
-  );
-  const selectedItems = allItems.filter(({ item }) => !excluded.has(item.itemId));
-  const selectedConflicts = selectedItems.filter(({ item }) => item.conflict);
-  const hasDetailRows = allItems.length > 0;
-  /** 批量提案：操作很多或明细很多，用分组折叠展示，避免卡片铺满整个聊天 */
-  const batch = isBatchProposal(proposal.operations);
-  const groups = useMemo(() => groupProposalOps(proposal.operations), [proposal.operations]);
-  const allGroupsOpen = groups.length > 0 && groups.every((g) => groupExpanded[g.key]);
-  const allTargetOpsOpen =
-    groups.length > 0 &&
-    groups.every((g) => g.targetOps.every((op) => expanded[op.opIndex] ?? false));
-  const allOpen = batch && allGroupsOpen && allTargetOpsOpen;
-
-  /**
-   * 「确认应用」可点吗
-   *
-   * 没有明细行时（纯域级提案）不需要选，恒为真；有明细时至少要留一项 ——
-   * 全部反选等于取消提案，那是「取消」按钮的语义，不该用「应用 0 项」表达。
-   */
-  const canApply = pending && !busy && (!hasDetailRows || selectedItems.length > 0);
+  const resolution = useMemo(() => resolutionOf(proposal), [proposal]);
+  const opStates = useMemo(() => opStatesOf(proposal, resolution), [proposal, resolution]);
 
   const toggle = (itemId: string) => {
+    setConfirmConflictOp(null);
     setExcluded((prev) => {
       const next = new Set(prev);
       if (next.has(itemId)) next.delete(itemId);
@@ -120,27 +98,26 @@ export function GovernanceProposalCard({ proposal, onChange, onError }: Props) {
     });
   };
 
-  /** 组级全选 / 清空：一次处理一组里的全部明细（批量治理里最常见的是「整组取消」） */
-  const toggleGroupItems = (group: ProposalOpGroup) => {
-    const ids = group.items.map(({ item }) => item.itemId);
-    const allSelected = ids.length > 0 && ids.every((id) => !excluded.has(id));
+  /** 单个动作里的明细全选 / 清空（批量动作可能有几百条，一次 Set 更新） */
+  const setItemsSelected = (itemIds: string[], selected: boolean) => {
+    setConfirmConflictOp(null);
     setExcluded((prev) => {
       const next = new Set(prev);
-      for (const id of ids) {
-        if (allSelected) next.add(id);
-        else next.delete(id);
+      for (const id of itemIds) {
+        if (selected) next.delete(id);
+        else next.add(id);
       }
       return next;
     });
   };
 
-  const setAllExpanded = (open: boolean) => {
-    setGroupExpanded(Object.fromEntries(groups.map((g) => [g.key, open])));
-    setExpanded((prev) => {
-      const next = { ...prev };
-      for (const g of groups) for (const op of g.targetOps) next[op.opIndex] = open;
-      return next;
-    });
+  /** 动作内明细全选；目标级动作没有明细，不在这里处理（整条动作用「取消此动作」） */
+  const setOpSelected = (op: ProposalOp, selected: boolean) => {
+    if (op.items.length === 0) return;
+    setItemsSelected(
+      op.items.map((it) => it.itemId),
+      selected,
+    );
   };
 
   const setOverride = (opIndex: number, field: string, value: ProposalValue) => {
@@ -179,24 +156,49 @@ export function GovernanceProposalCard({ proposal, onChange, onError }: Props) {
     }
   };
 
-  const act = async (kind: "apply" | "reject" | "revert") => {
+  const actOp = async (opIndex: number, kind: "apply" | "reject") => {
+    if (busy) return;
     setBusy(kind);
+    setBusyOp(opIndex);
     try {
       const body =
         kind === "apply"
-          ? { excludedItemIds: [...excluded], overrides }
-          : kind === "reject"
-            ? {}
-            : {};
+          ? { opIndexes: [opIndex], excludedItemIds: [...excluded], overrides }
+          : { opIndexes: [opIndex] };
       const res = await api<{ proposal: ProposalView | null }>(`/api/govern/proposals/${proposal.id}/${kind}`, {
         method: "POST",
         body: JSON.stringify(body),
       });
       if (res.proposal) onChange(res.proposal);
-      setConfirmRevert(false);
-      setConfirmConflict(false);
+      setConfirmConflictOp(null);
     } catch (e) {
-      onError?.((e as Error).message ?? "操作失败");
+      onError?.((e as Error).message ?? (kind === "apply" ? "应用失败" : "取消失败"));
+    } finally {
+      setBusy(null);
+      setBusyOp(null);
+    }
+  };
+
+  const applyOp = (op: ProposalOp) => {
+    const conflicts = op.items.filter((it) => it.conflict && !excluded.has(it.itemId));
+    if (conflicts.length > 0 && confirmConflictOp !== op.opIndex) {
+      setConfirmConflictOp(op.opIndex);
+      return;
+    }
+    void actOp(op.opIndex, "apply");
+  };
+
+  const actRevert = async () => {
+    setBusy("revert");
+    try {
+      const res = await api<{ proposal: ProposalView | null }>(`/api/govern/proposals/${proposal.id}/revert`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      if (res.proposal) onChange(res.proposal);
+      setConfirmRevert(false);
+    } catch (e) {
+      onError?.((e as Error).message ?? "撤销失败");
     } finally {
       setBusy(null);
     }
@@ -255,45 +257,22 @@ export function GovernanceProposalCard({ proposal, onChange, onError }: Props) {
         </ul>
       )}
 
-      {/*
-        变更明细：
-          - 小提案（≤2 类操作且 ≤8 条明细）沿用逐项展开，常用场景不增加点击；
-          - 批量提案按操作类型分组，默认全部收起。聊天里只看到 1~3 个组头和计数，
-            点开某组才看到组内明细，彻底告别「20 张配置卡弹出来」。
-      */}
-      {batch ? (
-        <GroupedOperations
-          groups={groups}
-          pending={pending}
-          excluded={excluded}
-          overrides={overrides}
-          expanded={expanded}
-          groupExpanded={groupExpanded}
-          allOpen={allOpen}
-          onToggleAll={() => setAllExpanded(!allOpen)}
-          onToggleGroup={(key) => setGroupExpanded((prev) => ({ ...prev, [key]: !(prev[key] ?? false) }))}
-          onToggleOp={(opIndex) => setExpanded((prev) => ({ ...prev, [opIndex]: !(prev[opIndex] ?? false) }))}
-          onToggleItem={toggle}
-          onToggleGroupItems={toggleGroupItems}
-          onOverride={setOverride}
-        />
-      ) : (
-        <div className="mt-2.5 space-y-2.5">
-          {proposal.operations.map((op) => (
-            <OpSection
-              key={op.opIndex}
-              op={op}
-              pending={pending}
-              excluded={excluded}
-              overrides={overrides}
-              expanded={expanded[op.opIndex] ?? op.items.length <= 8}
-              onToggleExpand={() => setExpanded((prev) => ({ ...prev, [op.opIndex]: !(prev[op.opIndex] ?? op.items.length <= 8) }))}
-              onToggleItem={toggle}
-              onOverride={setOverride}
-            />
-          ))}
-        </div>
-      )}
+      {/* 变更明细：按动作一屏一屏地看，每个动作在自己的页里单独确认或取消 */}
+      <ActionCarousel
+        operations={proposal.operations}
+        cardStatus={proposal.status}
+        opStates={opStates}
+        excluded={excluded}
+        overrides={overrides}
+        busy={busy}
+        busyOp={busyOp}
+        confirmConflictOp={confirmConflictOp}
+        onToggleItem={toggle}
+        onSetOpSelected={setOpSelected}
+        onOverride={setOverride}
+        onApplyOp={applyOp}
+        onRejectOp={(opIndex) => void actOp(opIndex, "reject")}
+      />
 
       {proposal.errorMessage && (
         <p className="mt-2 rounded-lg bg-rose-50 px-2.5 py-1.5 text-[12px] leading-relaxed text-rose-800 ring-1 ring-rose-200">
@@ -344,51 +323,17 @@ export function GovernanceProposalCard({ proposal, onChange, onError }: Props) {
         <p className="mt-2 text-[11.5px] text-slate-500">你没有提交这份草稿的权限（需要对应的治理写权限，且是草稿创建人或管理员）。</p>
       )}
 
-      {/* 底部操作栏 */}
-      {pending && proposal.canApprove && (
-        <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-2.5">
-          <button
-            type="button"
-            className="btn-primary btn-sm"
-            disabled={!canApply}
-            onClick={() => {
-              // 用户手动勾回了冲突行：二次确认，明确告诉他「这一项被引用着」
-              if (selectedConflicts.length > 0 && !confirmConflict) {
-                setConfirmConflict(true);
-                return;
-              }
-              void act("apply");
-            }}
-          >
-            {busy === "apply" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
-            确认应用{hasDetailRows ? `（${selectedItems.length} 项）` : ""}
-          </button>
-          <button type="button" className="btn-secondary btn-sm" disabled={Boolean(busy)} onClick={() => void act("reject")}>
-            {busy === "reject" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <X className="h-3.5 w-3.5" />}
-            取消
-          </button>
-          {confirmConflict && selectedConflicts.length > 0 && (
-            <span className="text-[12px] leading-relaxed text-amber-800">
-              你勾选了 {selectedConflicts.length} 项有引用冲突的内容，确认要继续吗？
-              <button type="button" className="ml-1 font-medium underline" onClick={() => void act("apply")}>
-                仍然应用
-              </button>
-            </span>
-          )}
-        </div>
-      )}
-
       {applied && proposal.canApprove && (
         <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-2.5">
           {!confirmRevert ? (
             <button type="button" className="btn-secondary btn-sm" disabled={Boolean(busy)} onClick={() => setConfirmRevert(true)}>
               <Undo2 className="h-3.5 w-3.5" />
-              撤销此次变更
+              {resolution.rejected.size > 0 ? "撤销已应用的动作" : "撤销此次变更"}
             </button>
           ) : (
             <>
               <span className="text-[12px] leading-relaxed text-slate-600">撤销会把涉及的对象恢复到此前的值，确认？</span>
-              <button type="button" className="btn-primary btn-sm" disabled={Boolean(busy)} onClick={() => void act("revert")}>
+              <button type="button" className="btn-primary btn-sm" disabled={Boolean(busy)} onClick={() => void actRevert()}>
                 {busy === "revert" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Undo2 className="h-3.5 w-3.5" />}
                 确认撤销
               </button>
@@ -409,17 +354,63 @@ export function GovernanceProposalCard({ proposal, onChange, onError }: Props) {
 
 /* ------------------------------------------------------------------ 子组件 */
 
+type OpState = "pending" | "applied" | "rejected";
+
+/** 解析每个动作的已处理情况；兼容旧提案（没有 applied/rejected 数组，只能靠整体状态判断） */
+function resolutionOf(proposal: ProposalView): { applied: Set<number>; rejected: Set<number> } {
+  const applied = new Set(proposal.userEdits.appliedOpIndexes ?? []);
+  const rejected = new Set(proposal.userEdits.rejectedOpIndexes ?? []);
+  if (applied.size === 0 && rejected.size === 0) {
+    if (proposal.status === "applied" || proposal.status === "reverted") {
+      for (const op of proposal.operations) applied.add(op.opIndex);
+    } else if (proposal.status === "rejected") {
+      for (const op of proposal.operations) rejected.add(op.opIndex);
+    }
+  }
+  return { applied, rejected };
+}
+
+function opStatesOf(
+  proposal: ProposalView,
+  resolution: { applied: Set<number>; rejected: Set<number> },
+): Record<number, OpState> {
+  const states: Record<number, OpState> = {};
+  for (const op of proposal.operations) {
+    states[op.opIndex] = resolution.applied.has(op.opIndex)
+      ? "applied"
+      : resolution.rejected.has(op.opIndex)
+        ? "rejected"
+        : "pending";
+  }
+  return states;
+}
+
 function StatusBadge({ proposal }: { proposal: ProposalView }) {
+  const { applied, rejected } = resolutionOf(proposal);
+  const processed = applied.size + rejected.size;
+  const total = proposal.operations.length;
+  const appliedCount = countApplied(proposal);
   const map: Record<ProposalView["status"], { text: string; cls: string; icon: React.ReactNode }> = {
     draft: { text: "草稿 · 未提交", cls: "bg-slate-100 text-slate-600 ring-slate-200", icon: null },
-    pending: { text: "待确认", cls: "bg-brand-50 text-brand-800 ring-brand-200", icon: null },
+    pending: {
+      text: processed > 0 ? `待确认 · 已处理 ${processed}/${total}` : "待确认",
+      cls: "bg-brand-50 text-brand-800 ring-brand-200",
+      icon: null,
+    },
     applying: { text: "执行中", cls: "bg-slate-100 text-slate-700 ring-slate-200", icon: <Loader2 className="h-3 w-3 animate-spin" /> },
     applied: {
-      text: `已应用 · ${countApplied(proposal)} 项`,
+      text:
+        rejected.size > 0
+          ? `已处理 · 应用 ${appliedCount} 项 / 取消 ${rejected.size} 个动作`
+          : `已应用 · ${appliedCount} 项`,
       cls: "bg-emerald-50 text-emerald-800 ring-emerald-200",
       icon: <ShieldCheck className="h-3 w-3" />,
     },
-    rejected: { text: "已取消", cls: "bg-slate-100 text-slate-600 ring-slate-200", icon: <Ban className="h-3 w-3" /> },
+    rejected: {
+      text: rejected.size > 0 ? `已取消 · ${rejected.size} 个动作` : "已取消",
+      cls: "bg-slate-100 text-slate-600 ring-slate-200",
+      icon: <Ban className="h-3 w-3" />,
+    },
     reverted: { text: "已撤销", cls: "bg-slate-100 text-slate-600 ring-slate-200", icon: <Undo2 className="h-3 w-3" /> },
   };
   const s = map[proposal.status];
@@ -431,74 +422,231 @@ function StatusBadge({ proposal }: { proposal: ProposalView }) {
   );
 }
 
-/** 已应用的项数：明细行 + 域级操作（域级操作没有明细，各自算 1 项） */
+/** 已应用的项数：只统计 appliedOpIndexes 里的动作；旧提案回退为全部已应用 */
 function countApplied(proposal: ProposalView): number {
-  const items = proposal.operations.reduce((n, op) => n + op.items.length, 0);
-  if (items > 0) {
-    const excludedCount = proposal.userEdits.excludedItemIds?.length ?? 0;
-    return Math.max(0, items - excludedCount);
+  const { applied } = resolutionOf(proposal);
+  const excluded = new Set(proposal.userEdits.excludedItemIds ?? []);
+  let n = 0;
+  for (const op of proposal.operations) {
+    if (!applied.has(op.opIndex)) continue;
+    if (op.items.length > 0) {
+      n += op.items.filter((it) => !excluded.has(it.itemId)).length;
+    } else if (op.target) {
+      n += 1;
+    }
   }
-  return proposal.operations.filter((op) => (op.target?.diffs.length ?? 0) > 0).length;
+  return n;
 }
 
-function OpSection({
-  op,
-  pending,
-  excluded,
-  overrides,
-  expanded,
-  onToggleExpand,
-  onToggleItem,
-  onOverride,
-}: {
-  op: ProposalOp;
-  pending: boolean;
+type ActionCarouselProps = {
+  operations: ProposalOp[];
+  cardStatus: ProposalView["status"];
+  opStates: Record<number, OpState>;
   excluded: Set<string>;
   overrides: Record<string, Record<string, ProposalValue>>;
-  expanded: boolean;
-  onToggleExpand: () => void;
+  busy: null | "apply" | "reject" | "revert" | "submit" | "discard";
+  busyOp: number | null;
+  confirmConflictOp: number | null;
   onToggleItem: (itemId: string) => void;
+  onSetOpSelected: (op: ProposalOp, selected: boolean) => void;
   onOverride: (opIndex: number, field: string, value: ProposalValue) => void;
+  onApplyOp: (op: ProposalOp) => void;
+  onRejectOp: (opIndex: number) => void;
+};
+
+/**
+ * 动作轮播：一个动作一屏，前后按钮切换。
+ *
+ * 这里的「动作」是一次暂存的治理操作（`govern_*` 一次调用产生的 op），不是每一条
+ * 明细行 —— 一个动作可能包含几十张表 / 字段，明细放在这一屏的可滚动表格里。
+ * 每个动作单独确认或取消，不再有整单批量确认。
+ */
+function ActionCarousel({
+  operations,
+  cardStatus,
+  opStates,
+  excluded,
+  overrides,
+  busy,
+  busyOp,
+  confirmConflictOp,
+  onToggleItem,
+  onSetOpSelected,
+  onOverride,
+  onApplyOp,
+  onRejectOp,
+}: ActionCarouselProps) {
+  const [step, setStep] = useState(0);
+
+  if (operations.length === 0) {
+    return <p className="mt-2.5 text-[12px] text-slate-500">这份提案没有可展示的动作。</p>;
+  }
+
+  const count = operations.length;
+  const index = Math.min(step, count - 1);
+  const op = operations[index]!;
+
+  return (
+    <div className="mt-2.5">
+      {count > 1 && (
+        <div className="mb-2">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              className="btn-secondary btn-sm shrink-0"
+              onClick={() => setStep(Math.max(0, index - 1))}
+              disabled={index === 0}
+              aria-label="上一个动作"
+            >
+              <ChevronLeft className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">上一个</span>
+            </button>
+            <p className="min-w-0 flex-1 text-center text-[11.5px] font-medium text-slate-600" aria-live="polite">
+              第 {index + 1} / {count} 个动作
+            </p>
+            <button
+              type="button"
+              className="btn-secondary btn-sm shrink-0"
+              onClick={() => setStep(Math.min(count - 1, index + 1))}
+              disabled={index === count - 1}
+              aria-label="下一个动作"
+            >
+              <span className="hidden sm:inline">下一个</span>
+              <ChevronRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-slate-100" aria-hidden="true">
+            <div
+              className="h-full rounded-full bg-brand-600 transition-[width] duration-200"
+              style={{ width: `${((index + 1) / count) * 100}%` }}
+            />
+          </div>
+        </div>
+      )}
+      <ActionSlide
+        op={op}
+        cardStatus={cardStatus}
+        opState={opStates[op.opIndex] ?? "pending"}
+        excluded={excluded}
+        overrides={overrides}
+        busy={busy}
+        busyOp={busyOp}
+        confirmConflict={confirmConflictOp === op.opIndex}
+        onToggleItem={onToggleItem}
+        onSetOpSelected={onSetOpSelected}
+        onOverride={onOverride}
+        onApply={() => onApplyOp(op)}
+        onReject={() => onRejectOp(op.opIndex)}
+      />
+    </div>
+  );
+}
+
+/** 轮播里当前这一屏：一个动作的目标级 diff / 资源说明 / 批量明细 / 单独确认按钮 */
+function ActionSlide({
+  op,
+  cardStatus,
+  opState,
+  excluded,
+  overrides,
+  busy,
+  busyOp,
+  confirmConflict,
+  onToggleItem,
+  onSetOpSelected,
+  onOverride,
+  onApply,
+  onReject,
+}: {
+  op: ProposalOp;
+  cardStatus: ProposalView["status"];
+  opState: OpState;
+  excluded: Set<string>;
+  overrides: Record<string, Record<string, ProposalValue>>;
+  busy: null | "apply" | "reject" | "revert" | "submit" | "discard";
+  busyOp: number | null;
+  confirmConflict: boolean;
+  onToggleItem: (itemId: string) => void;
+  onSetOpSelected: (op: ProposalOp, selected: boolean) => void;
+  onOverride: (opIndex: number, field: string, value: ProposalValue) => void;
+  onApply: () => void;
+  onReject: () => void;
 }) {
-  const conflictCount = op.items.filter((it) => it.conflict).length;
-  const selectedCount = op.items.filter((it) => !excluded.has(it.itemId)).length;
+  const opPending = cardStatus === "pending" && opState === "pending";
+  // 请求进行中先锁住勾选 / 编辑，避免提交后本地选择与后端实际应用不一致
+  const editable = opPending && !busy;
   const isDefinition = op.target?.entityType === "definition";
   /** 口径全文与绑定由 DefinitionBlock 专门展示，不再塞进逐行 diff */
   const hiddenDiffs = isDefinition ? new Set(["definition", "inputs"]) : new Set<string>();
+  const targetDiffs = (op.target?.diffs ?? []).filter((d) => !hiddenDiffs.has(d.field));
+  const conflictCount = op.items.filter((it) => it.conflict).length;
+  const selectedCount = op.items.filter((it) => !excluded.has(it.itemId)).length;
+  const selectedConflictCount = op.items.filter((it) => it.conflict && !excluded.has(it.itemId)).length;
+  const hasDetail = Boolean(op.detail) && (typeof op.detail?.note === "string" || (op.detail?.items?.length ?? 0) > 0);
+  const opChecked = selectedCount === op.items.length;
+  const opIndeterminate = selectedCount > 0 && selectedCount < op.items.length;
+  const canApply = op.items.length === 0 ? !excluded.has(`op:${op.opIndex}`) : selectedCount > 0;
+  const isApplying = busy === "apply" && busyOp === op.opIndex;
+  const isRejecting = busy === "reject" && busyOp === op.opIndex;
 
   return (
-    <div className="rounded-lg border border-slate-200">
-      <div className="flex items-center justify-between gap-2 px-2.5 py-1.5">
-        <div className="flex min-w-0 items-center gap-1.5">
-          {op.items.length > 0 ? (
-            <button type="button" onClick={onToggleExpand} className="text-slate-500 hover:text-slate-800" aria-label={expanded ? "收起明细" : "展开明细"}>
-              {expanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-            </button>
-          ) : (
-            <span className="inline-block h-3.5 w-3.5" />
+    <div
+      className={cn(
+        "rounded-lg border border-slate-200",
+        (opState === "rejected" || (editable && op.items.length > 0 && selectedCount === 0)) && "opacity-70",
+      )}
+    >
+      <div className="flex items-start gap-2 border-b border-slate-100 px-2.5 py-2">
+        {editable && op.items.length > 0 && (
+          <TriStateCheckbox
+            checked={opChecked}
+            indeterminate={opIndeterminate}
+            onChange={() => onSetOpSelected(op, !opChecked)}
+            label={`全选本动作的全部 ${op.items.length} 项`}
+          />
+        )}
+        <p className="min-w-0 flex-1 break-words text-[12.5px] font-medium text-slate-800">{op.label}</p>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {cardStatus !== "draft" && (
+            <span
+              className={cn(
+                "rounded-full px-1.5 py-0.5 text-[10.5px] font-medium ring-1",
+                opState === "rejected" || (cardStatus === "reverted" && opState === "applied")
+                  ? "bg-slate-100 text-slate-600 ring-slate-200"
+                  : opState === "applied"
+                    ? "bg-emerald-50 text-emerald-800 ring-emerald-200"
+                    : "bg-brand-50 text-brand-800 ring-brand-200",
+              )}
+            >
+              {opState === "rejected"
+                ? "已取消"
+                : opState === "applied"
+                  ? cardStatus === "reverted"
+                    ? "已撤销"
+                    : "已应用"
+                  : "待确认"}
+            </span>
           )}
-          <span className="truncate text-[12.5px] font-medium text-slate-800">{op.label}</span>
           {conflictCount > 0 && (
-            <span className="shrink-0 rounded bg-amber-50 px-1 py-0.5 text-[10.5px] font-medium text-amber-800 ring-1 ring-amber-200">
+            <span className="rounded bg-amber-50 px-1 py-0.5 text-[10.5px] font-medium text-amber-800 ring-1 ring-amber-200">
               {conflictCount} 项冲突
             </span>
           )}
+          {op.items.length > 0 && (
+            <span className="text-[11.5px] text-slate-500">
+              已选 {selectedCount}/{op.items.length}
+            </span>
+          )}
         </div>
-        {op.items.length > 0 && (
-          <span className="shrink-0 text-[11.5px] text-slate-500">
-            已选 {selectedCount}/{op.items.length}
-          </span>
-        )}
       </div>
 
-      {/* 域 / 数据源级操作：before → after，文本可就地编辑 */}
-      {op.target && op.target.diffs.length > 0 && (
+      {targetDiffs.length > 0 && (
         <div className="space-y-1.5 border-t border-slate-100 px-2.5 py-2">
-          {op.target.diffs.filter((d) => !hiddenDiffs.has(d.field)).map((d) => (
+          {targetDiffs.map((d) => (
             <DiffRow
               key={d.field}
               diff={d}
-              editable={pending && isEditableText(d.field)}
+              editable={editable && isEditableText(d.field)}
               value={overrides[String(op.opIndex)]?.[d.field] ?? d.after}
               onChange={(v) => onOverride(op.opIndex, d.field, v)}
             />
@@ -508,189 +656,53 @@ function OpSection({
 
       {isDefinition && <DefinitionBlock op={op} />}
 
-      {/* 资源专用影响面（删除类 / 默认筛选 WHERE 等） */}
-      {op.detail && (typeof op.detail.note === "string" || (op.detail.items?.length ?? 0) > 0) && (
+      {hasDetail && (
         <div className="border-t border-amber-100 bg-amber-50/40 px-2.5 py-2">
           <OpDetailNote op={op} />
         </div>
       )}
 
-      {/* 批量明细：复选框 + 表名 + 字段名 + 冲突标签 + before → after */}
-      {expanded && op.items.length > 0 && (
-        <ItemTable items={op.items} pending={pending} excluded={excluded} onToggle={onToggleItem} />
+      {op.items.length > 0 && (
+        <ItemTable items={op.items} pending={editable} excluded={excluded} onToggle={onToggleItem} />
       )}
-    </div>
-  );
-}
 
-/* ------------------------------------------------------------------ 批量展示 */
+      {targetDiffs.length === 0 && !isDefinition && !hasDetail && op.items.length === 0 && (
+        <p className="px-2.5 py-2 text-[11.5px] text-slate-500">这一项没有可展示的字段差异。</p>
+      )}
 
-type GroupedProps = {
-  groups: ProposalOpGroup[];
-  pending: boolean;
-  excluded: Set<string>;
-  overrides: Record<string, Record<string, ProposalValue>>;
-  expanded: Record<number, boolean>;
-  groupExpanded: Record<string, boolean>;
-  allOpen: boolean;
-  onToggleAll: () => void;
-  onToggleGroup: (key: string) => void;
-  onToggleOp: (opIndex: number) => void;
-  onToggleItem: (itemId: string) => void;
-  onToggleGroupItems: (group: ProposalOpGroup) => void;
-  onOverride: (opIndex: number, field: string, value: ProposalValue) => void;
-};
-
-/**
- * 批量提案的「变更内容」区。
- *
- * 组头显示类型 + 项数 + 冲突数；组内才是原来的明细（明细行、目标级 diff）。
- * 全部收起是默认态 —— 用户想核对时再展开，而不是一进来就被几十张配置卡淹没。
- */
-function GroupedOperations({
-  groups,
-  pending,
-  excluded,
-  overrides,
-  expanded,
-  groupExpanded,
-  allOpen,
-  onToggleAll,
-  onToggleGroup,
-  onToggleOp,
-  onToggleItem,
-  onToggleGroupItems,
-  onOverride,
-}: GroupedProps) {
-  const total = groups.reduce((n, g) => n + g.changeCount, 0);
-  return (
-    <div className="mt-2.5 space-y-2">
-      <div className="flex items-center justify-between gap-2">
-        <p className="text-[11.5px] text-slate-500">
-          共 {groups.length} 类 · {total} 项变更
-        </p>
-        {groups.length > 1 && (
-          <button
-            type="button"
-            className="shrink-0 text-[11.5px] font-medium text-brand-700 hover:text-brand-800"
-            onClick={onToggleAll}
-          >
-            {allOpen ? "收起全部" : "展开全部"}
-          </button>
-        )}
-      </div>
-      {groups.map((group) => (
-        <GroupSection
-          key={group.key}
-          group={group}
-          open={groupExpanded[group.key] ?? false}
-          pending={pending}
-          excluded={excluded}
-          overrides={overrides}
-          expanded={expanded}
-          onToggleGroup={() => onToggleGroup(group.key)}
-          onToggleOp={onToggleOp}
-          onToggleItem={onToggleItem}
-          onToggleGroupItems={onToggleGroupItems}
-          onOverride={onOverride}
-        />
-      ))}
-    </div>
-  );
-}
-
-function GroupSection({
-  group,
-  open,
-  pending,
-  excluded,
-  overrides,
-  expanded,
-  onToggleGroup,
-  onToggleOp,
-  onToggleItem,
-  onToggleGroupItems,
-  onOverride,
-}: {
-  group: ProposalOpGroup;
-  open: boolean;
-  pending: boolean;
-  excluded: Set<string>;
-  overrides: Record<string, Record<string, ProposalValue>>;
-  expanded: Record<number, boolean>;
-  onToggleGroup: () => void;
-  onToggleOp: (opIndex: number) => void;
-  onToggleItem: (itemId: string) => void;
-  onToggleGroupItems: (group: ProposalOpGroup) => void;
-  onOverride: (opIndex: number, field: string, value: ProposalValue) => void;
-}) {
-  const hasItems = group.itemCount > 0;
-  const selectedCount = group.items.filter(({ item }) => !excluded.has(item.itemId)).length;
-
-  return (
-    <div className="overflow-hidden rounded-lg border border-slate-200 bg-white">
-      <div className="flex items-center gap-2 bg-slate-50/70 px-2.5 py-1.5">
-        <button
-          type="button"
-          onClick={onToggleGroup}
-          aria-expanded={open}
-          className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
-        >
-          <ChevronRight
-            className={cn("h-3.5 w-3.5 shrink-0 text-slate-400 transition-transform", open && "rotate-90")}
-          />
-          <span className="truncate text-[12.5px] font-medium text-slate-800">{group.label}</span>
-          <span className="shrink-0 rounded bg-white px-1.5 py-0.5 text-[10.5px] text-slate-500 ring-1 ring-slate-200">
-            {group.changeCount} 项
-          </span>
-          {group.conflictCount > 0 && (
-            <span className="shrink-0 rounded bg-amber-50 px-1 py-0.5 text-[10.5px] font-medium text-amber-800 ring-1 ring-amber-200">
-              {group.conflictCount} 项冲突
-            </span>
+      {opPending && (
+        <div className="border-t border-slate-100 px-2.5 py-2">
+          {confirmConflict && selectedConflictCount > 0 && (
+            <p className="mb-2 text-[11.5px] leading-relaxed text-amber-800">
+              已选中 {selectedConflictCount} 项有引用冲突的内容，确认要继续应用这个动作吗？
+            </p>
           )}
-        </button>
-        {hasItems && pending && (
-          <div className="flex shrink-0 items-center gap-1.5">
-            <GroupCheckbox
-              checked={selectedCount === group.itemCount}
-              indeterminate={selectedCount > 0 && selectedCount < group.itemCount}
-              onChange={() => onToggleGroupItems(group)}
-              label={`${group.label}：全选或清空本组 ${group.itemCount} 项`}
-            />
-            <span className="hidden text-[11px] text-slate-500 sm:inline">
-              已选 {selectedCount}/{group.itemCount}
-            </span>
+          {op.items.length > 0 && selectedCount === 0 && (
+            <p className="mb-2 text-[11.5px] leading-relaxed text-slate-500">请至少勾选一项变更，或取消这个动作。</p>
+          )}
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              className="btn-primary btn-sm"
+              disabled={Boolean(busy) || !canApply}
+              onClick={onApply}
+            >
+              {isApplying ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
+              {confirmConflict ? "仍然应用此动作" : "确认应用此动作"}
+            </button>
+            <button type="button" className="btn-secondary btn-sm" disabled={Boolean(busy)} onClick={onReject}>
+              {isRejecting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <X className="h-3.5 w-3.5" />}
+              取消此动作
+            </button>
           </div>
-        )}
-        {hasItems && !pending && (
-          <span className="shrink-0 text-[11px] text-slate-500">已选 {selectedCount}/{group.itemCount}</span>
-        )}
-      </div>
-
-      {open && (
-        <div className="border-t border-slate-100">
-          {group.targetOps.map((op) => (
-            <TargetOpRow
-              key={op.opIndex}
-              op={op}
-              pending={pending}
-              overrides={overrides}
-              expanded={expanded[op.opIndex] ?? false}
-              onToggle={() => onToggleOp(op.opIndex)}
-              onOverride={onOverride}
-            />
-          ))}
-          {hasItems && (
-            <ItemTable items={group.items.map(({ item }) => item)} pending={pending} excluded={excluded} onToggle={onToggleItem} />
-          )}
         </div>
       )}
     </div>
   );
 }
 
-/** 组头三态全选框（部分选中时显示 indeterminate） */
-function GroupCheckbox({
+/** 动作内明细的三态全选框（部分选中显示 indeterminate） */
+function TriStateCheckbox({
   checked,
   indeterminate,
   onChange,
@@ -712,84 +724,9 @@ function GroupCheckbox({
       checked={checked}
       onChange={onChange}
       aria-label={label}
+      title={label}
       className="h-3.5 w-3.5 rounded border-slate-300 text-brand-700 focus:ring-brand-500"
     />
-  );
-}
-
-/**
- * 组内的一条目标级操作（表粒度、默认筛选、域/口径属性等）。
- *
- * 默认只显示「对象 + 一行变更摘要」；点开才出现可编辑的 before/after。
- * 这样 20 张表改业务粒度只是 20 行摘要，不是 20 套编辑表单。
- */
-function TargetOpRow({
-  op,
-  pending,
-  overrides,
-  expanded,
-  onToggle,
-  onOverride,
-}: {
-  op: ProposalOp;
-  pending: boolean;
-  overrides: Record<string, Record<string, ProposalValue>>;
-  expanded: boolean;
-  onToggle: () => void;
-  onOverride: (opIndex: number, field: string, value: ProposalValue) => void;
-}) {
-  const target = op.target;
-  if (!target) return null;
-  const isDefinition = target.entityType === "definition";
-  const hidden = isDefinition ? new Set(["definition", "inputs"]) : new Set<string>();
-  const diffs = target.diffs.filter((d) => !hidden.has(d.field));
-  const brief = diffs
-    .slice(0, 2)
-    .map((d) => {
-      const label = FIELD_LABEL[d.field] ?? d.field;
-      return `${label} ${shorten(valueText(d.before) || "（空）", 24)} → ${shorten(valueText(d.after) || "（空）", 32)}`;
-    })
-    .join(" · ");
-  const hasDetail =
-    Boolean(op.detail) &&
-    (typeof op.detail?.note === "string" || (op.detail?.items?.length ?? 0) > 0);
-
-  return (
-    <div className="border-t border-slate-100 first:border-t-0">
-      <button
-        type="button"
-        onClick={onToggle}
-        aria-expanded={expanded}
-        className="flex w-full items-start gap-2 px-2.5 py-2 text-left transition-colors hover:bg-slate-50/70"
-      >
-        <ChevronRight
-          className={cn("mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400 transition-transform", expanded && "rotate-90")}
-        />
-        <span className="min-w-0 flex-1">
-          <span className="block truncate text-[12.5px] font-medium text-slate-800">{target.label || op.label}</span>
-          {!expanded && brief && <span className="mt-0.5 block truncate text-[11.5px] text-slate-500">{brief}</span>}
-          {!expanded && !brief && <span className="mt-0.5 block truncate text-[11.5px] text-slate-500">{op.label}</span>}
-        </span>
-      </button>
-      {expanded && (
-        <div className="space-y-1.5 border-t border-slate-100 px-2.5 py-2">
-          {diffs.map((d) => (
-            <DiffRow
-              key={d.field}
-              diff={d}
-              editable={pending && isEditableText(d.field)}
-              value={overrides[String(op.opIndex)]?.[d.field] ?? d.after}
-              onChange={(v) => onOverride(op.opIndex, d.field, v)}
-            />
-          ))}
-          {isDefinition && <DefinitionBlock op={op} />}
-          {hasDetail && <OpDetailNote op={op} />}
-          {diffs.length === 0 && !isDefinition && !hasDetail && (
-            <p className="text-[11.5px] text-slate-500">这一项没有可展示的字段差异。</p>
-          )}
-        </div>
-      )}
-    </div>
   );
 }
 
@@ -1037,12 +974,6 @@ const FIELD_LABEL: Record<string, string> = {
   grain: "业务粒度",
   grainNote: "粒度说明",
 };
-
-/** 把长文本压成一行摘要里能看懂的片段 */
-function shorten(text: string, max: number): string {
-  if (text.length <= max) return text;
-  return `${text.slice(0, Math.max(1, max - 1)).trimEnd()}…`;
-}
 
 /** 把字段值转成一句可读文本（布尔值翻成中文，避免出现 "true → false" 这种不人话的 diff） */
 function valueText(v: ProposalValue | undefined): string {

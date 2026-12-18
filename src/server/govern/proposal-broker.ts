@@ -7,7 +7,7 @@
  *
  *   1. 模型调 `govern_*` / `govern_submit` → 提案落库（pending）→ 向 SSE 推一个 `proposal` 事件
  *   2. 工具调用 await，等的是「这份提案被审批掉」这件事
- *   3. 用户点「确认应用 / 取消」→ `POST /api/govern/proposals/[id]/{apply,reject}`
+ *   3. 用户逐个动作点「确认应用 / 取消」→ `POST /api/govern/proposals/[id]/{apply,reject}`（带 opIndexes）
  *      → 事务提交后调 `settle()`
  *   4. 等待中的工具拿到结局，把结构化结果交回模型，模型据此写总结
  *
@@ -27,7 +27,7 @@ export const PROPOSAL_WAIT_MS = 10 * 60 * 1000;
 
 /** 审批结局：与 `governance_proposals.status` 的终态一一对应 */
 export type ProposalOutcome =
-  | { status: "applied"; proposalId: string; appliedCount: number }
+  | { status: "applied"; proposalId: string; appliedCount: number; rejectedCount?: number }
   | { status: "rejected"; proposalId: string }
   | { status: "timeout" | "run_ended" | "aborted" | "unavailable"; proposalId?: string };
 
@@ -146,7 +146,9 @@ export function resetProposalSessions(): void {
 export function proposalOutcomeMessage(outcome: ProposalOutcome): string {
   switch (outcome.status) {
     case "applied":
-      return "用户已确认并应用了这份提案。请简短总结改了哪些对象，并提醒可以一键撤销。";
+      return outcome.rejectedCount
+        ? `用户已逐条处理这份提案：${outcome.appliedCount} 项已应用，${outcome.rejectedCount} 个动作被取消。请按实际应用结果简短总结，并提醒可以撤销已应用部分。`
+        : "用户已确认并应用了这份提案。请简短总结改了哪些对象，并提醒可以一键撤销。";
     case "rejected":
       return "用户取消了这份提案，没有做任何修改。请不要再次提交同样的提案，先问清楚哪里需要调整。";
     case "timeout":

@@ -27,8 +27,14 @@ import type { PredicateGroup } from "./predicate";
  * 500 足够覆盖「一个库里的几十张表 × 几个技术列」这类真实批量场景（场景 B 是 74 项）。
  */
 export const MAX_BATCH_SIZE = 500;
-/** 单次提案最多包含几种操作（提案应当聚焦，大任务拆成多次更安全） */
-export const MAX_OPS = 20;
+/**
+ * 单次提案最多包含几组操作。
+ *
+ * 一轮的动作合并成一份提案、一张（轮播）卡片统一审批，所以这里的上限是
+ * 「防失控的安全阀」，不是「让模型拆成多份提案」的提示。正常的批量治理
+ * （例如一次给几十张表配业务粒度）应当落在同一份提案里；真正超过上限时才分多次。
+ */
+export const MAX_OPS = 100;
 
 /* ------------------------------------------------------------------ 模型入参 */
 
@@ -441,6 +447,12 @@ export type ProposalUserEdits = {
   excludedItemIds?: string[];
   /** 对域 / 表文本字段的就地修改，键是 `opIndex`；值是要覆盖的字段 */
   overrides?: Record<string, Record<string, PatchValue>>;
+  /** 已逐个确认应用的操作（按 opIndex）；进度按动作记录，不再整单一次性应用 */
+  appliedOpIndexes?: number[];
+  /** 已逐个取消的操作（按 opIndex） */
+  rejectedOpIndexes?: number[];
+  /** 取消原因（整单取消 / 逐个取消时可选） */
+  reason?: string;
 };
 
 /**
