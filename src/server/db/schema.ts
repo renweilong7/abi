@@ -613,7 +613,7 @@ export const conversations = pgTable(
      * **会话模式**：`ask`（智能问数）| `govern`（资产治理）。
      *
      * 模式隔离的是**提示词与工具集**，不是数据：治理模式下模型拿到的是
-     * `govern_inspect` / `propose_governance`，拿不到 `execute_sql`；
+     * `govern_inspect` / `govern_*`，拿不到 `execute_sql`；
      * 问数模式反过来。两者都注册 `ask_user`（澄清范围）。
      *
      * 为什么要按会话隔离而不是按消息：一次治理任务的上下文（看了哪些域、读了多少张表的
@@ -848,7 +848,7 @@ export const turns = pgTable(
      * 为什么单独存一份而不复用 trace/outcome：
      *   - trace 是给人看的轨迹（截断过的预览），恢复模型上下文要的是原始消息
      *   - `ask_user` 的答案是 toolResult 消息，只有它才能让模型知道「用户已经答过什么」
-     * 用途：进程重启后这一轮还在等答案时，用这些消息重建 session（见 turn-session-store.ts）。
+     * 历史字段：旧 app 内运行时已删除，当前只保留已落库的数据，不再读写。
      * 每完成一次工具往返就刷新，所以最多丢掉最后一个未完成的工具调用。
      */
     agentMessages: text("agent_messages").notNull().default("[]"),
@@ -937,7 +937,7 @@ export const governanceProposals = pgTable(
     /**
      * 规范化操作列表（JSON `ProposalOp[]`）。
      *
-     * 「规范化」是硬要求：`propose_governance` 收到的批量条件（objectIds / columnIds）
+     * 「规范化」是硬要求：治理工具收到的批量条件（objectIds / columnIds）
      * 在这一列里**全部展开成显式 id 与 before/after**。审批人看到的、执行时应用的、
      * 回滚时比对的，必须是同一份清单 —— 否则「预览的是 73 项，执行的是 74 项」这类
      * 漂移没人能发现。

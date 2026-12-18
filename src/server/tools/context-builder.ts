@@ -28,7 +28,7 @@ export type BuildContextOptions = {
   question?: string | null;
   clientInfo?: { name?: string; version?: string } | null;
   /** 凭证信息（PAT 名称 / 末 4 位），写进审计便于定位是哪个令牌在调用 */
-  credential?: { kind: "pat" | "session"; patName?: string; patLast4?: string } | null;
+  credential?: { kind: "pat" | "session" | "agent"; patName?: string; patLast4?: string } | null;
   /** 覆盖审计落库行为（评测时通常关掉，避免污染真实审计日志） */
   enableAudit?: boolean;
   /**

@@ -116,12 +116,8 @@ export async function POST(req: NextRequest) {
      */
     const convMode = normalizeMode(conv.mode);
     if (parsed.data.mode != null && convMode !== requestedMode) {
-      return fail(
-        409,
-        convMode === "govern"
-          ? "该会话是治理会话，不能在其中发起其他类型的任务。请新开一个会话。"
-          : "该会话是问数会话，不能在其中发起治理。请切换到治理模式新开会话。",
-      );
+      const modeLabel = convMode === "govern" ? "治理" : convMode === "chart" ? "建图" : "问数";
+      return fail(409, `该会话是${modeLabel}会话，不能在其中发起其他类型的任务。请新开一个会话。`);
     }
     mode = convMode;
   } else {

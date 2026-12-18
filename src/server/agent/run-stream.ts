@@ -20,7 +20,7 @@ import { detectAnswerEnvelope, plainPreview } from "@/lib/answer-text";
 const FIRST_PAGE_ROWS = 100;
 /** 单页硬上限，与 `/api/query-runs` 的 MAX_LIMIT 保持一致 */
 const MAX_PAGE_ROWS = 500;
-import type { AgentEvent } from "./sdk";
+import type { AgentEvent } from "./agent-contract";
 
 /* ------------------------------------------------------------------ 任务输入 */
 
@@ -320,7 +320,7 @@ export type TaskStreamEvent =
       elapsedMs: number;
     }
   /**
-   * 模型提交了一份治理提案（`propose_governance`）：前端立刻渲染提案卡片，
+   * 模型提交了一份治理提案（`govern_submit`）：前端立刻渲染提案卡片，
    * 不必等整轮结束再刷新。提案的完整内容由 `GET /api/govern/proposals/[id]` 拉取。
    */
   | { type: "proposal"; proposalId: string; turnId: string | null }
@@ -388,6 +388,13 @@ const TOOL_PHASE: Record<string, StepPhase> = {
   sandbox_run_python: "analyze",
   sandbox_publish_artifact: "deliver",
   export_data: "deliver",
+  bash: "analyze",
+  read: "inspect",
+  write: "deliver",
+  edit: "deliver",
+  grep: "inspect",
+  find: "inspect",
+  ls: "inspect",
 };
 
 const PHASE_TEXT: Record<StepPhase, { title: string; note: string }> = {
@@ -415,6 +422,13 @@ export const STEP_LABEL: Record<string, string> = {
   sandbox_run_python: "运行 Python 分析",
   sandbox_publish_artifact: "发布产物",
   export_data: "导出文件",
+  bash: "运行沙箱命令",
+  read: "读取文件",
+  write: "写入文件",
+  edit: "修改文件",
+  grep: "检索文件",
+  find: "查找文件",
+  ls: "列出文件",
   ask_user: "向用户提问",
   govern_inspect: "探查治理资产",
   propose_governance: "生成治理提案",
@@ -429,7 +443,14 @@ export const STEP_LABEL: Record<string, string> = {
  * export_data 必须独立：它是「数据离开平台」的动作，用户有权在时间线上看到每一次导出，
  * 而不是发现某个资料步骤旁边多了个 ×3。
  */
-const STANDALONE = new Set(["search_assets", "execute_sql", "export_data", "sandbox_run_python", "sandbox_publish_artifact"]);
+const STANDALONE = new Set([
+  "search_assets",
+  "execute_sql",
+  "export_data",
+  "sandbox_run_python",
+  "sandbox_publish_artifact",
+  "bash",
+]);
 
 export function isStandalone(tool: string): boolean {
   return STANDALONE.has(tool);
@@ -594,7 +615,7 @@ export class TaskFolder {
    * 模型调用序号。
    *
    * 用折叠器自己计数，不用 `llm_start.index`：那个序号由 SDK 每一轮从 1 重新计，
-   * 而多轮会话里历史会被重放（见 sdk.ts 的 withHistory），重放出来的模型调用也会
+   * 而多轮会话里历史会被重放（见 worker 的 withHistory），重放出来的模型调用也会
    * 报 index=1 —— 轨迹上就会出现「第 1 次模型调用」重复好几条，实时活动条上
    * 「第 N 次调用」也会来回跳。
    */
@@ -618,7 +639,7 @@ export class TaskFolder {
   /** 上一次 `tool_end` 收尾的 promise：保证「取首屏 → 落 outcome」不被后续事件插队 */
   private tail: Promise<void> | null = null;
 
-  /** 模型名：运行时才确定（runAgent 返回后回填），轨迹的模型 span 用它 */
+  /** 模型名：运行时才确定（worker 返回后回填），轨迹的模型 span 用它 */
   private modelName?: string;
 
   constructor(
@@ -671,7 +692,7 @@ export class TaskFolder {
    * 处理一条 Agent 事件。
    *
    * `tool_start` 建步骤、`tool_end` 收尾并吸收成果 —— 两者成对到达**且只到达一次**。
-   * 不要在 runAgent 结束后再重放 toolTrace：那会把每个步骤重复记录一遍
+   * 不要在 worker 结束后再重放 toolTrace：那会把每个步骤重复记录一遍
    * （实测出现「执行查询 execute_sql ok 5 行」重复两行、sideCalls 翻倍）。
    */
   async push(event: AgentEvent): Promise<void> {
@@ -780,7 +801,7 @@ export class TaskFolder {
     /**
      * 轨迹收尾：按工具名从**进行中**列表里找最早的一条配对（FIFO）。
      * 并行调用同一工具时，模型侧的事件只保证「开始/结束各一次」，
-     * 按名字配对能保证不重叠地一一对应（同 sdk.ts 里 pendingByTool 的思路）。
+     * 按名字配对能保证不重叠地一一对应（同 pi-worker.ts 里 pendingByTool 的思路）。
      */
     const idx = this.runningTools.findIndex((t) => t.title === tool);
     if (idx >= 0) {
@@ -1340,6 +1361,14 @@ function summarizeArgs(tool: string, args: unknown): string {
   }
   if (tool === "sandbox_publish_artifact") {
     return `发布 ${String(a.path ?? "产物")}`;
+  }
+  if (tool === "bash") {
+    const cmd = typeof a.command === "string" ? a.command.trim().split("\n")[0] : "";
+    return cmd ? `$ ${cmd.slice(0, 100)}` : "运行沙箱命令";
+  }
+  if (tool === "read" || tool === "write" || tool === "edit") {
+    const path = typeof a.path === "string" ? a.path : "";
+    return path ? `${STEP_LABEL[tool] ?? tool} ${path}` : (STEP_LABEL[tool] ?? tool);
   }
   if (typeof a.query === "string") return `检索「${a.query}」`;
   // tableId 可能是 internal id（obj_xxx），Agent 也会直接给物理表名；只展示像表名的那个

@@ -436,7 +436,7 @@ export type { TaskEvidence, TaskInput, TaskOutcome, TaskPhase, TaskScope, TaskSt
  *
  * ## 为什么只能在启动时做
  *
- * 一轮的执行状态活在**进程内存**里（`turn-registry` / `turn-session` / `turn-bus`）。
+ * 一轮的执行状态活在**进程内存**里（`turn-registry` / `turn-bus` / Pi worker）。
  * 进程一旦退出，正在跑的那一轮不可能再有人推进它，但数据库里那条记录仍是
  * `running` —— 前端读到的就是「永远正在规划」，刷新也不好使。
  *

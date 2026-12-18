@@ -45,6 +45,7 @@ export default [
       "node_modules/**",
       "public/**",
       "data/**",
+      "sandbox/**",
       "*.config.{js,mjs,ts}",
       "next-env.d.ts",
     ],

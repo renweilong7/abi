@@ -94,9 +94,9 @@
 | `list_query_runs` | 找回之前算过的中间结果（runId） |
 | `ask_user` | **最后手段**：需求有歧义 / 口径有多种合理做法 / 代价很高需确认。平台查得到的一律不问 |
 
-启用代码沙箱（`sandbox:use` + 运行时配置）后，还会多 3 个**只给内置 Agent** 的工具：
-`sandbox_load_data`（把 runId 的结果加载成沙箱 CSV）、`sandbox_run_python`（在隔离容器里做分析和画图）、
-`sandbox_publish_artifact`（把生成的文件发布成可下载产物）。隔离、数据边界与部署见
+内置 Agent 默认在沙箱里运行 Pi RPC worker：平台工具走内部 MCP，模型可用沙箱里的 Python / bash
+（ask + `sandbox:use`）；治理模式也使用同一套 worker，但只有治理工具。旧的 app 内运行时已删除。
+`ask_user` 通过 Pi 扩展 UI 接回现有问题卡。隔离、数据边界与部署见
 [sandbox.md](sandbox.md)。
 
 **执行过程是可见的**：每一步工具调用都实时推给前端（服务端 SSE），界面上有一条「实时活动条」
@@ -141,7 +141,7 @@
 | 中间结果越权 | 结果工作区独立库 + 两个低权限账号（runner 只读）；每张表 `FORCE ROW LEVEL SECURITY`；`query_runs` 是唯一白名单 |
 | 治理条件被绕过 | 表级默认筛选只接受结构化条件（禁止自由 SQL），在 prompt、宽表下推、执行前改写三处同时生效，任一被绕过都仍有兜底 |
 | 数据外流 | 导出走审计（`data_export`）、有行数上限与截断标记；`export_data` 只接受站内相对下载地址 |
-| 代码执行越权 | 独立 sandbox 服务按会话起容器；child 无网络、非 root、只读 rootfs、capabilities 清零；不注入 DB 连接串/平台密钥；数据只通过已授权的 CSV 进入；产物下载做归属校验 |
+| 代码执行越权 | 独立 sandbox 服务按会话起容器；child 非 root、只读 rootfs、capabilities 清零；agent child 只接入 internal app 网络（不接外网 / 平台库），短时会话 token + 轮次门禁；不注入 DB 连接串 / 平台模型 Key；产物下载做归属校验 |
 | 追溯 | 治理与权限变更进审计日志；每次工具调用记录入参与 SQL；会话轮次可回放；MCP 调用记录到具体令牌（名称 + 末 4 位） |
 | 口令 / 令牌 | scrypt 加盐哈希；Session 为 HMAC 签名 Cookie（HttpOnly / SameSite=Lax）；个人令牌可设有效期、可吊销，用户停用即失效 |
 

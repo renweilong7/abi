@@ -5,7 +5,7 @@
  *
  * 交互模型（与 `ask-user.ts` 同一套思路，但**状态不在内存里**）：
  *
- *   1. 模型调 `propose_governance` → 提案落库（pending）→ 向 SSE 推一个 `proposal` 事件
+ *   1. 模型调 `govern_*` / `govern_submit` → 提案落库（pending）→ 向 SSE 推一个 `proposal` 事件
  *   2. 工具调用 await，等的是「这份提案被审批掉」这件事
  *   3. 用户点「确认应用 / 取消」→ `POST /api/govern/proposals/[id]/{apply,reject}`
  *      → 事务提交后调 `settle()`
@@ -54,7 +54,7 @@ export type ProposalSession = {
 
 const sessions = new Map<string, ProposalSession>();
 
-/** 登记一段运行（`runAgent` 开始时调用）；同一会话重复开始会先结束上一段的等待 */
+/** 登记一段运行（Pi worker runner 开始时调用）；同一会话重复开始会先结束上一段的等待 */
 export function registerProposalSession(conversationId: string | null | undefined): ProposalSession {
   if (!conversationId) return { closed: false };
   const existing = sessions.get(conversationId);
@@ -64,7 +64,7 @@ export function registerProposalSession(conversationId: string | null | undefine
   return session;
 }
 
-/** 一段运行结束（`runAgent` 的 finally 调用）：把还在等的提案收掉，但**不动数据库状态** */
+/** 一段运行结束（worker runner 的 finally 调用）：把还在等的提案收掉，但**不动数据库状态** */
 export function closeProposalSession(session: ProposalSession | null | undefined): void {
   if (!session) return;
   session.closed = true;

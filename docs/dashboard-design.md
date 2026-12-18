@@ -761,6 +761,7 @@ SQL 里可能带着当时的权限改写结果。因此**不能直接把已执�
 - 图表库独立页：新增 `/charts`，复用同一套图表列表/预览/固定/编辑/AI/删除流程；看板抽屉保留并新增打开独立页的入口；侧栏增加「图表库」。
 - 扫描后主动标记坏卡：数据源扫描收集被标 missing 的表和删除字段的表；引用这些表的活跃图表（含动态 options SQL）按所有者身份重新校验，结果写入 `charts.health_json`。卡片/图表库/预览显示失效原因，卡片提供「让 AI 修复」；成功取数后自动恢复。扫描结果提示会显示失效图表数。
 - 管理员查询限制：系统设置新增全局行数（问数/看板共用）与看板默认日期/最大跨度；仅管理员可改；看板默认预置换算为初始开始/结束日期，顶栏只显示开始/结束日期输入；服务端编译、建图校验、运行时取数强制执行最大跨度；Agent 提示词同步当前限制。
+- Worker 迁移：main 的沙箱 Pi worker 移植完成后，chart 模式通过内部 MCP 工具池的 `chart` 分支拿到建图工具 + 只读数据工具（不含 sandbox/export）；Pi prompt 通过 `getSettings` 注入全局行数与看板日期限制；agent token 与模式校验支持 `chart`。
 - 校验：`scripts/test-dashboard.ts`（需 `ABI_TEST_DB_URL`）与 `scripts/test-chart-limiter.ts`；`typecheck` / `lint` / `build` 通过。
 
 未在本轮范围（P3 · 规模与协作，按设计不在 V1）：

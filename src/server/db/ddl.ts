@@ -235,7 +235,7 @@ export const DDL: string[] = [
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL,
     title TEXT NOT NULL DEFAULT '新的问数',
-    -- 会话模式：ask（智能问数）| govern（资产治理）。老库由 migrate.ts 补列
+    -- 会话模式：ask（智能问数）| govern（资产治理）| chart（AI 建图）。老库由 migrate.ts 补列
     mode TEXT NOT NULL DEFAULT 'ask',
     scope TEXT NOT NULL DEFAULT '{}',
     context TEXT NOT NULL DEFAULT '{}',
